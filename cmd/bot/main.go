@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"plumebot/internal/infra/logfile"
 	"plumebot/internal/infra/onebot"
 	"plumebot/internal/infra/sqlite"
+	"plumebot/internal/infra/updater"
 	"plumebot/internal/service/admin"
 	"plumebot/internal/service/agent"
 	"plumebot/internal/service/control"
@@ -37,9 +39,11 @@ import (
 	logsvc "plumebot/internal/service/log"
 	"plumebot/internal/service/memory"
 	"plumebot/internal/service/plugin"
+	updatesvc "plumebot/internal/service/update"
 	"plumebot/pkg/config"
 	"plumebot/pkg/jwt"
 	"plumebot/pkg/logger"
+	"plumebot/pkg/version"
 )
 
 func main() {
@@ -50,7 +54,22 @@ func main() {
 	// 初始化日志（先以默认 info 级别）：使配置加载阶段（模板写入、env 覆盖）的日志可见，
 	// 且配置加载失败时 Fatal 能落盘/打终端。读到 log.level 后再经 SetLevel 应用（下方）。
 	logger.Init(logger.Config{})
-	defer logger.Sync()
+	updater.CleanupOldExecutable()
+
+	shouldRestart, exePath := run()
+	logger.Sync()
+
+	if shouldRestart {
+		if err := updater.ExecRestart(exePath, os.Args, os.Environ()); err != nil {
+			fmt.Fprintf(os.Stderr, "自动重启失败: %v\n", err)
+			os.Exit(1)
+		}
+	}
+}
+
+// run 执行主程序完整生命周期；通过返回值指示退出后是否需要拉起新版可执行文件，
+// 保证全部 defer 资源（插件子进程、召回索引、SQLite WAL）在重启前按 LIFO 顺序彻底释放。
+func run() (bool, string) {
 
 	// 1. 加载并校验配置（数据根目录同时用于检查更新待补全标记）
 	dataDir := "data"
@@ -267,7 +286,33 @@ func main() {
 		logger.S("llm_api_key_set", strconv.FormatBool(chat.APIKey != "")), // 只标记是否配置，绝不打印密钥本身
 		logger.S("vision_model", cfg.LLM.VisionModel),
 	)
-	// 5.1 web 服务（P7-001 升级为配置管理控制台）：
+	// 5.1 在线更新服务（P8-003；P8-004 将注入管理后端路由）：
+	restartCh := make(chan struct{}, 1)
+	updaterInfra, updaterErr := updater.New(updater.Config{
+		Repo:       cfg.Update.Repo,
+		ProxyURL:   cfg.Update.ProxyURL,
+		Mirrors:    cfg.Update.Mirrors,
+		ConfigPath: "config.yaml",
+		DataDir:    dataDir,
+	})
+	if updaterErr != nil {
+		logger.Warn("初始化自动更新器失败，在线更新不可用", logger.Err(updaterErr))
+	}
+	updateSvc := updatesvc.NewService(updatesvc.Options{
+		Enabled:         cfg.Update.IsEnabled() && updaterErr == nil,
+		AllowPrerelease: cfg.Update.AllowPrerelease,
+		CurrentInfo:     version.Current(),
+	}, updaterInfra, func() {
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+	})
+	logger.Info("在线更新模块已就绪",
+		logger.S("version", updateSvc.VersionInfo().Version),
+		logger.S("can_update", strconv.FormatBool(updateSvc.VersionInfo().CanUpdate)))
+
+	// 5.2 web 服务（P7-001 升级为配置管理控制台）：
 	//   - admin.enabled=true：jwt secret 解析 → admin service → handler/web.NewRouter（/ping + /api/v1 + 前端页）
 	//     → 端口扫描监听（admin.port 起，被占用逐次 +1，扫描至 MaxAdminPort；全失败仅告警返回 nil）；
 	//   - false：回退仅健康检查 /ping（newWebServer，硬编码 127.0.0.1:8080）。
@@ -285,19 +330,27 @@ func main() {
 		}()
 	}
 
-	// 5.2 启动 onebot 连接（goroutine）：ZeroBot 无官方优雅停止 API
-	//（RunAndBlock 阻塞在无限重连循环），停止由 5.3 信号路径 return main 后
+	// 5.3 启动 onebot 连接（goroutine）：ZeroBot 无官方优雅停止 API
+	//（RunAndBlock 阻塞在无限重连循环），停止由 5.4 信号路径 return run() 后
 	// 进程退出终止其内部 goroutine，本进程资源经 defer 链清理。
 	go client.Run()
 
-	// 5.3 阻塞等待退出信号（Ctrl+C / SIGTERM），收到后优雅关闭：
-	// 先 http.Server.Shutdown 排空 web 在途请求，再 return 触发既有 defer 链
-	//（pluginSvc.Close → recallIndexer.Close → storageInfra.Close → logger.Sync，注册顺序保证 LIFO 正确，
-	// 且 panic 路径同样有清理保障）。
+	// 5.4 阻塞等待退出信号（Ctrl+C / SIGTERM）或自更新重启信号，收到后优雅关闭：
+	// 先 http.Server.Shutdown 释放端口并排空在途请求，再 return run() 触发既有 defer 链
+	//（pluginSvc.Close → recallIndexer.Close → storageInfra.Close，LIFO 顺序正确）。
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-	sig := <-quit
-	logger.Info("收到退出信号，开始优雅关闭", logger.S("signal", sig.String()))
+	defer signal.Stop(quit)
+
+	shouldRestart := false
+	select {
+	case sig := <-quit:
+		logger.Info("收到退出信号，开始优雅关闭", logger.S("signal", sig.String()))
+	case <-restartCh:
+		shouldRestart = true
+		logger.Info("收到自更新重启信号，开始优雅关闭并拉起新版本")
+	}
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), webShutdownTimeout)
 	defer cancel()
 	if web != nil { // 全端口占用时 startAdminWeb 返回 nil，无可关闭的 web
@@ -306,15 +359,22 @@ func main() {
 		}
 	}
 	logger.Info("web 服务已关闭，清理剩余资源（插件 → 召回索引 → 存储 → 日志）")
-	// 恢复默认信号处理：关闭过程中再次 Ctrl+C 将直接终止进程（防卡死安全网）。
-	signal.Stop(quit)
 
+	var exePath string
+	if updaterInfra != nil {
+		exePath = updaterInfra.ExecutablePath()
+	} else {
+		exePath, _ = os.Executable()
+	}
+	return shouldRestart, exePath
 }
 
-// httpAddr 是 web 服务监听地址（admin.enabled=false 时的仅 /ping 回退；硬编码不进配置）。
 // webShutdownTimeout 是 web 服务优雅关闭的等待上限（通常瞬时完成）。
+// adminPortStartRetries / adminPortRetryInterval 用于自更新重启瞬间等待旧进程释放起始端口，防止端口漂移。
 const (
-	webShutdownTimeout = 5 * time.Second
+	webShutdownTimeout     = 5 * time.Second
+	adminPortStartRetries  = 5
+	adminPortRetryInterval = 300 * time.Millisecond
 )
 
 // startAdminWeb 构建并启动管理后端 web 服务（P7-001）：
@@ -370,27 +430,53 @@ func resolveAdminJWTSecret(dataDir, configured string) (string, error) {
 }
 
 // newAdminWebServer 在 startPort~MaxAdminPort 内寻找可用端口并启动 gin 服务（回环绑定）。
-// 端口被占用逐次 +1；全范围失败仅告警并返回 nil（bot 核心继续运行，沿「web 辅助不拖垮」语义）。
+// 起始端口遇占用先短重试（兼容自更新重启瞬间端口释放延迟），仍占用再逐次 +1；
+// 全范围失败仅告警并返回 nil（bot 核心继续运行，沿「web 辅助不拖垮」语义）。
 func newAdminWebServer(handler http.Handler, startPort int) *http.Server {
-	for port := startPort; port <= config.MaxAdminPort; port++ {
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			logger.Warn("admin web 端口被占用，尝试下一个", logger.S("addr", addr), logger.Err(err))
+	l, addr := listenAdminPort(startPort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
+	if l == nil {
+		logger.Warn("admin web 未启动：端口范围被占用",
+			logger.I("start_port", startPort), logger.I("max_port", config.MaxAdminPort))
+		return nil
+	}
+	srv := &http.Server{Addr: addr, Handler: handler}
+	go func() {
+		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("admin web 服务异常退出", logger.Err(err))
+		}
+	}()
+	logger.Info("admin web 服务启动", logger.S("addr", addr))
+	return srv
+}
+
+// listenAdminPort 监听管理后端端口：先对 startPort 执行短重试等待旧实例释放套接字，
+// 仍被占用再依次探测 startPort+1 .. maxPort。
+func listenAdminPort(startPort, maxPort, startRetries int, retryInterval time.Duration) (net.Listener, string) {
+	if startPort > maxPort {
+		return nil, ""
+	}
+	startAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(startPort))
+	for attempt := 0; attempt <= startRetries; attempt++ {
+		l, err := net.Listen("tcp", startAddr)
+		if err == nil {
+			return l, startAddr
+		}
+		if attempt < startRetries {
+			time.Sleep(retryInterval)
 			continue
 		}
-		srv := &http.Server{Addr: addr, Handler: handler}
-		go func() {
-			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("admin web 服务异常退出", logger.Err(err))
-			}
-		}()
-		logger.Info("admin web 服务启动", logger.S("addr", addr))
-		return srv
+		logger.Warn("admin web 起始端口被占用，尝试顺延端口", logger.S("addr", startAddr), logger.Err(err))
 	}
-	logger.Warn("admin web 未启动：端口范围被占用",
-		logger.I("start_port", startPort), logger.I("max_port", config.MaxAdminPort))
-	return nil
+
+	for port := startPort + 1; port <= maxPort; port++ {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		l, err := net.Listen("tcp", addr)
+		if err == nil {
+			return l, addr
+		}
+		logger.Warn("admin web 端口被占用，尝试下一个", logger.S("addr", addr), logger.Err(err))
+	}
+	return nil, ""
 }
 
 // newWebServer 构建仅含健康检查 /ping 的 gin web 服务。

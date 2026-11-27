@@ -31,6 +31,17 @@ var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	// ErrWrongOldPassword 修改密码时旧密码不正确（→400/4001）。
 	ErrWrongOldPassword = errors.New("wrong old password")
+
+	// ErrUpdateDisabled 在线更新已在配置中禁用或当前为 dev 开发版本（→403/4031）。
+	ErrUpdateDisabled = errors.New("update disabled")
+	// ErrUpdateInProgress 已有进行中的更新任务，拒绝并发触发（→409/4091）。
+	ErrUpdateInProgress = errors.New("update in progress")
+	// ErrNoUpgradeAvailable 无可用升级版本或目标版本不满足仅升不降规则（→400/4001）。
+	ErrNoUpgradeAvailable = errors.New("no upgrade available")
+	// ErrChecksumMismatch 下载产物的 SHA256 校验不匹配。
+	ErrChecksumMismatch = errors.New("checksum mismatch")
+	// ErrUpstreamUnavailable GitHub API 与兜底镜像均不可达。
+	ErrUpstreamUnavailable = errors.New("upstream unavailable")
 )
 
 // SensitiveWordError 是携带命中词的敏感词拦截错误。

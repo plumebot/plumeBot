@@ -15,7 +15,7 @@
 | 第五阶段 | 触发控制 | mention/auto 模式 + 状态规则 | ✅ |
 | 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 待实现，P6-005 ✅） |
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
-| 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | 🔄（P8-001 ✅，P8-002 ✅，P8-003～P8-004 待实现） |
+| 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | 🔄（P8-001 ✅，P8-002 ✅，P8-003 ✅，P8-004 待实现） |
 
 ---
 
@@ -139,7 +139,7 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 |---|---------|------|:---:|------|------|------|:--:|
 | P8-001 | 版本元数据与 CI 多平台发布 | `pkg/version`（`ldflags` 注入 `Version`/`Commit`/`BuildTime` + SemVer 比较）+ `cmd/bot` `--version`/`--check-config` 标志 + `.github/workflows/release.yml`（`v*` tag 触发且强校验提交位于 `origin/main` 分支，测试门禁通过后交叉构建 `linux/windows × amd64/arm64` 压缩包，并生成 `checksums.txt` 与 `manifest.json`） | P0 | pkg/version + cmd/bot + .github/workflows | 第七阶段完成 | `--version` / `--check-config` 只读干跑正常；`ldflags` 注入生效；workflow 覆盖 4 平台压缩包 + 校验清单 + `main` 分支祖先校验 | ✅ |
 | P8-002 | 配置校验与更新后首启按需补全 | `pkg/config` 新增 `update` 段（`enabled`/`repo`/`proxy_url`/`mirrors`/`allow_prerelease`，遵守 B-006 双处同步）+ `data/.update_pending` 标记门控 + 基于 `gopkg.in/yaml.v3` `yaml.Node` 的 AST 格式校验与缺失必要字段无损补全（保留注释、严禁回写 env 覆盖值、`.bak` 备份原子写盘）+ 硬必填校验 + 单测 | P0 | pkg/config | P8-001 完成 | 普通启动不改 `config.yaml`；带更新标记时仅补缺失必要字段并保留注释且不泄露密钥；损坏 YAML 报错不覆写；单测全绿 | ✅ |
-| P8-003 | 自更新引擎与跨平台优雅重启 | `domain.UpdateProvider`/`UpdateService` 与纯实体 + `infra/updater`（直连/代理/镜像两阶段回退、SHA256 校验、防 Zip Slip 解压、子进程预检、Windows `.old` 重命名回滚与 `CREATE_NEW_CONSOLE` 拉起 / Linux 原子覆盖与 `syscall.Exec`）+ `service/update`（5 分钟缓存、仅升不降过滤、异步状态机、并发互斥锁）+ `cmd/bot/main.go` 优雅关闭重启链路与起始端口短重试 + 单测 | P0 | domain + infra/updater + service/update + cmd/bot | P8-001、P8-002 完成 | 单测覆盖 SemVer 仅升不降、API 失败切镜像、`dev` 禁更新、SHA256 校验、Zip Slip 防护、Windows 两步替换回滚；优雅重启不孤儿进程且端口不漂移 |  |
+| P8-003 | 自更新引擎与跨平台优雅重启 | `domain.UpdateProvider`/`UpdateService` 与纯实体 + `infra/updater`（直连/代理/镜像两阶段回退、SHA256 校验、防 Zip Slip 解压、子进程预检、Windows `.old` 重命名回滚与 `CREATE_NEW_CONSOLE` 拉起 / Linux 原子覆盖与 `syscall.Exec`）+ `service/update`（5 分钟缓存、仅升不降过滤、异步状态机、并发互斥锁）+ `cmd/bot/main.go` 优雅关闭重启链路与起始端口短重试 + 单测 | P0 | domain + infra/updater + service/update + cmd/bot | P8-001、P8-002 完成 | 单测覆盖 SemVer 仅升不降、API 失败切镜像、`dev` 禁更新、SHA256 校验、Zip Slip 防护、Windows 两步替换回滚；优雅重启不孤儿进程且端口不漂移 | ✅ |
 | P8-004 | 管理后端更新 API 与前端系统更新页 | `handler/web/handler_system.go` + `dto/request` & `dto/response` 挂载 `/api/v1/system/{version,releases,update,update/status}`（JWT 鉴权 + 审计 + 代理凭证脱敏）+ `static/index.html`「更多 ▾ → 系统更新」页（版本展示、检查与选择新版本、进度条轮询、`/ping` 重启探测与自动刷新）+ `httptest` 单测 | P0 | handler/web + service/update | P8-003 完成 | 未鉴权 4011；并发/禁用/非法版本错误码正确；前端可查版本、选新版本、看进度并在重启后自动重连刷新；全量 `go build/vet/test -race` 全绿 |  |
 
 ---
