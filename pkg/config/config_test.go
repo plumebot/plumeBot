@@ -320,29 +320,32 @@ func TestLoadMissingFileCreatesParentDir(t *testing.T) {
 	}
 }
 
-// admin 段（P7-001）解析：enabled/port/jwt_secret/token_ttl_seconds。
+// admin 段（P7-001）解析：enabled/port/jwt_secret/token_ttl_seconds/web_dir。
 func TestLoadAdminSection(t *testing.T) {
 	path := writeTempConfig(t,
 		"admin:\n"+
 			"  enabled: true\n"+
 			"  port: 9321\n"+
 			"  jwt_secret: my-secret\n"+
-			"  token_ttl_seconds: 3600\n")
+			"  token_ttl_seconds: 3600\n"+
+			"  web_dir: custom-web\n")
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("加载 admin 配置失败: %v", err)
 	}
-	if !cfg.Admin.Enabled || cfg.Admin.Port != 9321 || cfg.Admin.JWTSecret != "my-secret" || cfg.Admin.TokenTTLSeconds != 3600 {
+	if !cfg.Admin.Enabled || cfg.Admin.Port != 9321 || cfg.Admin.JWTSecret != "my-secret" ||
+		cfg.Admin.TokenTTLSeconds != 3600 || cfg.Admin.WebDir != "custom-web" {
 		t.Fatalf("admin 段解析不符: %+v", cfg.Admin)
 	}
 
-	// 缺省 admin 段 → 各零值（enabled=false 为 fail-closed 默认，消费方兜底 port/ttl）。
+	// 缺省 admin 段 → 各零值（enabled=false 为 fail-closed 默认，消费方兜底 port/ttl/web_dir）。
 	path2 := writeTempConfig(t, "bot:\n  name: x\n")
 	cfg2, err := Load(path2)
 	if err != nil {
 		t.Fatalf("加载无 admin 段配置失败: %v", err)
 	}
-	if cfg2.Admin.Enabled || cfg2.Admin.Port != 0 || cfg2.Admin.JWTSecret != "" || cfg2.Admin.TokenTTLSeconds != 0 {
+	if cfg2.Admin.Enabled || cfg2.Admin.Port != 0 || cfg2.Admin.JWTSecret != "" ||
+		cfg2.Admin.TokenTTLSeconds != 0 || cfg2.Admin.WebDir != "" {
 		t.Fatalf("缺省 admin 段应零值: %+v", cfg2.Admin)
 	}
 }

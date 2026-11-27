@@ -192,14 +192,14 @@ Agent 通过 eino Tool 机制驱动记忆更新，在对话中自行判断何时
 > 成员事实与 confirmed 黑话均「读在组装」现查注入（§4.3.1，上限见 `llm.prompt`，P6-001 落地）；
 > 私聊无群画像，② 仅含当前用户成员事实（group_id 空）。
 >
-> ④/⑤ 渲染（P6-002 扩展；P6 联调昵称注入）：群聊消息带发送者前缀 `[昵称]: 内容`，
-> 无昵称回落 `[QQ号]: 内容`（昵称 = convert 从 ev.Sender 提取，群名片 card 优先回落 nickname，
-> 见 `infra/onebot convert.go senderDisplayName`；bot 自身回复由 event 填 `SenderName` = bot 展示名
-> （`cfg.Bot.Name`/`DefaultBotName`，见 `event.go botReplyMessage`），角色仍为
-> assistant）——格式与压缩输入（§5.1 buildLevel1UserPrompt）对齐，agent 可据此区分不同说话人，
-> 并按昵称自然称呼/点名；私聊对方唯一、② 已标「用户 ID」，不加前缀。
-> ② 会话画像成员事实同样昵称渲染「昵称：事实」（`windowSenderNames` 取窗口内消息 SenderName，
-> 无昵称回落 QQ 号）。`SenderName` 纯内存不落 SQLite：旧消息/重灌消息为空 → 组装回落 QQ 号。
+> ④/⑤ 渲染（P6-002 扩展；复合说话人标识）：群聊消息带发送者前缀 `[QQ号(昵称)]: 内容`，
+> 无昵称或昵称与 QQ 号相同时回落 `[QQ号]: 内容`（昵称 = convert 从 ev.Sender 提取，群名片 card
+> 优先回落 nickname，见 `infra/onebot convert.go senderDisplayName`；bot 自身回复由 event 填
+> `SenderName` = bot 展示名 `cfg.Bot.Name`/`DefaultBotName`，见 `event.go botReplyMessage`，渲染为
+> `[botID(botName)]: 内容`，角色仍为 assistant）——同时保住稳定 QQ 号主键（改名片不串人、Tool 调用有
+> 精确 `user_id`）与可读名称；私聊对方唯一、② 已标「用户 ID」，不加前缀。
+> ② 会话画像成员事实同样渲染为 `QQ号(昵称)：事实`（`windowSenderNames` 按时间序取窗口及当前消息的最新非空
+> `SenderName`，无昵称回落纯 `QQ号`）。`SenderName` 纯内存不落 SQLite：旧消息/重灌消息为空 → 组装回落 QQ 号。
 
 ---
 
@@ -615,8 +615,10 @@ NapCat → OneBot WS → ZeroBot
 ```
 
 > 注（P6-002 已实现）：链路已完整——普通消息触发命中后走 context.Build → agent service →
-> eino 推理（Tool 调用写记忆）→ 经 `domain.Sender` 发送回复（B-003，发送成功才 OnReplied 记账，
-> 见 §9.2 / B-038）→ 窗口追加 bot 回复；命令消息插件回复同样经 Sender 发送（B-017）。
+> eino 推理（Tool 调用写记忆）→ 独立出站中间件链（`service/event/outbound.go`：剥除说话人复读前缀
+> → 空回复守卫 → 载荷组装 → 经 `domain.Sender` 发送，B-003）→ 发送成功才将清洗后文本追加窗口与
+> SQLite 并调 `OnReplied` 记账（§9.2 / B-038）；命令消息插件回复（结构化 `PluginResult.Reply`）
+> 不走 Agent 文本出站链，直接经 Sender 发送（B-017）。
 
 ---
 

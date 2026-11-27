@@ -128,24 +128,47 @@ func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取配置文件失败: %w", err)
 	}
-	userDoc, err := parseYAMLMappingDocument(raw)
+	newBytes, added, err := simulateRequiredKeysAST(raw, requiredAfterUpdateKeys)
 	if err != nil {
 		return nil, err
+	}
+	if len(added) == 0 {
+		return nil, nil
+	}
+
+	mode := info.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := backupAndWriteConfig(configPath, raw, newBytes, mode); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+// simulateRequiredKeysAST 在内存中执行 YAML AST 校验与缺失必要键的只读模拟补全（绝不写盘）。
+func simulateRequiredKeysAST(raw []byte, requiredKeys [][]string) ([]byte, []string, error) {
+	userDoc, err := parseYAMLMappingDocument(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(requiredKeys) == 0 {
+		return raw, nil, nil
 	}
 
 	defaultDoc, err := parseYAMLMappingDocument(defaultConfigYAML)
 	if err != nil {
-		return nil, fmt.Errorf("解析内置默认配置模板失败: %w", err)
+		return nil, nil, fmt.Errorf("解析内置默认配置模板失败: %w", err)
 	}
 
 	userRoot := userDoc.Content[0]
 	defaultRoot := defaultDoc.Content[0]
 
 	var added []string
-	for _, path := range requiredAfterUpdateKeys {
-		insertedPath, err := ensureKeyPath(userRoot, defaultRoot, path)
+	for _, keyPath := range requiredKeys {
+		insertedPath, err := ensureKeyPath(userRoot, defaultRoot, keyPath)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if insertedPath != "" {
 			added = append(added, insertedPath)
@@ -153,7 +176,7 @@ func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 	}
 
 	if len(added) == 0 {
-		return nil, nil
+		return raw, nil, nil
 	}
 
 	var buf bytes.Buffer
@@ -161,20 +184,12 @@ func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 	enc.SetIndent(2)
 	if err := enc.Encode(userDoc); err != nil {
 		_ = enc.Close()
-		return nil, fmt.Errorf("序列化补全后的配置失败: %w", err)
+		return nil, nil, fmt.Errorf("序列化补全后的配置失败: %w", err)
 	}
 	if err := enc.Close(); err != nil {
-		return nil, fmt.Errorf("关闭 YAML 编码器失败: %w", err)
+		return nil, nil, fmt.Errorf("关闭 YAML 编码器失败: %w", err)
 	}
-
-	mode := info.Mode().Perm()
-	if mode == 0 {
-		mode = 0o644
-	}
-	if err := backupAndWriteConfig(configPath, raw, buf.Bytes(), mode); err != nil {
-		return nil, err
-	}
-	return added, nil
+	return buf.Bytes(), added, nil
 }
 
 // parseYAMLMappingDocument 校验 YAML 语法（含重复键检查）并确保顶层为 MappingNode。

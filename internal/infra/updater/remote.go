@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +15,10 @@ import (
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
+	"plumebot/pkg/version"
 )
+
+var errStreamIdleTimeout = errors.New("下载流传输超时（连接无响应）")
 
 type githubReleaseDTO struct {
 	TagName     string           `json:"tag_name"`
@@ -141,45 +145,90 @@ func (u *Updater) fetchReleasesFromMirrors(ctx context.Context) ([]entity.Releas
 		if m.TagName == "" {
 			m.TagName = tag
 		}
-		rel := entity.ReleaseInfo{
-			Tag:         m.TagName,
-			Name:        m.TagName,
-			Body:        m.Body,
-			Prerelease:  m.Prerelease,
-			PublishedAt: m.PublishedAt,
-			Assets:      make([]entity.ReleaseAsset, 0, len(m.Assets)),
-		}
-		for _, a := range m.Assets {
-			osName, arch := a.OS, a.Arch
-			if osName == "" || arch == "" {
-				parsedOS, parsedArch, _ := parseAssetPlatform(a.Name)
-				if osName == "" {
-					osName = parsedOS
-				}
-				if arch == "" {
-					arch = parsedArch
-				}
-			}
-			dlURL := a.BrowserDownloadURL
-			if dlURL == "" {
-				dlURL = fmt.Sprintf("%s/%s/releases/download/%s/%s",
-					u.webBaseURL, u.repo, url.PathEscape(rel.Tag), url.PathEscape(a.Name))
-			}
-			rel.Assets = append(rel.Assets, entity.ReleaseAsset{
-				Name:        a.Name,
-				OS:          osName,
-				Arch:        arch,
-				Size:        a.Size,
-				SHA256:      a.SHA256,
-				DownloadURL: dlURL,
-			})
-		}
+		rel := manifestToReleaseInfo(m, tag, u.webBaseURL, u.repo)
 		return []entity.ReleaseInfo{rel}, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("未配置有效镜像")
 	}
 	return nil, lastErr
+}
+
+// FetchReleaseByTag 按指定版本 tag 拉取单版本 manifest.json（直连优先，失败自动回退镜像）。
+func (u *Updater) FetchReleaseByTag(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error) {
+	manifestRawURL := fmt.Sprintf("%s/%s/releases/download/%s/manifest.json",
+		u.webBaseURL, u.repo, url.PathEscape(tag))
+	candidates := u.buildCandidateURLs(manifestRawURL)
+	var lastErr error
+	for i, target := range candidates {
+		body, err := u.getBytes(ctx, target, 2<<20)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var m manifestDTO
+		if err := json.Unmarshal(body, &m); err != nil {
+			lastErr = fmt.Errorf("解析 manifest.json 失败: %w", err)
+			continue
+		}
+		if m.TagName != "" {
+			if cmp, ok := version.CompareSemver(m.TagName, tag); !ok || cmp != 0 {
+				lastErr = fmt.Errorf("manifest.json 版本 %q 与目标版本 %q 不匹配", m.TagName, tag)
+				continue
+			}
+		}
+		rel := manifestToReleaseInfo(m, tag, u.webBaseURL, u.repo)
+		source := entity.ReleaseSourceGitHubAPI
+		if i > 0 {
+			source = entity.ReleaseSourceMirror
+		}
+		return &rel, source, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("未找到可用下载源")
+	}
+	return nil, "", fmt.Errorf("%w: %v", entity.ErrUpstreamUnavailable, lastErr)
+}
+
+func manifestToReleaseInfo(m manifestDTO, fallbackTag, webBaseURL, repo string) entity.ReleaseInfo {
+	tag := m.TagName
+	if tag == "" {
+		tag = fallbackTag
+	}
+	rel := entity.ReleaseInfo{
+		Tag:         tag,
+		Name:        tag,
+		Body:        m.Body,
+		Prerelease:  m.Prerelease,
+		PublishedAt: m.PublishedAt,
+		Assets:      make([]entity.ReleaseAsset, 0, len(m.Assets)),
+	}
+	for _, a := range m.Assets {
+		osName, arch := a.OS, a.Arch
+		if osName == "" || arch == "" {
+			parsedOS, parsedArch, _ := parseAssetPlatform(a.Name)
+			if osName == "" {
+				osName = parsedOS
+			}
+			if arch == "" {
+				arch = parsedArch
+			}
+		}
+		dlURL := a.BrowserDownloadURL
+		if dlURL == "" {
+			dlURL = fmt.Sprintf("%s/%s/releases/download/%s/%s",
+				webBaseURL, repo, url.PathEscape(rel.Tag), url.PathEscape(a.Name))
+		}
+		rel.Assets = append(rel.Assets, entity.ReleaseAsset{
+			Name:        a.Name,
+			OS:          osName,
+			Arch:        arch,
+			Size:        a.Size,
+			SHA256:      a.SHA256,
+			DownloadURL: dlURL,
+		})
+	}
+	return rel
 }
 
 func (u *Updater) resolveLatestTagViaMirror(ctx context.Context, mirror string) (string, error) {
@@ -320,7 +369,10 @@ func (u *Updater) downloadFileWithFallback(ctx context.Context, rawURL string, f
 }
 
 func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, fallbackTotal int64, onProgress domain.DownloadProgressFunc) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	defer cancelReq(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err
 	}
@@ -335,6 +387,15 @@ func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, f
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("下载 %s 返回 HTTP %d", RedactURL(targetURL), resp.StatusCode)
 	}
+
+	idleTimeout := u.streamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultStreamIdleTimeout
+	}
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		cancelReq(errStreamIdleTimeout)
+	})
+	defer idleTimer.Stop()
 
 	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -352,6 +413,7 @@ func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, f
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			idleTimer.Reset(idleTimeout)
 			wn, writeErr := f.Write(buf[:n])
 			downloaded += int64(wn)
 			if writeErr != nil {
@@ -365,6 +427,9 @@ func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, f
 			break
 		}
 		if readErr != nil {
+			if errors.Is(context.Cause(reqCtx), errStreamIdleTimeout) && ctx.Err() == nil {
+				return errStreamIdleTimeout
+			}
 			return sanitizeNetErr(readErr)
 		}
 	}

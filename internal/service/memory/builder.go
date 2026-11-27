@@ -256,7 +256,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message
 			logger.Warn("查询群黑话失败", logger.S("group_id", msg.GroupID), logger.Err(err))
 		}
 		if members := windowMembers(win, botID); len(members) > 0 {
-			names := windowSenderNames(win, msg) // uid → 展示名（有名字用昵称，无名字回落 QQ 号）
+			names := windowSenderNames(win, msg) // uid → 最新非空展示名
 			sb.WriteString("【成员事实】\n")
 			for _, uid := range members {
 				facts, err := s.store.ListMemberFacts(ctx, msg.GroupID, uid)
@@ -270,10 +270,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message
 				if n := s.factsPerMember(); len(facts) > n {
 					facts = facts[:n]
 				}
-				if nick, ok := names[uid]; ok && nick != "" {
-					uid = nick
-				}
-				fmt.Fprintf(&sb, "%s：%s\n", uid, strings.Join(facts, "；"))
+				fmt.Fprintf(&sb, "%s：%s\n", formatSpeaker(uid, names[uid]), strings.Join(facts, "；"))
 			}
 		}
 	} else {
@@ -322,19 +319,25 @@ func toChatMessage(m entity.Message, botID string) entity.ChatMessage {
 }
 
 // speakerText 返回消息的 LLM 文本视图；群聊消息带发送者前缀（区分不同说话人）。
-// 格式 "[昵称]: 内容"，无昵称回落 "[QQ号]: 内容"（P6 联调修复「上下文只有 QQ 号」）——
-// 昵称来自 convert 的 SenderName（群名片优先），bot 自己的消息无 SenderName 回落其 QQ 标识，
-// 角色仍为 assistant。具备名字后 agent 可用自然称呼跟踪/点名说话人。
+// 格式 "[QQ号(昵称)]: 内容"，无昵称或昵称与 QQ 号相同时回落 "[QQ号]: 内容"——
+// 兼顾稳定主键（改名片不串人、Tool 调用有精确 user_id）与可读名称；bot 自身消息同样渲染为
+// [botID(botName)]: 内容（角色仍为 assistant）。
 // 私聊对方唯一且 ② 会话画像已标「用户 ID」，不加前缀避免噪音。
 func speakerText(m entity.Message) string {
 	if m.MessageType != "group" || m.UserID == "" {
 		return m.ForLLM()
 	}
-	name := m.SenderName
-	if name == "" {
-		name = m.UserID // 无名字回落 QQ 号
+	return "[" + formatSpeaker(m.UserID, m.SenderName) + "]: " + m.ForLLM()
+}
+
+// formatSpeaker 格式化群聊发送者标识：有独立展示名时输出 "uid(name)"，无名称或与 uid 相同时回落 uid。
+// 展示名先裁剪首尾空白并将换行替换为空格，防止多行群名片破坏单行消息头结构。
+func formatSpeaker(uid, name string) string {
+	clean := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(name))
+	if clean == "" || clean == uid {
+		return uid
 	}
-	return "[" + name + "]: " + m.ForLLM()
+	return uid + "(" + clean + ")"
 }
 
 // windowMembers 窗口内去重成员（首次出现顺序），排除 bot 自身（bot 的上下文由其人格承担）。
@@ -351,9 +354,9 @@ func windowMembers(win []entity.Message, botID string) []string {
 	return out
 }
 
-// windowSenderNames 收集 uid → 展示名（SenderName，群名片优先）；当前消息也计入（可能不在窗口）。
-// 供 ② 会话画像成员事实渲染：有名字用昵称，无名字回落 QQ 号（windowMembers 已排除 bot，
-// bot 无 SenderName 亦不会注入）。仅内存数据，无 DB 查询。
+// windowSenderNames 收集 uid → 最新非空展示名（SenderName，群名片优先）。
+// 先按时间序遍历窗口（旧→新）再计入当前消息（可能不在窗口，且空名不覆盖已有名称），
+// 供 ② 会话画像成员事实渲染复合标识（见 formatSpeaker）。仅内存数据，无 DB 查询。
 func windowSenderNames(win []entity.Message, cur entity.Message) map[string]string {
 	names := make(map[string]string)
 	collect := func(m entity.Message) {
@@ -361,10 +364,10 @@ func windowSenderNames(win []entity.Message, cur entity.Message) map[string]stri
 			names[m.UserID] = m.SenderName
 		}
 	}
-	collect(cur)
 	for _, m := range win {
 		collect(m)
 	}
+	collect(cur)
 	return names
 }
 

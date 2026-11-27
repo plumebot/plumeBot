@@ -41,8 +41,8 @@ func TestAgentReplyPrivateNoAt(t *testing.T) {
 }
 
 // TestRespondBotReplyCarriesDisplayName bot 自身回复以展示名（botName）入窗：
-// 窗口内的 bot 回复 Message 带 SenderName=botName，后续组装渲染为 [名称]: 内容 而非 [QQ号]: 内容
-// （speakerText 昵称优先，渲染断言见 memory 包 speakerText 基线测试）。
+// 窗口内的 bot 回复 Message 带 SenderName=botName，后续组装渲染为 [botID(名称)]: 内容 而非纯 [QQ号]: 内容
+// （speakerText 复合标识，渲染断言见 memory 包 speakerText 基线测试）。
 func TestRespondBotReplyCarriesDisplayName(t *testing.T) {
 	f := newTailFixture()
 	f.control.dec = entity.Decision{Reply: true}
@@ -65,10 +65,8 @@ func TestRespondBotReplyCarriesDisplayName(t *testing.T) {
 	}
 }
 
-// TestRespondStripsLeadingQQPrefix 剥前缀循环：模型若真的以 “[10001]: …” 开头回复，
-// respond 会剥掉 “[10001]:” 再发送 —— 剥除后文本不再携带对象指向。
-// 现状文档：说明 AI 确有可能在回复里写 QQ 号（正是上下文只有 QQ 号导致），而管线对它的
-// 处理是“剥掉名字”，不是“改造成点名”。
+// TestRespondStripsLeadingQQPrefix 剥前缀循环：模型若以 "[10001]: …" 开头回复，
+// 出站中间件会剥掉前缀及紧跟的水平空白再发送和持久化，不再残留前导空格。
 func TestRespondStripsLeadingQQPrefix(t *testing.T) {
 	f := newTailFixture()
 	f.control.dec = entity.Decision{Reply: true}
@@ -81,7 +79,10 @@ func TestRespondStripsLeadingQQPrefix(t *testing.T) {
 		t.Fatalf("应发送 1 次, 实际 %d", f.sender.calls)
 	}
 	got := f.sender.last.Segments[0].Text
-	if got != " 你才是人机" {
-		t.Errorf("剥前缀后文本 = %q（前缀被剥离、对象信息丢失），期望 \" 你才是人机\"", got)
+	if got != "你才是人机" {
+		t.Errorf("剥前缀后发送文本 = %q，期望 \"你才是人机\"", got)
+	}
+	if len(f.store.saved) != 2 || f.store.saved[1].Parts[0].Text != "你才是人机" {
+		t.Errorf("持久化 bot 回复应为剥除前缀后的干净文本, 实际 %+v", f.store.saved)
 	}
 }

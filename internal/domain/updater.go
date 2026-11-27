@@ -13,16 +13,18 @@ type DownloadProgressFunc func(downloaded, total int64)
 type UpdateProvider interface {
 	// FetchReleases 拉取远端 Release 列表并返回数据来源（github_api 或 mirror）。
 	FetchReleases(ctx context.Context) ([]entity.ReleaseInfo, string, error)
+	// FetchReleaseByTag 按指定版本 tag 获取单版本元数据（供 API 限流/不可达或非 latest/预发布版升级兜底）。
+	FetchReleaseByTag(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error)
 	// CheckWritable 检查当前可执行文件所在目录是否具备写权限。
 	CheckWritable() error
 	// DownloadArchive 下载指定版本资产压缩包并解析其期望 SHA256 哈希。
 	DownloadArchive(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress DownloadProgressFunc) (archivePath, expectedSHA256 string, err error)
-	// VerifyAndExtract 校验压缩包 SHA256，安全解压目标二进制并返回同目录暂存路径。
-	VerifyAndExtract(archivePath, archiveName, expectedSHA256 string) (stagedBinPath string, err error)
-	// Precheck 对新二进制执行子进程干跑预检（--version 与 --check-config）。
-	Precheck(ctx context.Context, stagedBinPath string) error
-	// Apply 原子替换当前可执行文件，并在数据目录写入更新标记待下次启动按需补全配置。
-	Apply(stagedBinPath, fromVersion, toVersion string) error
+	// VerifyAndExtract 校验压缩包 SHA256，安全解压目标二进制与前端目录并返回同分区暂存路径。
+	VerifyAndExtract(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error)
+	// Precheck 对新二进制执行子进程干跑预检（--version 与 --check-config）并校验前端入口文件。
+	Precheck(ctx context.Context, staged entity.StagedUpdate) error
+	// Apply 原子替换当前可执行文件与前端目录，并在数据目录写入更新标记待下次启动按需补全配置。
+	Apply(staged entity.StagedUpdate, fromVersion, toVersion string) error
 }
 
 // UpdateService 定义在线更新业务编排接口（由 service/update 实现，供 handler/web 注入）。

@@ -88,3 +88,9 @@ type UpdateStatus struct {
 	StartedAt       time.Time
 	UpdatedAt       time.Time
 }
+
+// StagedUpdate 描述更新包校验解压后在目标同分区暂存的待替换产物路径。
+type StagedUpdate struct {
+	BinaryPath string
+	WebDirPath string
+}

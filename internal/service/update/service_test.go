@@ -13,16 +13,24 @@ import (
 )
 
 type fakeProvider struct {
-	fetchFn    func(ctx context.Context) ([]entity.ReleaseInfo, string, error)
-	writableFn func() error
-	downloadFn func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error)
-	verifyFn   func(archivePath, archiveName, expectedSHA256 string) (string, error)
-	precheckFn func(ctx context.Context, stagedBinPath string) error
-	applyFn    func(stagedBinPath, fromVersion, toVersion string) error
+	fetchFn      func(ctx context.Context) ([]entity.ReleaseInfo, string, error)
+	fetchByTagFn func(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error)
+	writableFn   func() error
+	downloadFn   func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error)
+	verifyFn     func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error)
+	precheckFn   func(ctx context.Context, staged entity.StagedUpdate) error
+	applyFn      func(staged entity.StagedUpdate, fromVersion, toVersion string) error
 }
 
 func (f *fakeProvider) FetchReleases(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
 	return f.fetchFn(ctx)
+}
+
+func (f *fakeProvider) FetchReleaseByTag(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error) {
+	if f.fetchByTagFn != nil {
+		return f.fetchByTagFn(ctx, tag)
+	}
+	return nil, "", entity.ErrUpstreamUnavailable
 }
 
 func (f *fakeProvider) CheckWritable() error {
@@ -36,20 +44,20 @@ func (f *fakeProvider) DownloadArchive(ctx context.Context, tag string, asset en
 	return f.downloadFn(ctx, tag, asset, onProgress)
 }
 
-func (f *fakeProvider) VerifyAndExtract(archivePath, archiveName, expectedSHA256 string) (string, error) {
+func (f *fakeProvider) VerifyAndExtract(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
 	return f.verifyFn(archivePath, archiveName, expectedSHA256)
 }
 
-func (f *fakeProvider) Precheck(ctx context.Context, stagedBinPath string) error {
+func (f *fakeProvider) Precheck(ctx context.Context, staged entity.StagedUpdate) error {
 	if f.precheckFn != nil {
-		return f.precheckFn(ctx, stagedBinPath)
+		return f.precheckFn(ctx, staged)
 	}
 	return nil
 }
 
-func (f *fakeProvider) Apply(stagedBinPath, fromVersion, toVersion string) error {
+func (f *fakeProvider) Apply(staged entity.StagedUpdate, fromVersion, toVersion string) error {
 	if f.applyFn != nil {
-		return f.applyFn(stagedBinPath, fromVersion, toVersion)
+		return f.applyFn(staged, fromVersion, toVersion)
 	}
 	return nil
 }
@@ -164,10 +172,10 @@ func TestStartUpdateLifecycleAndRestart(t *testing.T) {
 			onProgress(100, 100)
 			return "/tmp/pkg.zip", "deadbeef", nil
 		},
-		verifyFn: func(archivePath, archiveName, expectedSHA256 string) (string, error) {
-			return "/tmp/bot.new", nil
+		verifyFn: func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
+			return entity.StagedUpdate{BinaryPath: "/tmp/bot.new", WebDirPath: "/tmp/.web.new"}, nil
 		},
-		applyFn: func(stagedBinPath, fromVersion, toVersion string) error {
+		applyFn: func(staged entity.StagedUpdate, fromVersion, toVersion string) error {
 			appliedFrom, appliedTo = fromVersion, toVersion
 			return nil
 		},
@@ -250,8 +258,8 @@ func TestStartUpdateRejectionsAndFailureRecovery(t *testing.T) {
 			downloadFn: func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error) {
 				return "/tmp/a.tar.gz", "abc", nil
 			},
-			verifyFn: func(archivePath, archiveName, expectedSHA256 string) (string, error) {
-				return "/tmp/a.new", nil
+			verifyFn: func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
+				return entity.StagedUpdate{BinaryPath: "/tmp/a.new", WebDirPath: "/tmp/.web.new"}, nil
 			},
 		}
 
@@ -281,6 +289,101 @@ func TestStartUpdateRejectionsAndFailureRecovery(t *testing.T) {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("二次发起更新超时未完成")
+		}
+	})
+}
+
+func TestStartUpdateMirrorFallbackByTag(t *testing.T) {
+	t.Run("镜像仅返回latest时按targetTag兜底升级次新版", func(t *testing.T) {
+		restarted := make(chan struct{}, 1)
+		var appliedTo string
+		prov := &fakeProvider{
+			fetchFn: func(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
+				return []entity.ReleaseInfo{{
+					Tag:    "v0.3.0",
+					Assets: []entity.ReleaseAsset{{Name: "plumebot_v0.3.0_windows_amd64.zip", OS: "windows", Arch: "amd64", Size: 100}},
+				}}, entity.ReleaseSourceMirror, nil
+			},
+			fetchByTagFn: func(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error) {
+				return &entity.ReleaseInfo{
+					Tag:    tag,
+					Assets: []entity.ReleaseAsset{{Name: "plumebot_v0.2.0_windows_amd64.zip", OS: "windows", Arch: "amd64", Size: 100}},
+				}, entity.ReleaseSourceMirror, nil
+			},
+			downloadFn: func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error) {
+				return "/tmp/v0.2.0.zip", "abc", nil
+			},
+			verifyFn: func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
+				return entity.StagedUpdate{BinaryPath: "/tmp/bot.new", WebDirPath: "/tmp/.web.new"}, nil
+			},
+			applyFn: func(staged entity.StagedUpdate, fromVersion, toVersion string) error {
+				appliedTo = toVersion
+				return nil
+			},
+		}
+
+		svc := NewService(Options{
+			Enabled:      true,
+			CurrentInfo:  version.BuildInfo{Version: "v0.1.0", OS: "windows", Arch: "amd64"},
+			RestartDelay: 5 * time.Millisecond,
+		}, prov, func() { restarted <- struct{}{} })
+
+		if _, err := svc.StartUpdate(context.Background(), "admin", "v0.2.0"); err != nil {
+			t.Fatalf("StartUpdate 失败: %v", err)
+		}
+		select {
+		case <-restarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("超时未触发重启，当前状态: %+v", svc.Status())
+		}
+		if appliedTo != "v0.2.0" {
+			t.Fatalf("appliedTo = %q, want v0.2.0", appliedTo)
+		}
+	})
+
+	t.Run("FetchReleases失败时按targetTag兜底升级预发布版", func(t *testing.T) {
+		restarted := make(chan struct{}, 1)
+		var appliedTo string
+		prov := &fakeProvider{
+			fetchFn: func(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
+				return nil, "", entity.ErrUpstreamUnavailable
+			},
+			fetchByTagFn: func(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error) {
+				return &entity.ReleaseInfo{
+					Tag:        tag,
+					Prerelease: true,
+					Assets:     []entity.ReleaseAsset{{Name: "plumebot_v0.4.0-rc.1_linux_amd64.tar.gz", OS: "linux", Arch: "amd64", Size: 100}},
+				}, entity.ReleaseSourceMirror, nil
+			},
+			downloadFn: func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error) {
+				return "/tmp/rc.tar.gz", "abc", nil
+			},
+			verifyFn: func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
+				return entity.StagedUpdate{BinaryPath: "/tmp/bot.new", WebDirPath: "/tmp/.web.new"}, nil
+			},
+			applyFn: func(staged entity.StagedUpdate, fromVersion, toVersion string) error {
+				appliedTo = toVersion
+				return nil
+			},
+		}
+
+		svc := NewService(Options{
+			Enabled:         true,
+			AllowPrerelease: true,
+			CurrentInfo:     version.BuildInfo{Version: "v0.3.0", OS: "linux", Arch: "amd64"},
+			RestartDelay:    5 * time.Millisecond,
+		}, prov, func() { restarted <- struct{}{} })
+
+		if _, err := svc.StartUpdate(context.Background(), "admin", "v0.4.0-rc.1"); err != nil {
+			t.Fatalf("StartUpdate 失败: %v", err)
+		}
+		select {
+		case <-restarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("超时未触发重启，当前状态: %+v", svc.Status())
+		}
+		if appliedTo != "v0.4.0-rc.1" {
+			t.Fatalf("appliedTo = %q, want v0.4.0-rc.1", appliedTo)
 		}
 	})
 }

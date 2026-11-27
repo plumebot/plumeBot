@@ -72,7 +72,34 @@ func newTestRouterWithWindowAndLogDir(t *testing.T, win *memory.Window, logDir s
 	memSvc := memory.NewMemoryService(win, store, nil, memory.BuilderConfig{})
 	svc := admin.NewService(store, memSvc, mgr)
 
-	return NewRouter(svc, logsvc.New(logfile.New(logDir)), nil, mgr), mgr
+	return NewRouter(svc, logsvc.New(logfile.New(logDir)), nil, mgr, writeTestWebDir(t)), mgr
+}
+
+// writeTestWebDir 创建最小前端构建产物目录，供文件加载模式下的单测使用。
+func writeTestWebDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatalf("创建测试 assets 目录失败: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "static"), 0o755); err != nil {
+		t.Fatalf("创建测试 static 目录失败: %v", err)
+	}
+	html := `<!DOCTYPE html><html lang="zh-CN"><head><title>PlumeBot 管理</title></head><body><div id="app"></div></body></html>`
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(html), 0o644); err != nil {
+		t.Fatalf("写入测试 index.html 失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app.12345.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatalf("写入测试 JS 失败: %v", err)
+	}
+	// 最小合法 WebP RIFF 头，保证 http.FileServer / detectContentType 识别为 image/webp。
+	webpStub := []byte("RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00000000000000")
+	for _, name := range []string{"seraph.webp", "seraph-avatar.webp"} {
+		if err := os.WriteFile(filepath.Join(dir, "static", name), webpStub, 0o644); err != nil {
+			t.Fatalf("写入测试 %s 失败: %v", name, err)
+		}
+	}
+	return dir
 }
 
 // writeTestLogs 写入 zap 形状的 JSON 日志样本：按级别落各自文件
@@ -328,6 +355,16 @@ func TestGroupConfigEndpoints(t *testing.T) {
 	if status != http.StatusBadRequest {
 		t.Fatalf("非法 mode 应 400, 实际 %d", status)
 	}
+	// 整数字段显式传 null 或字符串 → 400/CodeBadRequest（禁止静默解码成 0）。
+	for _, badBody := range []map[string]any{
+		{"mode": "auto", "energy_max": nil},
+		{"mode": "auto", "energy_max": "abc"},
+	} {
+		status, env = doJSON(t, r, http.MethodPut, "/api/v1/groups/g1/config", token, badBody)
+		if status != http.StatusBadRequest || env["code"] != float64(response.CodeBadRequest) {
+			t.Fatalf("非法整数字段 %v 应 400/%d, 实际 %d %v", badBody, response.CodeBadRequest, status, env)
+		}
+	}
 
 	// 列表 + 单群读取。
 	status, env = doJSON(t, r, http.MethodGet, "/api/v1/groups/configs", token, nil)
@@ -495,6 +532,118 @@ func TestServeIndexPage(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "PlumeBot 管理") {
 		t.Fatalf("首页应 200 且包含标题, 实际 %d", w.Code)
+	}
+}
+
+func TestServeStaticArtwork(t *testing.T) {
+	r, _ := newTestRouter(t)
+	for _, name := range []string{"seraph.webp", "seraph-avatar.webp"} {
+		req := httptest.NewRequest(http.MethodGet, "/static/"+name+"?v=1", nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s 应 200, 实际 %d", name, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "image/webp" {
+			t.Fatalf("%s Content-Type 应为 image/webp, 实际 %q", name, ct)
+		}
+		if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age=") {
+			t.Fatalf("%s 应下发长缓存头, 实际 %q", name, cc)
+		}
+	}
+}
+
+func TestServeWebDynamicReloadAndSecurity(t *testing.T) {
+	webDir := writeTestWebDir(t)
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	logDir := t.TempDir()
+	writeTestLogs(t, logDir)
+	mgr := jwt.NewManager("test-secret", time.Hour)
+	memSvc := memory.NewMemoryService(memory.NewWindow(), store, nil, memory.BuilderConfig{})
+	r := NewRouter(admin.NewService(store, memSvc, mgr), logsvc.New(logfile.New(logDir)), nil, mgr, webDir)
+
+	// 修改磁盘 index.html 后，无需重启或重建路由即可读取新内容。
+	updatedHTML := `<!DOCTYPE html><html><head><title>PlumeBot 管理 v2</title></head><body>updated</body></html>`
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte(updatedHTML), 0o644); err != nil {
+		t.Fatalf("更新测试 index.html 失败: %v", err)
+	}
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeW := httptest.NewRecorder()
+	r.ServeHTTP(homeW, homeReq)
+	if homeW.Code != http.StatusOK || !strings.Contains(homeW.Body.String(), "PlumeBot 管理 v2") {
+		t.Fatalf("热更新后首页应返回新内容, 实际 %d %q", homeW.Code, homeW.Body.String())
+	}
+
+	// /assets/* 下发 immutable 强缓存。
+	assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.12345.js", nil)
+	assetW := httptest.NewRecorder()
+	r.ServeHTTP(assetW, assetReq)
+	if assetW.Code != http.StatusOK {
+		t.Fatalf("/assets/app.12345.js 应 200, 实际 %d", assetW.Code)
+	}
+	if cc := assetW.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("/assets/app.12345.js 应下发 immutable 缓存头, 实际 %q", cc)
+	}
+
+	// 禁止目录列表且 404 不下发长缓存头。
+	for _, p := range []string{"/assets/", "/static/", "/static/nope.webp", "/assets/nope.js"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s 应返回 404, 实际 %d", p, w.Code)
+		}
+		if cc := w.Header().Get("Cache-Control"); strings.Contains(cc, "max-age=") {
+			t.Fatalf("404 响应 %s 不应下发 max-age 缓存头, 实际 %q", p, cc)
+		}
+	}
+}
+
+func TestServeWebMissingDirGraceful(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	logDir := t.TempDir()
+	writeTestLogs(t, logDir)
+	mgr := jwt.NewManager("test-secret", time.Hour)
+	memSvc := memory.NewMemoryService(memory.NewWindow(), store, nil, memory.BuilderConfig{})
+	r := NewRouter(admin.NewService(store, memSvc, mgr), logsvc.New(logfile.New(logDir)), nil, mgr, filepath.Join(t.TempDir(), "missing-web"))
+
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeW := httptest.NewRecorder()
+	r.ServeHTTP(homeW, homeReq)
+	if homeW.Code != http.StatusNotFound || homeW.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("缺失前端目录时首页应 404/no-store, 实际 %d %q", homeW.Code, homeW.Header().Get("Cache-Control"))
+	}
+
+	pingReq := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	pingW := httptest.NewRecorder()
+	r.ServeHTTP(pingW, pingReq)
+	if pingW.Code != http.StatusOK {
+		t.Fatalf("缺失前端目录不应影响 /ping, 实际 %d", pingW.Code)
+	}
+
+	status, _ := doJSON(t, r, http.MethodGet, "/api/v1/auth/status", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("缺失前端目录不应影响 API, 实际 %d", status)
+	}
+
+	// 指向未构建的 Vite 源码目录时也应拒绝返回开发态 HTML（避免白屏）。
+	srcWeb := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcWeb, "index.html"), []byte(`<script type="module" src="/src/main.js"></script>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rSrc := NewRouter(admin.NewService(store, memSvc, mgr), logsvc.New(logfile.New(logDir)), nil, mgr, srcWeb)
+	srcW := httptest.NewRecorder()
+	rSrc.ServeHTTP(srcW, httptest.NewRequest(http.MethodGet, "/", nil))
+	if srcW.Code != http.StatusNotFound || srcW.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("未构建 Vite 源码目录首页应 404/no-store, 实际 %d %q", srcW.Code, srcW.Header().Get("Cache-Control"))
 	}
 }
 
@@ -679,7 +828,7 @@ func TestLogEndpointETagAndCacheHeaders(t *testing.T) {
 	t.Cleanup(func() { errStore.Close() })
 	errMgr := jwt.NewManager("test-secret", time.Hour)
 	errMem := memory.NewMemoryService(memory.NewWindow(), errStore, nil, memory.BuilderConfig{})
-	errR := NewRouter(admin.NewService(errStore, errMem, errMgr), logsvc.New(errQueryReader{}), nil, errMgr)
+	errR := NewRouter(admin.NewService(errStore, errMem, errMgr), logsvc.New(errQueryReader{}), nil, errMgr, writeTestWebDir(t))
 	errToken := registerAndLogin(t, errR)
 	errReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
 	errReq.Header.Set("Authorization", "Bearer "+errToken)

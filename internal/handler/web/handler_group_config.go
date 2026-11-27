@@ -83,11 +83,11 @@ func (h *GroupConfigHandler) upsert(c *gin.Context) {
 		return
 	}
 	cfg := entity.GroupConfig{
-		GroupID: c.Param("group_id"), Mode: req.Mode, EnergyMax: req.EnergyMax,
-		EnergyCost: req.EnergyCost, EnergyRecover: req.EnergyRecover, EnergyThreshold: req.EnergyThreshold,
-		CooldownSeconds: req.CooldownSeconds, ConsecutiveLimit: req.ConsecutiveLimit, RestSeconds: req.RestSeconds,
+		GroupID: c.Param("group_id"), Mode: req.Mode, EnergyMax: int(req.EnergyMax),
+		EnergyCost: int(req.EnergyCost), EnergyRecover: int(req.EnergyRecover), EnergyThreshold: int(req.EnergyThreshold),
+		CooldownSeconds: int(req.CooldownSeconds), ConsecutiveLimit: int(req.ConsecutiveLimit), RestSeconds: int(req.RestSeconds),
 		QuietHoursStart: req.QuietHoursStart, QuietHoursEnd: req.QuietHoursEnd,
-		ShortMessageChars: req.ShortMessageChars, GroupMgmtEnabled: req.GroupMgmtEnabled,
+		ShortMessageChars: int(req.ShortMessageChars), GroupMgmtEnabled: int(req.GroupMgmtEnabled),
 	}
 	got, err := h.svc.UpsertGroupConfig(c.Request.Context(), c.GetString(ctxKeyUsername), cfg)
 	if err != nil {

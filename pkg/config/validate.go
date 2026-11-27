@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -55,6 +57,9 @@ func Validate(cfg *Config) error {
 	if cfg.Admin.Port > MaxAdminPort {
 		return fmt.Errorf("admin.port(%d) 不能大于上限 %d", cfg.Admin.Port, MaxAdminPort)
 	}
+	if err := validateAdminWebDir(cfg.Admin.WebDir); err != nil {
+		return err
+	}
 
 	if err := validateUpdateRepo(cfg.Update.Repo); err != nil {
 		return err
@@ -72,8 +77,12 @@ func Validate(cfg *Config) error {
 }
 
 // CheckFile 以纯只读方式校验指定路径的配置文件：
-// 绝不创建缺失文件、绝不写回磁盘、不依赖日志初始化。
+// 在内存中模拟缺失必要键补全后再校验，绝不创建缺失文件、绝不写回磁盘、不依赖日志初始化。
 func CheckFile(path string) error {
+	return checkConfigWithRequiredKeys(path, requiredAfterUpdateKeys)
+}
+
+func checkConfigWithRequiredKeys(path string, requiredKeys [][]string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -86,13 +95,14 @@ func CheckFile(path string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := parseYAMLMappingDocument(raw); err != nil {
+	effectiveRaw, _, err := simulateRequiredKeysAST(raw, requiredKeys)
+	if err != nil {
 		return err
 	}
 
 	v := viper.New()
 	v.SetConfigType("yaml")
-	if err := v.ReadConfig(bytes.NewReader(raw)); err != nil {
+	if err := v.ReadConfig(bytes.NewReader(effectiveRaw)); err != nil {
 		return fmt.Errorf("配置读取失败: %w", err)
 	}
 
@@ -162,4 +172,53 @@ func validateMirrorURL(idx int, raw string) error {
 	default:
 		return fmt.Errorf("update.mirrors[%d] 协议不支持 %q（仅支持 http/https）", idx, u.Scheme)
 	}
+}
+
+func validateAdminWebDir(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." {
+		return fmt.Errorf("admin.web_dir 不能为相对基准目录 %q", raw)
+	}
+	absWeb, err := filepath.Abs(cleaned)
+	if err != nil {
+		return fmt.Errorf("admin.web_dir 路径无效 %q: %w", raw, err)
+	}
+	if filepath.Dir(absWeb) == absWeb {
+		return fmt.Errorf("admin.web_dir 不能为根目录 %q", raw)
+	}
+	if absCWD, err := filepath.Abs("."); err == nil && isSameOrParentPath(absWeb, absCWD) {
+		return fmt.Errorf("admin.web_dir(%q) 不能指向工作目录或其父目录", raw)
+	}
+	if absCfg, err := filepath.Abs("config.yaml"); err == nil && isSameOrParentPath(absWeb, absCfg) {
+		return fmt.Errorf("admin.web_dir(%q) 不能包含配置文件 config.yaml", raw)
+	}
+	if absData, err := filepath.Abs("data"); err == nil && pathsOverlap(absWeb, absData) {
+		return fmt.Errorf("admin.web_dir(%q) 不能与数据目录 data 重叠", raw)
+	}
+	if absPlugins, err := filepath.Abs("plugins"); err == nil && pathsOverlap(absWeb, absPlugins) {
+		return fmt.Errorf("admin.web_dir(%q) 不能与插件目录 plugins 重叠", raw)
+	}
+	return nil
+}
+
+func isSameOrParentPath(parent, target string) bool {
+	p := filepath.Clean(parent)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(p, t)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func pathsOverlap(a, b string) bool {
+	return isSameOrParentPath(a, b) || isSameOrParentPath(b, a)
 }

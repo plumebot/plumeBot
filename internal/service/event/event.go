@@ -2,8 +2,8 @@ package event
 
 import (
 	"context"
+	"errors"
 	"strconv"
-	"strings"
 	"time"
 
 	"plumebot/internal/domain"
@@ -17,20 +17,22 @@ import (
 
 // EventService 是顶层事件调度编排，组合所有子 service。
 type EventService struct {
-	agent    *agent.AgentService
-	memory   *memory.MemoryService
-	plugin   *plugin.PluginService
-	control  domain.Control
-	botID    string // bot 自身 QQ 号（BuildMessages 的 assistant 角色映射 + bot 回复 UserID）
-	botName  string // bot 展示名（cfg.Bot.Name，空兜底 DefaultBotName）：bot 自身回复的 SenderName，上下文以名代替 QQ 号
-	msgChain Handler
+	agent         *agent.AgentService
+	memory        *memory.MemoryService
+	plugin        *plugin.PluginService
+	control       domain.Control
+	botID         string // bot 自身 QQ 号（BuildMessages 的 assistant 角色映射 + bot 回复 UserID）
+	botName       string // bot 展示名（cfg.Bot.Name，空兜底 DefaultBotName）：bot 自身回复的 SenderName，上下文渲染为 botID(botName)
+	msgChain      Handler
+	outboundChain OutboundHandler
 }
 
 // NewEventService 创建 EventService，注入全部子 service 与中间件配置。
 // botID 为 bot 自身 QQ 号（cfg.Bot.SelfID），空值退化为「窗口内 bot 消息渲染为 user 角色」；
 // botName 为 bot 展示名（cfg.Bot.Name），空 → config.DefaultBotName，用作 bot 自身回复的
-// SenderName（见 botReplyMessage：渲染进上下文时以名代替 QQ 号）。
-// 消息管线顺序固定为：日志 → 限流 → 敏感词 → 末端处理。
+// SenderName（见 botReplyMessage：渲染进上下文时使用复合标识 botID(botName)）。
+// 入站消息管线顺序固定为：日志 → 限流 → 敏感词 → 末端处理；
+// Agent 出站管线顺序固定为：剥除说话人前缀 → 空回复守卫 → 载荷组装 → 发送。
 func NewEventService(
 	agent *agent.AgentService,
 	memory *memory.MemoryService,
@@ -56,7 +58,13 @@ func NewEventService(
 		rateLimitMiddleware(newRateLimiter(mwCfg.RateLimit)),
 		sensitiveWordMiddleware(newSensitiveWordFilter(mwCfg.SensitiveWords)),
 	}
+	outMws := []OutboundMiddleware{
+		stripSpeakerPrefixMiddleware(botID, botName),
+		emptyReplyMiddleware,
+		buildAgentReplyMiddleware,
+	}
 	s.msgChain = chain(mws, s.tail)
+	s.outboundChain = chainOutbound(outMws, sendOutbound)
 	return s
 }
 
@@ -98,8 +106,7 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 		logOutcome(ctx, msg, OutcomeNotTriggered, logger.S("reason", string(d.Reason)))
 		return nil
 	}
-	sender, ok := domain.SenderFrom(ctx)
-	if !ok {
+	if _, ok := domain.SenderFrom(ctx); !ok {
 		logOutcome(ctx, msg, OutcomeNoSender)
 		return nil
 	}
@@ -119,29 +126,23 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 		logOutcome(ctx, msg, OutcomeAgentFail, append(stats.fields(), logger.Err(err))...)
 		return nil
 	}
-	// 剥除 reply 开头可能出现的 "[...]:" 前缀（可能连续出现多个）。
-	for {
-		end := strings.IndexByte(reply, ']')
-		if !strings.HasPrefix(reply, "[") || end < 0 || end+1 >= len(reply) || reply[end+1] != ':' {
-			break
-		}
-		reply = strings.TrimPrefix(reply, reply[:end+2])
-	}
-	if strings.TrimSpace(reply) == "" {
-		logOutcome(ctx, msg, OutcomeEmptyReply, stats.fields()...)
-		return nil
-	}
 
-	// 发送（B-003）。发送失败 = bot 未说话，不记账、不追加窗口。
-	if err := sender.Send(ctx, agentReply(msg, reply)); err != nil {
+	// 出站加工与发送（剥除复读前缀 → 空回复守卫 → 载荷组装 → Sender 发送）。
+	// 发送失败或空回复短路 = bot 未说话，不记账、不追加窗口。
+	draft := &ReplyDraft{Trigger: msg, Text: reply}
+	if err := s.outboundChain(ctx, draft); err != nil {
+		if errors.Is(err, errEmptyReply) {
+			logOutcome(ctx, msg, OutcomeEmptyReply, stats.fields()...)
+			return nil
+		}
 		logOutcome(ctx, msg, OutcomeSendFail, append(stats.fields(), logger.Err(err))...)
 		return nil
 	}
 
-	// 发送成功：窗口追加 bot 回复（持久化到触发消息的会话——私聊下 bot 回复的作者是 botID，
+	// 发送成功：将出站清洗后的文本追加窗口并持久化到触发消息所属会话（私聊下 bot 回复的作者是 botID，
 	// 按自身 SessionKey 会另起 "private:"+botID 孤立会话，须显式并入用户会话）+ OnReplied 记账（B-038）。
 	// 发送成功之后的持久化/记账失败属次要故障，单独 Warn，主结局 agent_replied 保留一行 Info。
-	botMsg := s.botReplyMessage(msg, reply)
+	botMsg := s.botReplyMessage(msg, draft.Text)
 	if full, err := s.memory.PersistMessageToSession(ctx, msg.SessionKey(), botMsg); err != nil {
 		logger.From(ctx).Warn("bot 回复持久化失败",
 			logger.S("group_id", msg.GroupID), logger.Err(err))
@@ -156,27 +157,11 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 	return nil
 }
 
-// agentReply 构造 Agent 文本回复载荷（B-003 entity.Reply）。
-// 群聊统一 @ 触发者（mention 与 auto 一致，P6 联调修复「auto 回复对象不明确」）但**不引用
-// 触发消息**——`[CQ:reply]` 引用预览会带出触发消息原文（含剥除前的 @bot），QQ 客户端把 @自己
-// 渲染为 bot 的 QQ 号，出现「人名后跟两个 bot 的 QQ」；私聊对方唯一，纯文本不 @ 不引用。
-func agentReply(msg entity.Message, reply string) entity.Reply {
-	if msg.MessageType == "group" {
-		return entity.Reply{
-			At:       "sender",
-			Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: reply}},
-		}
-	}
-	return entity.Reply{
-		Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: reply}},
-	}
-}
-
 // botReplyMessage 构造 bot 自身回复的 entity.Message（窗口追加 + SQLite 持久化）。
 // MessageID 用合成 ID（"self:"+UnixNano）：messages.message_id 全局唯一 + INSERT OR IGNORE，
 // 空串会被丢弃/互相覆盖（B-041 相邻边角，仅 bot 回复侧根修；入站 message_id=0 根修仍归 B-041）。
 // SenderName 填 bot 展示名（NewEventService 兜底 DefaultBotName）：bot 自身消息进窗口后再组装时
-// 渲染为 [名称]: 内容 而非 [QQ号]: 内容（speakerText 昵称优先，见架构 §6）。
+// 渲染为 [botID(名称)]: 内容 而非纯 [QQ号]: 内容（speakerText 复合标识，见架构 §6）。
 // 注意：私聊下 UserID=botID 使 SessionKey() 派生 "private:"+botID，持久化须经
 // PersistMessageToSession 显式并入触发消息（用户）的会话，否则 bot 回复永远进不了对话窗（见 respond）。
 func (s *EventService) botReplyMessage(msg entity.Message, reply string) entity.Message {

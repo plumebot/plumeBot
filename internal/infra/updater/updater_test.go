@@ -11,12 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
@@ -203,16 +205,28 @@ func TestVerifyAndExtractZipTarGzAndSecurity(t *testing.T) {
 	}
 
 	t.Run("正常zip解压", func(t *testing.T) {
-		payload := buildTestZipBytes(t, "plumebot.exe", []byte("ok-win"))
+		payload := buildTestZipEntries(t, map[string][]byte{
+			"plumebot.exe":       []byte("ok-win"),
+			"web/index.html":     []byte("<html>ok</html>"),
+			"web/assets/app.js":  []byte("console.log(1)"),
+			"config.yaml":        []byte("should-be-ignored"),
+		})
 		arcPath, hexSum := writeTempArchive(t, exeDir, "ok.zip", payload)
 		staged, err := u.VerifyAndExtract(arcPath, "plumebot_v0.2.0_windows_amd64.zip", hexSum)
 		if err != nil {
 			t.Fatalf("zip 解压失败: %v", err)
 		}
-		defer os.Remove(staged)
-		b, _ := os.ReadFile(staged)
+		defer os.Remove(staged.BinaryPath)
+		defer os.RemoveAll(staged.WebDirPath)
+		b, _ := os.ReadFile(staged.BinaryPath)
 		if string(b) != "ok-win" {
-			t.Fatalf("解压内容不符: %q", string(b))
+			t.Fatalf("解压二进制内容不符: %q", string(b))
+		}
+		if wb, err := os.ReadFile(filepath.Join(staged.WebDirPath, "assets", "app.js")); err != nil || string(wb) != "console.log(1)" {
+			t.Fatalf("解压前端子目录文件不符: err=%v content=%q", err, string(wb))
+		}
+		if _, err := os.Stat(filepath.Join(exeDir, "config.yaml")); !os.IsNotExist(err) {
+			t.Fatal("非白名单条目 config.yaml 不应写入目标目录")
 		}
 		if _, err := os.Stat(arcPath); !os.IsNotExist(err) {
 			t.Fatal("VerifyAndExtract 后应清理临时压缩包")
@@ -220,16 +234,24 @@ func TestVerifyAndExtractZipTarGzAndSecurity(t *testing.T) {
 	})
 
 	t.Run("正常tar.gz解压", func(t *testing.T) {
-		payload := buildTestTarGzBytes(t, "plumebot", []byte("ok-linux"))
+		payload := buildTestTarGzEntries(t, map[string][]byte{
+			"plumebot":          []byte("ok-linux"),
+			"web/index.html":    []byte("<html>ok</html>"),
+			"web/assets/app.js": []byte("console.log(2)"),
+		})
 		arcPath, hexSum := writeTempArchive(t, exeDir, "ok.tar.gz", payload)
 		staged, err := u.VerifyAndExtract(arcPath, "plumebot_v0.2.0_linux_amd64.tar.gz", hexSum)
 		if err != nil {
 			t.Fatalf("tar.gz 解压失败: %v", err)
 		}
-		defer os.Remove(staged)
-		b, _ := os.ReadFile(staged)
+		defer os.Remove(staged.BinaryPath)
+		defer os.RemoveAll(staged.WebDirPath)
+		b, _ := os.ReadFile(staged.BinaryPath)
 		if string(b) != "ok-linux" {
 			t.Fatalf("解压内容不符: %q", string(b))
+		}
+		if wb, err := os.ReadFile(filepath.Join(staged.WebDirPath, "index.html")); err != nil || string(wb) != "<html>ok</html>" {
+			t.Fatalf("解压前端 index.html 不符: err=%v content=%q", err, string(wb))
 		}
 	})
 
@@ -247,6 +269,54 @@ func TestVerifyAndExtractZipTarGzAndSecurity(t *testing.T) {
 		arcPath, hexSum := writeTempArchive(t, exeDir, "slip.zip", payload)
 		if _, err := u.VerifyAndExtract(arcPath, "plumebot_v0.2.0_windows_amd64.zip", hexSum); err == nil {
 			t.Fatal("Zip Slip 条目应被拒绝")
+		}
+	})
+
+	t.Run("缺少web/index.html拒绝并清理暂存", func(t *testing.T) {
+		payload := buildTestZipEntries(t, map[string][]byte{
+			"plumebot.exe":      []byte("ok-win"),
+			"web/assets/app.js": []byte("console.log(1)"),
+		})
+		arcPath, hexSum := writeTempArchive(t, exeDir, "no-index.zip", payload)
+		if _, err := u.VerifyAndExtract(arcPath, "plumebot_v0.2.0_windows_amd64.zip", hexSum); err == nil {
+			t.Fatal("缺少 web/index.html 应被拒绝")
+		}
+		if _, err := os.Stat(u.exePath + ".new"); !os.IsNotExist(err) {
+			t.Fatal("失败后应清理 .new 二进制")
+		}
+		if _, err := os.Stat(u.stagedWebDirPath()); !os.IsNotExist(err) {
+			t.Fatal("失败后应清理 .web.new 暂存目录")
+		}
+	})
+
+	t.Run("超过前端文件数或总大小上限拒绝", func(t *testing.T) {
+		uSmall, err := New(Config{
+			ExecutablePath:   filepath.Join(exeDir, "bot-small.exe"),
+			MaxBinaryBytes:   32,
+			MaxWebTotalBytes: 20,
+			MaxWebFiles:      2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payloadMany := buildTestZipEntries(t, map[string][]byte{
+			"plumebot.exe":    []byte("ok"),
+			"web/index.html":  []byte("1"),
+			"web/a.js":        []byte("2"),
+			"web/b.js":        []byte("3"),
+		})
+		arcPath, hexSum := writeTempArchive(t, exeDir, "many.zip", payloadMany)
+		if _, err := uSmall.VerifyAndExtract(arcPath, "plumebot_v0.2.0_windows_amd64.zip", hexSum); err == nil {
+			t.Fatal("超过 MaxWebFiles 应被拒绝")
+		}
+
+		payloadLarge := buildTestZipEntries(t, map[string][]byte{
+			"plumebot.exe":   []byte("ok"),
+			"web/index.html": bytes.Repeat([]byte("x"), 25),
+		})
+		arcPath2, hexSum2 := writeTempArchive(t, exeDir, "largeweb.zip", payloadLarge)
+		if _, err := uSmall.VerifyAndExtract(arcPath2, "plumebot_v0.2.0_windows_amd64.zip", hexSum2); err == nil {
+			t.Fatal("超过 MaxWebTotalBytes 应被拒绝")
 		}
 	})
 
@@ -314,17 +384,55 @@ func TestApplyBinaryReplaceAndPendingMarker(t *testing.T) {
 		}
 	})
 
-	t.Run("Apply写入更新标记", func(t *testing.T) {
+	t.Run("二进制替换失败时联动回滚前端目录", func(t *testing.T) {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "bot.exe")
+		stagedBin := filepath.Join(dir, "bot.exe.new")
+		webDir := filepath.Join(dir, "web")
+		stagedWeb := filepath.Join(dir, ".web.new")
+		_ = os.WriteFile(exe, []byte("old-bin"), 0o644)
+		_ = os.WriteFile(stagedBin, []byte("new-bin"), 0o644)
+		_ = os.MkdirAll(webDir, 0o755)
+		_ = os.MkdirAll(stagedWeb, 0o755)
+		_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("old-web"), 0o644)
+		_ = os.WriteFile(filepath.Join(stagedWeb, "index.html"), []byte("new-web"), 0o644)
+
+		failBin := func(src, dst string) error {
+			if src == stagedBin {
+				return errors.New("simulated binary move failure")
+			}
+			return os.Rename(src, dst)
+		}
+		err := applyUpdateFiles(exe, webDir, entity.StagedUpdate{BinaryPath: stagedBin, WebDirPath: stagedWeb}, true, failBin)
+		if err == nil {
+			t.Fatal("二进制替换失败应返回错误")
+		}
+		if gotBin, _ := os.ReadFile(exe); string(gotBin) != "old-bin" {
+			t.Fatalf("二进制应回滚为 old-bin, 实际 %q", string(gotBin))
+		}
+		if gotWeb, _ := os.ReadFile(filepath.Join(webDir, "index.html")); string(gotWeb) != "old-web" {
+			t.Fatalf("前端目录应联动回滚为 old-web, 实际 %q", string(gotWeb))
+		}
+	})
+
+	t.Run("Apply双资产替换并写入更新标记", func(t *testing.T) {
 		dir := t.TempDir()
 		dataDir := filepath.Join(dir, "data")
 		exe := filepath.Join(dir, "bot")
-		staged := filepath.Join(dir, "bot.new")
+		stagedBin := filepath.Join(dir, "bot.new")
+		webDir := filepath.Join(dir, "web")
+		stagedWeb := filepath.Join(dir, ".web.new")
 		_ = os.WriteFile(exe, []byte("v1"), 0o755)
-		_ = os.WriteFile(staged, []byte("v2"), 0o755)
+		_ = os.WriteFile(stagedBin, []byte("v2"), 0o755)
+		_ = os.MkdirAll(webDir, 0o755)
+		_ = os.MkdirAll(stagedWeb, 0o755)
+		_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("web-v1"), 0o644)
+		_ = os.WriteFile(filepath.Join(stagedWeb, "index.html"), []byte("web-v2"), 0o644)
 
 		u, err := New(Config{
 			ExecutablePath: exe,
 			DataDir:        dataDir,
+			WebDir:         webDir,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -332,8 +440,11 @@ func TestApplyBinaryReplaceAndPendingMarker(t *testing.T) {
 		if err := u.CheckWritable(); err != nil {
 			t.Fatalf("CheckWritable 失败: %v", err)
 		}
-		if err := u.Apply(staged, "v0.1.0", "v0.2.0"); err != nil {
+		if err := u.Apply(entity.StagedUpdate{BinaryPath: stagedBin, WebDirPath: stagedWeb}, "v0.1.0", "v0.2.0"); err != nil {
 			t.Fatalf("Apply 失败: %v", err)
+		}
+		if gotWeb, _ := os.ReadFile(filepath.Join(webDir, "index.html")); string(gotWeb) != "web-v2" {
+			t.Fatalf("Apply 后前端应更新为 web-v2, 实际 %q", string(gotWeb))
 		}
 		if _, err := os.Stat(config.UpdatePendingPath(dataDir)); err != nil {
 			t.Fatalf("Apply 后应写入更新标记: %v", err)
@@ -341,16 +452,223 @@ func TestApplyBinaryReplaceAndPendingMarker(t *testing.T) {
 	})
 }
 
-func buildTestZipBytes(t *testing.T, entryName string, content []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.Create(entryName)
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDownloadArchiveStalledDirectFallsBackToMirror(t *testing.T) {
+	payload := buildTestZipBytes(t, "plumebot.exe", []byte("mirror-ok"))
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	directURL := "https://github.example.invalid/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip"
+	mirrorPrefix := "https://mirror.example.invalid/"
+
+	u, err := New(Config{
+		WebBaseURL:        "https://github.example.invalid",
+		Mirrors:           []string{mirrorPrefix},
+		ExecutablePath:    filepath.Join(t.TempDir(), "bot.exe"),
+		StreamIdleTimeout: 40 * time.Millisecond,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Write(content); err != nil {
+
+	var directHits, mirrorHits int
+	u.dlClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case directURL:
+				directHits++
+				pr, pw := io.Pipe()
+				go func() {
+					_, _ = pw.Write([]byte("partial-"))
+					<-req.Context().Done()
+					_ = pw.CloseWithError(req.Context().Err())
+				}()
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(payload)),
+					Body:          pr,
+					Header:        make(http.Header),
+				}, nil
+			case mirrorPrefix + directURL:
+				mirrorHits++
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(payload)),
+					Body:          io.NopCloser(bytes.NewReader(payload)),
+					Header:        make(http.Header),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader("not found")),
+					Header:     make(http.Header),
+				}, nil
+			}
+		}),
+	}
+
+	outerCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	archivePath, gotSHA, err := u.DownloadArchive(outerCtx, "v0.2.0", entity.ReleaseAsset{
+		Name:        "plumebot_v0.2.0_windows_amd64.zip",
+		Size:        int64(len(payload)),
+		SHA256:      hexSum,
+		DownloadURL: directURL,
+	}, nil)
+	if err != nil {
+		t.Fatalf("直连僵死后应回退镜像成功: %v", err)
+	}
+	defer os.Remove(archivePath)
+
+	if outerCtx.Err() != nil {
+		t.Fatalf("外层 ctx 不应被单次空闲超时取消: %v", outerCtx.Err())
+	}
+	if directHits != 1 || mirrorHits != 1 {
+		t.Fatalf("请求次数异常: direct=%d mirror=%d", directHits, mirrorHits)
+	}
+	if gotSHA != hexSum {
+		t.Fatalf("SHA256 = %q, want %q", gotSHA, hexSum)
+	}
+	gotBytes, err := os.ReadFile(archivePath)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("镜像下载内容不符: err=%v len=%d", err, len(gotBytes))
+	}
+}
+
+func TestFetchReleaseByTagMirrorFallback(t *testing.T) {
+	u, err := New(Config{
+		WebBaseURL:     "https://github.example.invalid",
+		Mirrors:        []string{"https://mirror.example.invalid/"},
+		ExecutablePath: filepath.Join(t.TempDir(), "bot.exe"),
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+
+	u.apiClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			urlStr := req.URL.String()
+			if !strings.HasPrefix(urlStr, "https://mirror.example.invalid/") {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Body:       io.NopCloser(strings.NewReader("bad gateway")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			switch {
+			case strings.HasSuffix(urlStr, "/releases/download/v0.2.0/manifest.json"):
+				body, _ := json.Marshal(manifestDTO{
+					TagName: "v0.2.0",
+					Body:    "older target",
+					Assets: []manifestAssetDTO{{
+						Name:   "plumebot_v0.2.0_windows_amd64.zip",
+						OS:     "windows",
+						Arch:   "amd64",
+						Size:   100,
+						SHA256: "sha-v020",
+					}},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+			case strings.HasSuffix(urlStr, "/releases/download/v0.4.0-rc.1/manifest.json"):
+				body, _ := json.Marshal(manifestDTO{
+					TagName:    "v0.4.0-rc.1",
+					Prerelease: true,
+					Body:       "rc notes",
+					Assets: []manifestAssetDTO{{
+						Name:   "plumebot_v0.4.0-rc.1_windows_amd64.zip",
+						OS:     "windows",
+						Arch:   "amd64",
+						Size:   200,
+						SHA256: "sha-rc1",
+					}},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+			case strings.HasSuffix(urlStr, "/releases/download/v0.9.9/manifest.json"):
+				body, _ := json.Marshal(manifestDTO{TagName: "v0.1.0"})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+			}
+		}),
+	}
+
+	rel, source, err := u.FetchReleaseByTag(context.Background(), "v0.2.0")
+	if err != nil {
+		t.Fatalf("FetchReleaseByTag(v0.2.0) 失败: %v", err)
+	}
+	if source != entity.ReleaseSourceMirror || rel.Tag != "v0.2.0" || len(rel.Assets) != 1 || rel.Assets[0].SHA256 != "sha-v020" {
+		t.Fatalf("v0.2.0 解析不符: source=%q rel=%+v", source, rel)
+	}
+
+	rcRel, source, err := u.FetchReleaseByTag(context.Background(), "v0.4.0-rc.1")
+	if err != nil {
+		t.Fatalf("FetchReleaseByTag(v0.4.0-rc.1) 失败: %v", err)
+	}
+	if source != entity.ReleaseSourceMirror || !rcRel.Prerelease || rcRel.Assets[0].SHA256 != "sha-rc1" {
+		t.Fatalf("v0.4.0-rc.1 解析不符: source=%q rel=%+v", source, rcRel)
+	}
+
+	if _, _, err := u.FetchReleaseByTag(context.Background(), "v0.9.9"); !errors.Is(err, entity.ErrUpstreamUnavailable) {
+		t.Fatalf("tag_name 被篡改应拒绝并报 ErrUpstreamUnavailable，实际 %v", err)
+	}
+}
+
+func TestNewRejectsUnsafeWebDir(t *testing.T) {
+	root := t.TempDir()
+	exeDir := filepath.Join(root, "app")
+	exePath := filepath.Join(exeDir, "bot.exe")
+	dataDir := filepath.Join(root, "data")
+	cfgPath := filepath.Join(root, "config.yaml")
+
+	cases := []struct {
+		name   string
+		webDir string
+	}{
+		{"程序所在目录", exeDir},
+		{"程序父目录", root},
+		{"根目录", filepath.VolumeName(root) + string(filepath.Separator)},
+		{"数据目录", dataDir},
+		{"数据目录子目录", filepath.Join(dataDir, "web")},
+		{"配置文件路径", cfgPath},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(Config{
+				ExecutablePath: exePath,
+				DataDir:        dataDir,
+				ConfigPath:     cfgPath,
+				WebDir:         tc.webDir,
+			}); err == nil {
+				t.Fatalf("%s (%q) 应被 updater.New 拒绝", tc.name, tc.webDir)
+			}
+		})
+	}
+}
+
+func buildTestZipBytes(t *testing.T, entryName string, content []byte) []byte {
+	t.Helper()
+	return buildTestZipEntries(t, map[string][]byte{entryName: content})
+}
+
+func buildTestZipEntries(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for entryName, content := range entries {
+		w, err := zw.Create(entryName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
@@ -358,20 +676,22 @@ func buildTestZipBytes(t *testing.T, entryName string, content []byte) []byte {
 	return buf.Bytes()
 }
 
-func buildTestTarGzBytes(t *testing.T, entryName string, content []byte) []byte {
+func buildTestTarGzEntries(t *testing.T, entries map[string][]byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gw)
-	if err := tw.WriteHeader(&tar.Header{
-		Name: entryName,
-		Mode: 0o755,
-		Size: int64(len(content)),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write(content); err != nil {
-		t.Fatal(err)
+	for entryName, content := range entries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name: entryName,
+			Mode: 0o755,
+			Size: int64(len(content)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)

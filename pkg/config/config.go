@@ -79,6 +79,7 @@ const (
 	DefaultAdminPort            = 9321  // admin.port 空 → 9321（起始端口，被占用逐次 +1）
 	MaxAdminPort                = 10024 // 端口扫描上限（含；全范围占用仅告警）
 	DefaultAdminTokenTTLSeconds = 86400 // admin.token_ttl_seconds ≤0 → 24h
+	DefaultAdminWebDir          = "web" // admin.web_dir 空 → 优先 <程序目录>/web，本地开发回退 ./web/dist
 
 	// 自动更新默认值（P8-002 起由消费方兜底）。
 	DefaultUpdateEnabled = true
@@ -278,6 +279,8 @@ type AdminConfig struct {
 	JWTSecret string `mapstructure:"jwt_secret"`
 	// TokenTTLSeconds 登录 token 有效期（秒）；≤0 → DefaultAdminTokenTTLSeconds。
 	TokenTTLSeconds int `mapstructure:"token_ttl_seconds"`
+	// WebDir 前端静态资源目录；空 → 消费方按 <程序目录>/web → ./web/dist → ./web 兜底。
+	WebDir string `mapstructure:"web_dir"`
 }
 
 // UpdateConfig 包含在线自动更新配置（P8-002）。

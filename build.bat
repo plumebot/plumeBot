@@ -2,10 +2,47 @@
 setlocal
 
 go version
+node -v
 
 set CGO_ENABLED=0
 set GOARCH=amd64
 
+set WEB_ANS=
+set /p WEB_ANS=Build Frontend (builds\web)? [y/n]: 
+if /i not "%WEB_ANS%"=="y" goto skip_web
+
+echo === plumebot frontend build ===
+pushd web
+if not exist node_modules (
+    call npm.cmd install
+    if errorlevel 1 (
+        popd
+        echo [FAILED] npm install
+        exit /b 1
+    )
+)
+call npm.cmd run build
+if errorlevel 1 (
+    popd
+    echo [FAILED] frontend build
+    exit /b 1
+)
+popd
+
+if exist builds\web rmdir /s /q builds\web
+mkdir builds\web
+xcopy /e /i /y /q web\dist\* builds\web\ >nul
+if errorlevel 1 (
+    echo [FAILED] copy builds\web
+    exit /b 1
+)
+echo [OK] builds\web
+goto ask_windows
+
+:skip_web
+echo [SKIP] builds\web
+
+:ask_windows
 set WIN_ANS=
 set /p WIN_ANS=Build Windows (bot.exe)? [y/n]: 
 if /i not "%WIN_ANS%"=="y" goto skip_windows

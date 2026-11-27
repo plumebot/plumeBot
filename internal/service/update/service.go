@@ -220,13 +220,28 @@ func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
 	}
 
 	releases, source, err := s.provider.FetchReleases(bgCtx)
+	var (
+		rel   entity.ReleaseInfo
+		asset entity.ReleaseAsset
+		ok    bool
+	)
+	if err == nil {
+		s.setCachedReleases(releases, source, s.now())
+		rel, asset, ok = s.findUpgradeTarget(releases, targetTag)
+	}
+	if err != nil || (!ok && source == entity.ReleaseSourceMirror) {
+		if singleRel, _, tagErr := s.provider.FetchReleaseByTag(bgCtx, targetTag); tagErr == nil && singleRel != nil {
+			rel, asset, ok = s.findUpgradeTarget([]entity.ReleaseInfo{*singleRel}, targetTag)
+			err = nil
+		} else if err != nil {
+			fail("获取版本清单失败", tagErr)
+			return
+		}
+	}
 	if err != nil {
 		fail("获取版本清单失败", err)
 		return
 	}
-	s.setCachedReleases(releases, source, s.now())
-
-	rel, asset, ok := s.findUpgradeTarget(releases, targetTag)
 	if !ok {
 		fail("未找到匹配当前平台的可用升级包", fmt.Errorf("%w: %s (%s/%s)", entity.ErrNoUpgradeAvailable, targetTag, s.current.OS, s.current.Arch))
 		return
@@ -242,21 +257,21 @@ func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
 	}
 
 	s.setStage(entity.UpdateStageVerifying, asset.Size, asset.Size, 100, "正在校验并解压更新包…")
-	stagedPath, err := s.provider.VerifyAndExtract(archivePath, asset.Name, expectedSHA)
+	staged, err := s.provider.VerifyAndExtract(archivePath, asset.Name, expectedSHA)
 	if err != nil {
 		fail("校验或解压更新包失败", err)
 		return
 	}
 
 	s.setStage(entity.UpdateStagePrechecking, asset.Size, asset.Size, 100, "正在预检新版本与配置兼容性…")
-	if err := s.provider.Precheck(bgCtx, stagedPath); err != nil {
+	if err := s.provider.Precheck(bgCtx, staged); err != nil {
 		fail("新版本预检未通过，已中止替换", err)
 		return
 	}
 
-	s.setStage(entity.UpdateStageApplying, asset.Size, asset.Size, 100, "正在替换可执行文件…")
-	if err := s.provider.Apply(stagedPath, s.current.Version, rel.Tag); err != nil {
-		fail("替换可执行文件失败", err)
+	s.setStage(entity.UpdateStageApplying, asset.Size, asset.Size, 100, "正在替换可执行文件与前端静态资源…")
+	if err := s.provider.Apply(staged, s.current.Version, rel.Tag); err != nil {
+		fail("替换可执行文件与前端资源失败", err)
 		return
 	}
 

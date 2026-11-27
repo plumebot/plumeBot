@@ -81,6 +81,7 @@ func run() (bool, string) {
 		logger.Fatal("配置校验失败", logger.Err(err))
 	}
 	logger.SetLevel(cfg.Log.Level)
+	updater.CleanupWebResiduals(cfg.Admin.WebDir)
 
 	// 2. 创建 infra 实现
 	ctx := context.Background()
@@ -294,9 +295,16 @@ func run() (bool, string) {
 		Mirrors:    cfg.Update.Mirrors,
 		ConfigPath: "config.yaml",
 		DataDir:    dataDir,
+		WebDir:     cfg.Admin.WebDir,
 	})
 	if updaterErr != nil {
 		logger.Warn("初始化自动更新器失败，在线更新不可用", logger.Err(updaterErr))
+	}
+	var exePath string
+	if updaterInfra != nil {
+		exePath = updaterInfra.ExecutablePath()
+	} else {
+		exePath, _ = os.Executable()
 	}
 	updateSvc := updatesvc.NewService(updatesvc.Options{
 		Enabled:         cfg.Update.IsEnabled() && updaterErr == nil,
@@ -315,19 +323,13 @@ func run() (bool, string) {
 	// 5.2 web 服务（P7-001 升级为配置管理控制台）：
 	//   - admin.enabled=true：jwt secret 解析 → admin service → handler/web.NewRouter（/ping + /api/v1 + 前端页）
 	//     → 端口扫描监听（admin.port 起，被占用逐次 +1，扫描至 MaxAdminPort；全失败仅告警返回 nil）；
-	//   - false：回退仅健康检查 /ping（newWebServer，硬编码 127.0.0.1:8080）。
-	// ListenAndServe 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
+	//   - false：回退仅健康检查 /ping（startPingWeb，回环绑定 127.0.0.1:<admin.port>，端口占用短重试/顺延）。
+	// ListenAndServe/Serve 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, dataDir, storageInfra, memorySvc, updateSvc)
+		web = startAdminWeb(*cfg, dataDir, exePath, storageInfra, memorySvc, updateSvc)
 	} else {
-		web = newWebServer(strconv.Itoa(cfg.Admin.Port))
-		go func() {
-			logger.Info("web 服务启动", logger.S("addr", strconv.Itoa(cfg.Admin.Port)))
-			if err := web.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("web 服务异常退出", logger.Err(err))
-			}
-		}()
+		web = startPingWeb(cfg.Admin.Port)
 	}
 
 	// 5.3 启动 onebot 连接（goroutine）：ZeroBot 无官方优雅停止 API
@@ -360,12 +362,6 @@ func run() (bool, string) {
 	}
 	logger.Info("web 服务已关闭，清理剩余资源（插件 → 召回索引 → 存储 → 日志）")
 
-	var exePath string
-	if updaterInfra != nil {
-		exePath = updaterInfra.ExecutablePath()
-	} else {
-		exePath, _ = os.Executable()
-	}
 	return shouldRestart, exePath
 }
 
@@ -381,7 +377,7 @@ const (
 // JWT secret 解析 → admin service → 日志查询 service（infra/logfile 读 zap JSON 日志文件，
 // 架构 §17.6）→ handler/web.NewRouter → 端口扫描监听。
 // 返回的 *http.Server 供优雅关闭；全端口占用时返回 nil（打破 shutdown 判空）。
-func startAdminWeb(cfg config.Config, dataDir string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
+func startAdminWeb(cfg config.Config, dataDir, exePath string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
 		logger.Fatal("解析 admin JWT 密钥失败", logger.Err(err))
@@ -390,17 +386,111 @@ func startAdminWeb(cfg config.Config, dataDir string, store domain.Storage, memS
 	if ttl <= 0 {
 		ttl = time.Duration(config.DefaultAdminTokenTTLSeconds) * time.Second
 	}
-	port := cfg.Admin.Port
-	if port <= 0 {
-		port = config.DefaultAdminPort
-	}
+	port := adminEffectivePort(cfg.Admin.Port)
 	mgr := jwt.NewManager(secret, ttl)
 	adminSvc := admin.NewService(store, memSvc, mgr)
 	// 日志浏览依赖：读取 pkg/logger 实际生效目录（~/.plumebot/logs）下的 JSON 日志文件。
 	logDir := logger.Dir()
 	logSvc := logsvc.New(logfile.New(logDir))
 	logger.Info("日志浏览已启用", logger.S("logs_dir", logDir))
-	return newAdminWebServer(web.NewRouter(adminSvc, logSvc, updateSvc, mgr), port)
+	webDir, webFound := resolveAdminWebDir(cfg.Admin.WebDir, exePath)
+	if webFound {
+		logger.Info("前端静态资源目录已就绪", logger.S("web_dir", webDir))
+	} else {
+		logger.Warn("未找到前端入口 index.html，管理页面暂不可访问（放置前端文件后刷新即生效，API 不受影响）", logger.S("web_dir", webDir))
+	}
+	return newAdminWebServer(web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir), port)
+}
+
+// adminEffectivePort 返回管理/探针 web 服务生效起始端口（≤0 回退 DefaultAdminPort）。
+func adminEffectivePort(port int) int {
+	if port <= 0 {
+		return config.DefaultAdminPort
+	}
+	return port
+}
+
+// startPingWeb 启动仅暴露 /ping 的存活探针服务（admin.enabled=false 时回退），回环绑定并支持起始端口短重试与顺延。
+func startPingWeb(port int) *http.Server {
+	effectivePort := adminEffectivePort(port)
+	l, addr := listenAdminPort(effectivePort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
+	if l == nil {
+		logger.Warn("web 探针服务未启动：端口范围被占用",
+			logger.I("start_port", effectivePort), logger.I("max_port", config.MaxAdminPort))
+		return nil
+	}
+	srv := newWebServer(addr)
+	go func() {
+		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("web 服务异常退出", logger.Err(err))
+		}
+	}()
+	logger.Info("web 服务启动", logger.S("addr", addr))
+	return srv
+}
+
+// resolveAdminWebDir 解析管理前端静态资源目录，按优先级探测：
+//  1. 显式配置的 admin.web_dir（非空时直接使用，不再回退）；
+//  2. <可执行文件目录>/web（生产发布/自更新默认目录）；
+//  3. ./web/dist（本地源码构建默认输出目录）；
+//  4. ./web（工作目录兜底）。
+//
+// 未构建的 Vite 源码目录（含 vite.config.*、package.json+src/main.js 或 /src/main.js 入口）会被排除，
+// 避免在仓库根目录编译或 go run 时误把开发态源码当成构建产物。
+func resolveAdminWebDir(configured, exePath string) (string, bool) {
+	return resolveAdminWebDirFrom(configured, exePath, ".")
+}
+
+func resolveAdminWebDirFrom(configured, exePath, workDir string) (string, bool) {
+	if trimmed := strings.TrimSpace(configured); trimmed != "" {
+		return trimmed, isReadyWebDir(trimmed)
+	}
+	var exeWeb string
+	var candidates []string
+	if strings.TrimSpace(exePath) != "" {
+		exeWeb = filepath.Join(filepath.Dir(exePath), config.DefaultAdminWebDir)
+		candidates = append(candidates, exeWeb)
+	}
+	distDir := filepath.Join(workDir, "web", "dist")
+	workWeb := filepath.Join(workDir, config.DefaultAdminWebDir)
+	candidates = append(candidates, distDir, workWeb)
+	for _, cand := range candidates {
+		if isReadyWebDir(cand) {
+			return cand, true
+		}
+	}
+	if exeWeb != "" && !isViteSourceDir(exeWeb) {
+		return exeWeb, false
+	}
+	return distDir, false
+}
+
+func isReadyWebDir(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "index.html"))
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return false
+	}
+	return !isViteSourceDir(dir)
+}
+
+func isViteSourceDir(dir string) bool {
+	for _, cfgName := range []string{"vite.config.js", "vite.config.ts"} {
+		if info, err := os.Stat(filepath.Join(dir, cfgName)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	if pkgInfo, err := os.Stat(filepath.Join(dir, "package.json")); err == nil && !pkgInfo.IsDir() {
+		if mainInfo, err := os.Stat(filepath.Join(dir, "src", "main.js")); err == nil && !mainInfo.IsDir() {
+			return true
+		}
+	}
+	idxPath := filepath.Join(dir, "index.html")
+	if info, err := os.Stat(idxPath); err == nil && !info.IsDir() && info.Size() <= 64*1024 {
+		if raw, err := os.ReadFile(idxPath); err == nil && strings.Contains(string(raw), "/src/main.js") {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveAdminJWTSecret 解析管理后端 JWT 密钥：

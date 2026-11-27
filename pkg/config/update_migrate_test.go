@@ -289,6 +289,13 @@ func TestValidateAndCheckFile(t *testing.T) {
 		{"非法update.proxy_url协议", func(c *Config) { c.Update.ProxyURL = "ftp://127.0.0.1:21" }},
 		{"非法update.mirrors空元素", func(c *Config) { c.Update.Mirrors = []string{""} }},
 		{"非法update.mirrors协议", func(c *Config) { c.Update.Mirrors = []string{"socks5://127.0.0.1:1080"} }},
+		{"非法admin.web_dir点路径", func(c *Config) { c.Admin.WebDir = "." }},
+		{"非法admin.web_dir上级路径", func(c *Config) { c.Admin.WebDir = ".." }},
+		{"非法admin.web_dir根目录", func(c *Config) { c.Admin.WebDir = string(filepath.Separator) }},
+		{"非法admin.web_dir命中data", func(c *Config) { c.Admin.WebDir = "data" }},
+		{"非法admin.web_dir命中data子目录", func(c *Config) { c.Admin.WebDir = filepath.Join("data", "sub") }},
+		{"非法admin.web_dir命中plugins", func(c *Config) { c.Admin.WebDir = "plugins" }},
+		{"非法admin.web_dir命中config.yaml", func(c *Config) { c.Admin.WebDir = "config.yaml" }},
 	}
 
 	for _, tc := range invalidCases {
@@ -303,4 +310,51 @@ func TestValidateAndCheckFile(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("合法自定义admin.web_dir通过校验", func(t *testing.T) {
+		cfg := baseValid()
+		cfg.Admin.WebDir = "custom-web"
+		if err := Validate(cfg); err != nil {
+			t.Fatalf("合法 admin.web_dir 应通过 Validate: %v", err)
+		}
+	})
+
+	t.Run("CheckFile内存模拟补全且绝不写盘", func(t *testing.T) {
+		path := writeTempConfig(t, legacyConfigWithComments)
+		if err := CheckFile(path); err != nil {
+			t.Fatalf("旧版有效配置应通过 CheckFile: %v", err)
+		}
+
+		// 模拟新版本在 requiredKeys 新增必填字段时，仅在内存补全即可通过预检，且磁盘文件零改动。
+		minimalOld := "bot:\n  name: OldBot\n"
+		oldPath := writeTempConfig(t, minimalOld)
+		if err := CheckFile(oldPath); err == nil {
+			t.Fatal("缺少 llm.models 且未列入 requiredKeys 时 CheckFile 应报错")
+		}
+		if err := checkConfigWithRequiredKeys(oldPath, [][]string{
+			{"llm", "models"},
+			{"llm", "chat_model"},
+			{"update", "enabled"},
+		}); err != nil {
+			t.Fatalf("内存模拟补全必要键后应通过校验: %v", err)
+		}
+		after, err := os.ReadFile(oldPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != minimalOld {
+			t.Fatalf("CheckFile 不得修改原文件，实际内容:\n%s", string(after))
+		}
+		if _, err := os.Stat(oldPath + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("CheckFile 不得生成 .bak 备份: %v", err)
+		}
+	})
+
+	t.Run("CheckFile拦截update字段类型错误", func(t *testing.T) {
+		bad := "llm:\n  models:\n    - name: chat\n      model: m1\n  chat_model: chat\nupdate: not-a-map\n"
+		path := writeTempConfig(t, bad)
+		if err := CheckFile(path); err == nil {
+			t.Fatal("update 类型错误应被 CheckFile 拦截")
+		}
+	})
 }

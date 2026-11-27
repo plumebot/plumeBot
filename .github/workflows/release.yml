@@ -45,6 +45,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build frontend
+        working-directory: web
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -s dist/index.html
+
       - name: Run go vet and unit tests
         shell: bash
         run: |
@@ -70,13 +86,14 @@ jobs:
             local stage_dir="stage/linux_${arch}"
             local bin_path="${stage_dir}/plumebot"
             local archive="dist/plumebot_${TAG}_linux_${arch}.tar.gz"
-            mkdir -p "${stage_dir}"
+            mkdir -p "${stage_dir}/web"
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${bin_path}" ./cmd/bot/
             chmod 0755 "${bin_path}"
             if [[ "${arch}" == "amd64" ]]; then
               "${bin_path}" --version | grep -F "${TAG}"
             fi
-            tar -C "${stage_dir}" -czf "${archive}" plumebot
+            cp -r web/dist/. "${stage_dir}/web/"
+            tar -C "${stage_dir}" -czf "${archive}" plumebot web
           }
 
           build_windows() {
@@ -86,11 +103,16 @@ jobs:
             local archive="dist/plumebot_${TAG}_windows_${arch}.zip"
             mkdir -p "${stage_dir}"
             CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${bin_path}" ./cmd/bot/
-            python3 - "${bin_path}" "${archive}" <<'PYEOF'
-          import sys, zipfile
-          bin_path, archive = sys.argv[1], sys.argv[2]
+            python3 - "${bin_path}" "web/dist" "${archive}" <<'PYEOF'
+          import os, sys, zipfile
+          bin_path, web_dist, archive = sys.argv[1], sys.argv[2], sys.argv[3]
           with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
               zf.write(bin_path, arcname="plumebot.exe")
+              for root, _, files in os.walk(web_dist):
+                  for name in sorted(files):
+                      full_path = os.path.join(root, name)
+                      rel_path = os.path.relpath(full_path, web_dist).replace(os.sep, "/")
+                      zf.write(full_path, arcname=f"web/{rel_path}")
           PYEOF
           }
 

@@ -9,7 +9,7 @@
 
 ## 1. 背景与目标
 
-PlumeBot 当前已是纯 Go、零 CGO（`CGO_ENABLED=0` + `modernc.org/sqlite`）的单二进制交付项目，管理前端单页（`internal/handler/web/static/index.html`）与默认配置模板（`pkg/config/config.default.yaml`）均通过 `//go:embed` 嵌入二进制。为降低多平台部署与版本升级的运维成本，本期规划端到端的自动更新闭环：
+PlumeBot 当前已是纯 Go、零 CGO（`CGO_ENABLED=0` + `modernc.org/sqlite`）的跨平台交付项目，默认配置模板（`pkg/config/config.default.yaml`）通过 `//go:embed` 嵌入二进制，管理前端位于根目录 `web/`（Vue 3 + Vite 构建产物，运行时由磁盘目录动态加载，并随 Release 压缩包分发与同步自更新）。为降低多平台部署与版本升级的运维成本，本期规划端到端的自动更新闭环：
 
 1. **CI/CD 多平台发布**：GitHub Actions 在 **`main` 分支**对应的 `v*` Tag 上自动交叉编译 `linux/windows × amd64/arm64` 共 4 个平台的压缩包产物并发布至 GitHub Releases；
 2. **兜底加速与安全校验**：支持直连、可选代理与镜像加速前缀两阶段兜底拉取版本元数据与产物压缩包，强制校验 SHA256，且**仅允许升级到严格更新的版本（禁止降级）**；
@@ -27,7 +27,7 @@ PlumeBot 当前已是纯 Go、零 CGO（`CGO_ENABLED=0` + `modernc.org/sqlite`�
 - **版本元数据与 CLI 干跑**：`pkg/version`（`ldflags` 注入 + 纯标准库 SemVer 解析比较）及 `cmd/bot` 的 `--version` / `--check-config` 命令行支持；
 - **配置扩展与按需补全**：`pkg/config` 新增 `update` 配置段（遵守 B-006 双处同步）、`data/.update_pending` 更新标记门控、`yaml.v3` AST 无损补全与 `config.Validate` 硬必填校验；
 - **自更新核心链路**：`internal/domain` 更新接口与纯实体、`internal/infra/updater` 下载/校验/解压/预检/跨平台替换重启实现、`internal/service/update` 缓存/过滤/状态机/互斥锁、`cmd/bot/main.go` 重启通道与起始端口短重试；
-- **管理后端与前端页**：`internal/handler/web/handler_system.go`（`/api/v1/system/*`）+ `dto` + `static/index.html`「更多 ▾ → 系统更新」栏目。
+- **管理后端与前端页**：`internal/handler/web/handler_system.go`（`/api/v1/system/*`）+ `dto` + `web/src/components/tabs/SystemTab.vue`「系统更新」栏目。
 
 ### 本期不包含（明确排除）
 
@@ -144,7 +144,7 @@ flowchart TB
 | `internal/infra/updater/` | 实现 `domain.UpdateProvider`：GitHub Releases API 客户端、镜像兜底解析、流式下载进度上报、SHA256 校验、防 Zip Slip 解压、子进程 `--version` / `--check-config` 预检、`restart_unix.go` 与 `restart_windows.go`（build tag 隔离）。 |
 | `internal/service/update/` | 实现 `domain.UpdateService`：5 分钟版本列表缓存、SemVer「仅升不降」过滤、防并发互斥锁、异步状态机流转、审计日志、写入 `data/.update_pending` 并触发主进程重启回调。 |
 | `internal/handler/web/handler_system.go` | 挂载 `/api/v1/system/*`（JWT 鉴权组 `authed` 下），编排 `dto/request/system.go` 与 `dto/response/system.go`。 |
-| `internal/handler/web/static/index.html` | 在顶栏「更多 ▾」增加「系统更新」Tab，保持单文件 `go:embed` 零外部前端依赖。 |
+| `web/src/components/tabs/SystemTab.vue` | 「系统更新」Tab，Vue 3 + Vite 构建产物随归档包 `web/` 目录同步更新。 |
 
 ---
 
@@ -237,8 +237,8 @@ flowchart TD
 3. **安全解压**：
    - 使用标准库 `archive/zip`（Windows）与 `compress/gzip` + `archive/tar`（Linux）；
    - 校验压缩包内路径不含 `..`、盘符或绝对路径（防 Zip Slip）；
-   - 通过 `io.LimitReader` 限制单个可执行文件解压上限（如 `200 MiB`，防压缩炸弹）；
-   - 仅提取单文件二进制到 `<exeDir>/<exeBase>.new`（Linux 赋权 `0755`）。
+   - 通过 `io.LimitReader` 限制单个可执行文件解压上限（如 `200 MiB`）与前端目录总量/文件数上限（`50 MiB` / `1000` 个文件），防压缩炸弹；
+   - 仅提取白名单内单文件二进制到 `<exeDir>/<exeBase>.new`（Linux 赋权 `0755`）及 `web/**` 到同分区暂存目录 `.web.new/`（且强制校验 `web/index.html` 存在非空）。
 
 ---
 
@@ -262,12 +262,13 @@ flowchart LR
 
 目标路径通过 `os.Executable()` + `filepath.EvalSymlinks` 解析，**严格保留用户原有的可执行文件名**（无论是 `bot.exe`、`plumebot.exe` 还是 `bot-linux`）。
 
+- **前端目录替换**：先将现有 `web/` 备份为 `web.old`（Windows 含短重试）并将 `.web.new/` 移入 `web/`；若后续二进制替换失败则自动联动回滚 `web.old` → `web/`。
 - **Linux**：直接 `os.Rename(newPath, exePath)` 原子替换正在运行的二进制文件 inode。
 - **Windows**：
   1. 若存在历史残留 `<exe>.old`，先尝试清理；
   2. 将正在运行的原文件重命名为 `<exe>.old`（Windows 允许重命名运行中的 `.exe`）；
-  3. 将 `<exe>.new` 重命名为 `<exe>`；**若此步失败，立即把 `<exe>.old` 改回原名完成回滚**；
-  4. **启动清理**：新版进程每次启动初期容错清理同目录下的 `*.old` 残留（若旧进程句柄尚未完全释放，可短间隔重试数次；失败仅记 Debug 日志，不阻断启动）。
+  3. 将 `<exe>.new` 重命名为 `<exe>`；**若此步失败，立即把 `<exe>.old` 改回原名并联动回滚前端目录**；
+  4. **启动清理**：新版进程每次启动初期容错清理同目录下的 `*.old`、`*.new`、`web.old` 与 `.web.new` 残留（若旧进程句柄尚未完全释放，可短间隔重试数次；失败仅记 Debug 日志，不阻断启动）。
 
 ### 7.3 优雅关闭、重启方式与端口漂移防护
 

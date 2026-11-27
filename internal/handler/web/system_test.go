@@ -58,7 +58,7 @@ func newTestRouterWithUpdate(t *testing.T, upd domain.UpdateService) *gin.Engine
 	mgr := jwt.NewManager("test-secret", time.Hour)
 	memSvc := memory.NewMemoryService(memory.NewWindow(), store, nil, memory.BuilderConfig{})
 	svc := admin.NewService(store, memSvc, mgr)
-	return NewRouter(svc, logsvc.New(logfile.New(logDir)), upd, mgr)
+	return NewRouter(svc, logsvc.New(logfile.New(logDir)), upd, mgr, writeTestWebDir(t))
 }
 
 func TestSystemEndpoints(t *testing.T) {
@@ -177,13 +177,13 @@ func TestSystemEndpoints(t *testing.T) {
 		t.Fatalf("status 返回不符: %v", stData)
 	}
 
-	// 5. 首页 HTML 含系统更新入口与面板
+	// 5. 首页 HTML 正确返回（业务 Tab 由根目录 Vue 前端提供）
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	html := w.Body.String()
-	if w.Code != http.StatusOK || !strings.Contains(html, `id="tab-system"`) || !strings.Contains(html, "系统更新") {
-		t.Fatalf("首页未正确包含系统更新页面元素")
+	if w.Code != http.StatusOK || !strings.Contains(html, "PlumeBot 管理") {
+		t.Fatalf("首页应 200 且包含标题, 实际 %d", w.Code)
 	}
 }
 

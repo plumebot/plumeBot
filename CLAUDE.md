@@ -142,7 +142,7 @@ gin 管理后端（127.0.0.1 回环绑定；admin.port 默认 9321 起、被占�
 = pkg/jwt（golang-jwt/v5 HS256 纯封装）+ service/admin（单 service 按配置域分组：group_config /
 persona / group_profile / group_jargon / member_facts / bot_state 只读）+ handler/web（单一包
 按职责域拆 Handler 对象，dto/request 与 dto/response 分层，middleware/response helper 同包）
-+ 简易前端单页（go:embed，原生 fetch）；**契约分层合规**：接口 `domain.Admin`（+ 消费侧
++ 简易前端（根目录 `web/`，Vue 3 + Vite 构建，后端文件动态加载）；**契约分层合规**：接口 `domain.Admin`（+ 消费侧
 `domain.SessionWindowReader`/`domain.GroupProfileInvalidator`）定义在 domain 层、`service/admin.Service`
 实现、handler/web 依赖接口而非具体类型；通信结构体（`entity.AuthResult`/`entity.SessionOverview`/
 `entity.SessionMessage`）入 `domain/entity` 保持纯结构（无 json tag），入参/出参 json 由
@@ -165,7 +165,7 @@ config 新增 admin 段（enabled / port / jwt_secret / token_ttl_seconds，双�
 （活跃会话下拉 + 手动输入、bot(self) 居右气泡、首字色块头像、媒体占位标签、空态提示，
 展示分页「首屏最新一页 + 加载更早」）+ 顶栏导航折叠
 （主行 + 「更多 ▾」收纳人格/运行态/改密）+ 768px 移动适配（汉堡抽屉、.row 单列、表格横滚 tbl-wrap、
-#app-msg 收窄）；index.html ~86KB（gzip ~25KB；Angel White 主题：内联 SVG 吉祥物 Plume + 单 canvas 羽毛飘落，零外部依赖）维持单文件 go:embed。删除语义记 roadmap B-048 待定案。
+#app-msg 收窄）；前端已迁移至仓库根目录 `web/`（Vue 3 + Vite 模块化工程，Angel White 主题）+ 预渲染插画 `web/public/static/seraph.webp` / `seraph-avatar.webp`（Blender/Cycles 离线渲染，场景脚本 `tools/seraph/`），后端 `handler/web` 由磁盘目录动态加载（`/assets/*` 强缓存、`/static/*` 7 天缓存、`GET /` `no-cache`），并随 CI/CD 与自更新双资产同步替换。删除语义记 roadmap B-048 待定案。
 另：**摘要纪要区块**（P7-003 补充）——`GET /sessions/:key/window` 响应扩展为
 `{items, summaries}`（一次拉取一次渲染），新增 `domain.SessionSummaryReader` 消费接口
 （`*memory.MemoryService.GetSummaries` → `SummaryStore` 内存热链，会话首次访问惰性回灌归档）
@@ -254,6 +254,7 @@ plumebot/
 │   ├── logger/                     #   全局 zap 日志（另提供 Context/From 的 ctx 注入派生 logger = trace_id 机制，见架构 §17.6）
 │   └── ahocorasick/                #   Aho-Corasick 多模式匹配（敏感词）
 ├── plugins/                        # 插件目录（运行时，插件子进程可执行文件）
+├── web/                            # 管理前端源码（Vue 3 + Vite，构建产物在 web/dist/；运行时加载 <程序目录>/web）
 ├── data/                           # SQLite 自动生成（运行时创建）
 ├── config.yaml                     # 本地配置文件（不入库，见 .gitignore；模型 api_key 可用环境变量 PLUMEBOT_APIKEY_<模型名大写> 覆盖，self_id 可用 PLUMEBOT_SELFID 覆盖）
 ├── docker-compose.yml              # NapCat 启动（入库；ACCOUNT 优先取 PLUMEBOT_SELFID、WEBUI_TOKEN 经 .env 插值，.env 不入库）
