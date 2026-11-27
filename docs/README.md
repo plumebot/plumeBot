@@ -23,6 +23,7 @@ PlumeBot 是基于 OneBot v11 协议的 QQ「赛博群友」，对接 NapCat，�
 | [architecture.md](architecture.md) | 架构设计与全部决策记录（记忆、压缩、触发、插件协议、日志规范等） |
 | [roadmap.md](roadmap.md) | 开发阶段任务台账 + 「待办与遗留事项」B 台账 |
 | [admin-web-api-plan.md](admin-web-api-plan.md) | 管理后端接口设计计划书（接口细节、自动建行、缓存失效、校验矩阵） |
+| [auto-update-plan.md](auto-update-plan.md) | 自动更新与多平台发布计划书（`main` 分支 CI 发布、镜像兜底、跨平台替换重启、配置按需补全） |
 | [eino-notes.md](eino-notes.md) | eino v0.8.13 API 速查 |
 | [贡献指南](../CONTRIBUTING.zh-CN.md) | 参与贡献：报告 Bug、提交特性/修复、AI 辅助标准、提交信息规范、分层与测试要求 |
 

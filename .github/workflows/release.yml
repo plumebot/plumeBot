@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify SemVer tag and main branch ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag ${TAG} 不符合 SemVer 规范（期望如 v0.1.0 或 v0.1.0-rc.1）。"
+            exit 1
+          fi
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "::error::Tag ${TAG} (${GITHUB_SHA}) 不属于 origin/main 分支提交历史，已拒绝构建发布。"
+            exit 1
+          fi
+          echo "Verified tag ${TAG} is an ancestor of origin/main."
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet and unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test ./...
+
+      - name: Build multi-platform archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X plumebot/pkg/version.Version=${TAG} -X plumebot/pkg/version.Commit=${GITHUB_SHA} -X plumebot/pkg/version.BuildTime=${BUILD_TIME}"
+
+          rm -rf dist stage
+          mkdir -p dist stage
+
+          echo "BUILD_TIME=${BUILD_TIME}" >> "${GITHUB_ENV}"
+
+          build_linux() {
+            local arch="$1"
+            local stage_dir="stage/linux_${arch}"
+            local bin_path="${stage_dir}/plumebot"
+            local archive="dist/plumebot_${TAG}_linux_${arch}.tar.gz"
+            mkdir -p "${stage_dir}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${bin_path}" ./cmd/bot/
+            chmod 0755 "${bin_path}"
+            if [[ "${arch}" == "amd64" ]]; then
+              "${bin_path}" --version | grep -F "${TAG}"
+            fi
+            tar -C "${stage_dir}" -czf "${archive}" plumebot
+          }
+
+          build_windows() {
+            local arch="$1"
+            local stage_dir="stage/windows_${arch}"
+            local bin_path="${stage_dir}/plumebot.exe"
+            local archive="dist/plumebot_${TAG}_windows_${arch}.zip"
+            mkdir -p "${stage_dir}"
+            CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${bin_path}" ./cmd/bot/
+            python3 - "${bin_path}" "${archive}" <<'PYEOF'
+          import sys, zipfile
+          bin_path, archive = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(bin_path, arcname="plumebot.exe")
+          PYEOF
+          }
+
+          build_linux amd64
+          build_linux arm64
+          build_windows amd64
+          build_windows arm64
+
+          (cd dist && sha256sum plumebot_* > checksums.txt)
+
+      - name: Generate manifest.json and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="stage/release_notes.md"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" -q .body > "${NOTES_FILE}" || [[ ! -s "${NOTES_FILE}" ]]; then
+            git tag -l --format='%(contents)' "${TAG}" > "${NOTES_FILE}" || true
+            if [[ ! -s "${NOTES_FILE}" ]]; then
+              printf "Release %s\n" "${TAG}" > "${NOTES_FILE}"
+            fi
+          fi
+
+          python3 - "${TAG}" "${GITHUB_REPOSITORY}" "${BUILD_TIME}" "${NOTES_FILE}" <<'PYEOF'
+          import json, os, sys
+
+          tag, repo, published_at, notes_path = sys.argv[1:5]
+          with open(notes_path, "r", encoding="utf-8") as f:
+              body = f.read().strip()
+
+          checksums = {}
+          with open("dist/checksums.txt", "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  digest, name = line.split(None, 1)
+                  checksums[name] = digest
+
+          targets = [
+              ("linux", "amd64", "tar.gz"),
+              ("linux", "arm64", "tar.gz"),
+              ("windows", "amd64", "zip"),
+              ("windows", "arm64", "zip"),
+          ]
+          assets = []
+          for os_name, arch, ext in targets:
+              filename = f"plumebot_{tag}_{os_name}_{arch}.{ext}"
+              filepath = os.path.join("dist", filename)
+              assets.append({
+                  "name": filename,
+                  "os": os_name,
+                  "arch": arch,
+                  "size": os.path.getsize(filepath),
+                  "sha256": checksums[filename],
+                  "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+              })
+
+          manifest = {
+              "tag_name": tag,
+              "published_at": published_at,
+              "prerelease": "-" in tag,
+              "body": body,
+              "assets": assets,
+          }
+          with open("dist/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PYEOF
+
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
+          fi

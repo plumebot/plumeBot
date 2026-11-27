@@ -15,6 +15,7 @@
 | 第五阶段 | 触发控制 | mention/auto 模式 + 状态规则 | ✅ |
 | 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 待实现，P6-005 ✅） |
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
+| 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | 🔄（P8-001 ✅，P8-002～P8-004 待实现） |
 
 ---
 
@@ -126,6 +127,20 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 | P7-002 | 网页日志浏览（trace_id 机制 + infra/logfile + service/log + handler/web + 前端 tab） | ① **trace_id 注入**：`pkg/logger` 新增 `Context/From`（ctx 注入派生 logger，未注入回退全局）+ `Dir()`；`handler/web.withClientIP` 注入 trace_id=客户端 IP，`infra/onebot` 消息入口注入 `group:<群号>`/`private:<QQ号>`；入口行/结局行/群管理审计/模型度量/记忆工具审计/admin 审计改经 `logger.From(ctx)` 输出；② **infra/logfile**（纯标准库零依赖）：目录构造注入，读 zap JSON 日志与 lumberjack 备份（`error` 语义含 `fatal.log`；gin.log 文本不纳入），按 mtime 降序扫描 + 文件内倒序 + ts 稳定排序切页 + 损坏行跳过；③ **domain**：`LogReader` 接口 + `entity.LogQuery`/`LogEntry`/`LogPage`（取代初稿的 8 个无返回值方法；domain 只放接口，数据结构归 entity）；④ **service/log**（logsvc）：limit 缺省 200/上限 1000 归一；⑤ **handler/web**：`GET /api/v1/logs`（levels/trace_id/begin/end/limit/offset，非法参数 400），依赖 logsvc 不依赖 admin；⑥ **全接口限流**：`apiLimiter`（10/s、burst 30）挂全部已鉴权路由；⑦ **前端**：日志 tab（四等级开关只切渲染 + 前端缓存，刷新才查询，trace_id 可点击过滤）；⑧ 文档与台账同步 | P0 | pkg/logger + domain + infra/logfile + infra/onebot/ai + service/log + service/event + service/admin + handler/web + cmd/bot | P7-001 完成 | 日志 tab 可按等级/时间/trace_id 组合筛选并分页；开关抖动不触发请求；QQ 会话可按 trace_id 串联入口行→结局行→模型调用；error 视图含 fatal；单测（logfile / logsvc / handler / logger）全绿 | ✅ |
 | P7-003 | 对话历史只读浏览（会话窗口查看 + 顶栏折叠 + 移动适配） | 管理前端新增「对话历史」只读栏目：后端 **domain.Memory.ListSessions** + Window 实现（sync.Map 遍历排序）+ MemoryService 转发 + **service/admin** 只读（`windowReader` 消费者侧接口注入）`ListSessions`/`GetSessionWindow`（`is_self` 依 `self:` 前缀判断、`sender` 展示名优先回落 QQ 号、`ForLLM` 视图含图片描述）+ **handler/web** `GET /api/v1/sessions` 与 `GET /api/v1/sessions/:session_key/window`（只读不进审计、未知会话返空 items 非 404、会话键 URL 编码）；前端聊天气泡 tab（活跃会话下拉 + 手动输入、bot(self) 居右、首字色块头像、媒体占位标签、空态提示、
 窗口展示分页「首屏最新一页 + 加载更早」）；同一改动内：**顶栏导航折叠**（主行 + 「更多 ▾」收纳人格/运行态/改密）+ **移动端适配**（768px 汉堡抽屉、.row 单列、表格横滚容器 tbl-wrap、#app-msg 收窄）；体积约束达标（index.html ~44KB，维持单文件 go:embed）；删除语义记 **B-048** 待定案 | P0 | handler/web + service/admin + service/memory + domain + docs/roadmap | P7-002 完成 | 会话列表/窗口查看/空态/私聊会话键 URL 编码/鉴权拦截全部通过；admin/memory/web 单测 + `-race` 全绿；浏览器核对下拉与手输、手机宽度下抽屉与单列布局、折叠后主行不溢出 | ✅ |
+
+---
+
+## 第八阶段｜自动更新与发布
+
+目标：实现基于 GitHub Actions（`main` 分支）的多平台交叉发布、带兜底加速的在线自更新与优雅重启、以及更新后首次启动 `config.yaml` 按需无损补全。
+完整设计见 **`docs/auto-update-plan.md`**（已评审定案）。
+
+| 任务编号 | 任务名 | 内容 | 优先级 | 涉及模块 | 启动条件 | 验收标准 | 状态 |
+|---|---------|------|:---:|------|------|------|:--:|
+| P8-001 | 版本元数据与 CI 多平台发布 | `pkg/version`（`ldflags` 注入 `Version`/`Commit`/`BuildTime` + SemVer 比较）+ `cmd/bot` `--version`/`--check-config` 标志 + `.github/workflows/release.yml`（`v*` tag 触发且强校验提交位于 `origin/main` 分支，测试门禁通过后交叉构建 `linux/windows × amd64/arm64` 压缩包，并生成 `checksums.txt` 与 `manifest.json`） | P0 | pkg/version + cmd/bot + .github/workflows | 第七阶段完成 | `--version` / `--check-config` 只读干跑正常；`ldflags` 注入生效；workflow 覆盖 4 平台压缩包 + 校验清单 + `main` 分支祖先校验 | ✅ |
+| P8-002 | 配置校验与更新后首启按需补全 | `pkg/config` 新增 `update` 段（`enabled`/`repo`/`proxy_url`/`mirrors`/`allow_prerelease`，遵守 B-006 双处同步）+ `data/.update_pending` 标记门控 + 基于 `gopkg.in/yaml.v3` `yaml.Node` 的 AST 格式校验与缺失必要字段无损补全（保留注释、严禁回写 env 覆盖值、`.bak` 备份原子写盘）+ 硬必填校验 + 单测 | P0 | pkg/config | P8-001 完成 | 普通启动不改 `config.yaml`；带更新标记时仅补缺失必要字段并保留注释且不泄露密钥；损坏 YAML 报错不覆写；单测全绿 |  |
+| P8-003 | 自更新引擎与跨平台优雅重启 | `domain.UpdateProvider`/`UpdateService` 与纯实体 + `infra/updater`（直连/代理/镜像两阶段回退、SHA256 校验、防 Zip Slip 解压、子进程预检、Windows `.old` 重命名回滚与 `CREATE_NEW_CONSOLE` 拉起 / Linux 原子覆盖与 `syscall.Exec`）+ `service/update`（5 分钟缓存、仅升不降过滤、异步状态机、并发互斥锁）+ `cmd/bot/main.go` 优雅关闭重启链路与起始端口短重试 + 单测 | P0 | domain + infra/updater + service/update + cmd/bot | P8-001、P8-002 完成 | 单测覆盖 SemVer 仅升不降、API 失败切镜像、`dev` 禁更新、SHA256 校验、Zip Slip 防护、Windows 两步替换回滚；优雅重启不孤儿进程且端口不漂移 |  |
+| P8-004 | 管理后端更新 API 与前端系统更新页 | `handler/web/handler_system.go` + `dto/request` & `dto/response` 挂载 `/api/v1/system/{version,releases,update,update/status}`（JWT 鉴权 + 审计 + 代理凭证脱敏）+ `static/index.html`「更多 ▾ → 系统更新」页（版本展示、检查与选择新版本、进度条轮询、`/ping` 重启探测与自动刷新）+ `httptest` 单测 | P0 | handler/web + service/update | P8-003 完成 | 未鉴权 4011；并发/禁用/非法版本错误码正确；前端可查版本、选新版本、看进度并在重启后自动重连刷新；全量 `go build/vet/test -race` 全绿 |  |
 
 ---
 

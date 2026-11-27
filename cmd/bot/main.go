@@ -43,6 +43,10 @@ import (
 )
 
 func main() {
+	if handled, code := handleCLI(os.Args[1:], os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
 	// 初始化日志（先以默认 info 级别）：使配置加载阶段（模板写入、env 覆盖）的日志可见，
 	// 且配置加载失败时 Fatal 能落盘/打终端。读到 log.level 后再经 SetLevel 应用（下方）。
 	logger.Init(logger.Config{})
