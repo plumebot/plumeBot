@@ -34,6 +34,7 @@ PlumeBot ships an admin web console: manage group config, persona, group profile
 | Runtime state | read-only energy / cooldown / consecutive counts per session (**read-only, no write endpoint**) |
 | Conversation history | active-session dropdown; window messages as bubbles plus an "earlier summaries" block (the compressed history), read-only |
 | Logs | search by `level × time range × trace_id` with paging (multi-file scan, pricier than config reads: the level toggles only re-render cached results, "load more" appends by offset) |
+| System update | inspect current version/platform, check strictly newer releases, trigger verified in-place update with progress polling and automatic reconnect after restart |
 
 ## 4. HTTP API reference
 
@@ -131,6 +132,15 @@ Validation: `user_id`, `fact` non-empty; `fact` length cap (≤ 500).
 | GET | `/api/v1/logs` | paged search `{items:[{ts,level,message,trace_id,fields}], has_more}` |
 
 Params: `levels` (csv: info,warn,error,fatal,debug; all by default; `error` and `fatal` are queried independently), `trace_id` (exact match), `begin`/`end` (RFC3339), `limit`/`offset` (default 200/0, cap 1000). Invalid params always return 400.
+
+### System update
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/api/v1/system/version` | current version, commit, build time, `os`/`arch`, update capability & disable reason |
+| GET | `/api/v1/system/releases?refresh=false` | check available upgrades (5-minute cache by default, `refresh=true` bypasses; only strictly newer same-platform releases) |
+| POST | `/api/v1/system/update` | body `{"tag":"v0.2.0"}`, starts async update & restart (disabled/`dev` → 4031, invalid/non-upgrade → 4001, concurrent conflict → 4091) |
+| GET | `/api/v1/system/update/status` | poll current update stage, downloaded/total bytes and progress percent |
 
 ## 5. How changes take effect (please read)
 

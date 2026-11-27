@@ -319,7 +319,7 @@ func run() (bool, string) {
 	// ListenAndServe 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, dataDir, storageInfra, memorySvc)
+		web = startAdminWeb(*cfg, dataDir, storageInfra, memorySvc, updateSvc)
 	} else {
 		web = newWebServer(strconv.Itoa(cfg.Admin.Port))
 		go func() {
@@ -381,7 +381,7 @@ const (
 // JWT secret 解析 → admin service → 日志查询 service（infra/logfile 读 zap JSON 日志文件，
 // 架构 §17.6）→ handler/web.NewRouter → 端口扫描监听。
 // 返回的 *http.Server 供优雅关闭；全端口占用时返回 nil（打破 shutdown 判空）。
-func startAdminWeb(cfg config.Config, dataDir string, store domain.Storage, memSvc *memory.MemoryService) *http.Server {
+func startAdminWeb(cfg config.Config, dataDir string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
 		logger.Fatal("解析 admin JWT 密钥失败", logger.Err(err))
@@ -400,7 +400,7 @@ func startAdminWeb(cfg config.Config, dataDir string, store domain.Storage, memS
 	logDir := logger.Dir()
 	logSvc := logsvc.New(logfile.New(logDir))
 	logger.Info("日志浏览已启用", logger.S("logs_dir", logDir))
-	return newAdminWebServer(web.NewRouter(adminSvc, logSvc, mgr), port)
+	return newAdminWebServer(web.NewRouter(adminSvc, logSvc, updateSvc, mgr), port)
 }
 
 // resolveAdminJWTSecret 解析管理后端 JWT 密钥：

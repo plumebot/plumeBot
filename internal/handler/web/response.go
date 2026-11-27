@@ -6,6 +6,7 @@ package web
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -43,6 +44,19 @@ func handleError(c *gin.Context, err error) {
 		fail(c, http.StatusUnauthorized, response.CodeUnauthorized, "用户名或密码错误")
 	case errors.Is(err, entity.ErrWrongOldPassword):
 		fail(c, http.StatusBadRequest, response.CodeBadRequest, "旧密码不正确")
+	case errors.Is(err, entity.ErrUpdateDisabled):
+		msg := strings.TrimSpace(strings.TrimPrefix(err.Error(), entity.ErrUpdateDisabled.Error()+":"))
+		if msg == "" || msg == entity.ErrUpdateDisabled.Error() {
+			msg = "当前环境已禁用在线更新"
+		}
+		fail(c, http.StatusForbidden, response.CodeForbidden, msg)
+	case errors.Is(err, entity.ErrUpdateInProgress):
+		fail(c, http.StatusConflict, response.CodeConflict, "已有正在执行的系统更新任务")
+	case errors.Is(err, entity.ErrNoUpgradeAvailable):
+		fail(c, http.StatusBadRequest, response.CodeBadRequest, "未找到匹配当前平台的可升级版本")
+	case errors.Is(err, entity.ErrUpstreamUnavailable):
+		logger.From(c.Request.Context()).Warn("连接更新源失败", logger.Err(err))
+		fail(c, http.StatusBadGateway, response.CodeInternal, "无法连接更新源，请检查网络或配置镜像加速（update.mirrors / proxy_url）")
 	default:
 		logger.Error("admin api 内部错误", logger.Err(err))
 		fail(c, http.StatusInternalServerError, response.CodeInternal, "内部错误")

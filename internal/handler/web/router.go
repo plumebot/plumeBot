@@ -6,6 +6,7 @@ package web
 //   - handler_group_config.go / handler_persona.go / handler_group_profile.go /
 //     handler_jargon.go / handler_member_fact.go / handler_state.go  配置域 handler
 //   - handler_session.go  会话窗口域 handler（P7-003：活跃会话列表 + 窗口只读查看）
+//   - handler_system.go   系统更新域 handler（P8-004：版本查询 + 检查升级 + 更新进度）
 //   - middleware.go      中间件：verifyAuth（JWT 鉴权）+ ipLimiter（每 IP 限流）
 //   - response.go        响应编排 helper：ok / fail / handleError + ctx Key
 //   - dto/request        与前端交互的请求体结构（含包络与业务码在 dto/response）
@@ -35,7 +36,7 @@ var staticFS embed.FS
 //     日志浏览域依赖 service/log（logSvc），与配置管理链路分离。
 //
 // admin.enabled=false 时 main 侧不调用本函数（回退仅 /ping 的 newWebServer）。
-func NewRouter(svc domain.Admin, logSvc *logsvc.Service, mgr *jwt.Manager) *gin.Engine {
+func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.UpdateService, mgr *jwt.Manager) *gin.Engine {
 	r := gin.New()
 	r.Use(Recovery())
 	r.Use(AccessLogger())
@@ -71,6 +72,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, mgr *jwt.Manager) *gin.
 	newStateHandler(svc).RegisterRoutes(authed)
 	newSessionHandler(svc).RegisterRoutes(authed)
 	newLogHandler(logSvc).RegisterRoutes(authed)
+	newSystemHandler(updateSvc).RegisterRoutes(authed)
 
 	return r
 }

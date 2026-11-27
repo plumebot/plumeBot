@@ -34,6 +34,7 @@ PlumeBot 内置一个管理 Web 控制台：浏览器访问即可管理群配置
 | 运行态 | 按会话只读查看精力 / 冷却 / 连续计数等（**只读，无写入端点**） |
 | 对话历史 | 活跃会话下拉；窗口消息气泡 + 「更早的对话纪要」（已压缩历史的摘要热链）只读浏览 |
 | 日志 | 按 `等级 × 时间段 × trace_id` 组合筛选分页检索（多文件扫描，定价高于配置读写：等级开关只切渲染、「加载更多」按 offset 追加） |
+| 系统更新 | 查看当前版本/平台信息；检查严格高于当前版本的新发布包；一键触发在线校验更新、观察进度并在重启后自动重连刷新 |
 
 ## 4. HTTP API 参考
 
@@ -131,6 +132,15 @@ POST / DELETE / confirm 的请求体均为 `{"jargon": "..."}`。
 | GET | `/api/v1/logs` | 分页检索 `{items:[{ts,level,message,trace_id,fields}], has_more}` |
 
 参数：`levels`（csv：info,warn,error,fatal,debug；缺省全部；`error` 与 `fatal` 独立筛选）、`trace_id`（精确匹配）、`begin`/`end`（RFC3339）、`limit`/`offset`（缺省 200/0，上限 1000）。参数非法一律 400。
+
+### 系统更新域
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/system/version` | 返回当前版本、commit、构建时间、`os`/`arch`、是否允许更新及禁用原因 |
+| GET | `/api/v1/system/releases?refresh=false` | 检查可用升级列表（默认 5 分钟缓存，`refresh=true` 穿透；仅返严格高于当前版本的同平台包） |
+| POST | `/api/v1/system/update` | 入参 `{"tag":"v0.2.0"}`，发起异步更新并重启（禁用/`dev` → 4031，非法或非升级版本 → 4001，并发冲突 → 4091） |
+| GET | `/api/v1/system/update/status` | 轮询当前更新任务阶段、下载字节与进度百分比 |
 
 ## 5. 数据生效语义（务必理解）
 

@@ -3,210 +3,519 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f7f8fc">
 <title>PlumeBot 管理</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cellipse cx='32' cy='9' rx='12' ry='3.6' fill='none' stroke='%23e3b552' stroke-width='3'/%3E%3Crect x='9' y='17' width='46' height='38' rx='19' fill='%23fff' stroke='%23c9d1ec' stroke-width='2'/%3E%3Crect x='15' y='25' width='34' height='21' rx='10.5' fill='%232b3150'/%3E%3Crect x='23' y='30' width='5' height='9' rx='2.5' fill='%238fe3ff'/%3E%3Crect x='36' y='30' width='5' height='9' rx='2.5' fill='%238fe3ff'/%3E%3C/svg%3E">
 <style>
+  /* ════════════════════════════════════════════════════════════════
+     PlumeBot · Angel White 设计系统
+     - 纯 CSS + 内联 SVG，零外部依赖、零构建链，单文件 go:embed；
+     - 性能约定：卡片不用 backdrop-filter（背后有羽毛 canvas 在动，模糊会逐帧重算）；
+       渐变背景挂在 fixed 伪元素上（合成层，滚动不重绘）；动画仅用 transform/opacity。
+     ════════════════════════════════════════════════════════════════ */
+  :root {
+    --ink: #262b4a; --ink-2: #565d80; --mute: #9399b5; --line: #e7eaf5; --line-2: #d8ddef;
+    --bg: #f7f8fc; --card: rgba(255,255,255,.9); --soft: #f3f5fc;
+    --pri: #6c7bf2; --pri-2: #9a86f7; --pri-ink: #4c59cf; --pri-soft: #eef0ff;
+    --gold: #e3b552; --gold-2: #f3d58a; --gold-soft: #fff6dd;
+    --rose: #e0657a; --rose-soft: #fdecef; --ok: #2f9d74; --ok-soft: #e5f6ee; --amber: #e0a03a;
+    --sky: #8fe3ff;
+    --r-lg: 20px; --r-md: 14px; --r-sm: 10px;
+    --sh-1: 0 1px 2px rgba(38,43,74,.04), 0 10px 30px -14px rgba(76,88,170,.22);
+    --sh-2: 0 24px 60px -24px rgba(76,88,170,.38), 0 2px 6px rgba(38,43,74,.05);
+    --ease: cubic-bezier(.22,.8,.26,1);
+    --side-w: 248px;
+  }
   * { box-sizing: border-box; margin: 0; }
-  body { font-family: system-ui, "Microsoft YaHei", sans-serif; background: #f5f6fa; color: #333; }
-  header { background: #282c34; color: #eee; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
-  header h1 { font-size: 18px; font-weight: 600; }
-  header .op { font-size: 13px; color: #9fb0c3; cursor: pointer; margin-left: 12px; }
-  main { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
-  .card { background: #fff; border-radius: 8px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-  h2 { font-size: 16px; margin-bottom: 12px; }
-  h3 { font-size: 14px; color: #555; margin: 12px 0 8px; }
-  label { display: block; font-size: 12px; color: #888; margin: 8px 0 4px; }
-  input, textarea, select { width: 100%; padding: 8px 10px; border: 1px solid #d9dce1; border-radius: 6px; font-size: 13px; }
-  textarea { min-height: 60px; font-family: inherit; }
-  .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; }
-  button { background: #4b6eaf; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; font-size: 13px; cursor: pointer; margin: 10px 8px 0 0; }
-  button.danger { background: #c25050; }
-  button.gray { background: #7d8694; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eceef1; }
-  th { color: #888; font-weight: 500; }
-  .msg { font-size: 13px; padding: 8px 12px; border-radius: 6px; margin: 8px 0; display: none; }
-  .msg.err { background: #fbe4e4; color: #a33; display: block; }
-  .msg.ok { background: #e3f4e3; color: #387038; display: block; }
-  /* 操作反馈固定右上角：群配置/画像等编辑区在页面下方，内联提示会落在视口外，
-     点击后看不到任何变化（「像没点到」）。 */
-  #app-msg { position: fixed; top: 64px; right: 16px; z-index: 11; margin: 0; max-width: 420px;
-             box-shadow: 0 2px 10px rgba(0,0,0,.16); cursor: pointer; }
-  /* 请求进行中指示：点击后立即出现，避免「不知道有没有发出去」。 */
-  #app-busy { position: fixed; bottom: 16px; right: 16px; z-index: 12; display: none;
-              background: #48566b; color: #fff; font-size: 12px; padding: 5px 10px; border-radius: 12px; }
-  #auth-view { max-width: 380px; margin: 80px auto; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.55; min-height: 100vh;
+         -webkit-font-smoothing: antialiased; }
+  body::before { content: ""; position: fixed; inset: 0; z-index: -2; pointer-events: none;
+    background:
+      radial-gradient(900px 520px at 8% -8%, #fff3d2 0%, rgba(255,243,210,0) 62%),
+      radial-gradient(820px 560px at 108% 6%, #ebe8ff 0%, rgba(235,232,255,0) 58%),
+      radial-gradient(760px 520px at 50% 118%, #e4f3ff 0%, rgba(228,243,255,0) 62%),
+      var(--bg); }
+  #feather-sky { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
+                 transition: opacity .8s var(--ease); }
+  ::selection { background: #dfe3ff; }
+  code { font-family: Consolas, "JetBrains Mono", monospace; font-size: 12px; background: var(--pri-soft);
+         color: var(--pri-ink); padding: 1px 6px; border-radius: 6px; }
   .hidden { display: none !important; }
   .inline { display: inline-block !important; width: auto !important; }
-  .muted { color: #999; font-size: 12px; }
+  .muted { color: var(--mute); font-size: 12px; }
+  .ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
+         stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ── 卡片 / 标题 ── */
+  .card { position: relative; background: var(--card); border: 1px solid rgba(255,255,255,.9);
+          border-radius: var(--r-lg); padding: 22px 24px; margin-bottom: 18px; box-shadow: var(--sh-1);
+          outline: 1px solid rgba(214,220,240,.55); outline-offset: -1px; }
+  h2 { font-size: 16px; font-weight: 650; margin-bottom: 14px; display: flex; align-items: center; gap: 8px;
+       letter-spacing: .2px; }
+  h2::before { content: ""; width: 18px; height: 18px; flex: none;
+    background: linear-gradient(135deg, var(--gold-2), var(--gold) 55%, #cf9636);
+    -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; }
+  :root { --feather: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M21 2.5c-7.6.3-13.4 4.7-15 12.4L4.2 21.2l1.5.5 1.9-4.6c3 .4 6.9-.7 9.6-3.6-1.6.1-3-.2-4-.8 2.3-.3 4.7-1.3 6.3-3.2-1.3 0-2.4-.3-3.3-.8 2.6-.9 4.2-3 4.8-6.2z'/%3E%3C/svg%3E"); }
+  h3 { font-size: 14px; font-weight: 650; color: var(--ink); margin: 18px 0 6px; }
+  label { display: block; font-size: 12px; font-weight: 550; color: var(--ink-2); margin: 12px 0 6px; letter-spacing: .2px; }
+
+  /* ── 表单控件 ── */
+  input, textarea, select { width: 100%; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: var(--r-sm);
+    font: inherit; font-size: 13px; color: var(--ink); background: #fff;
+    transition: border-color .18s, box-shadow .18s, background .18s; }
+  input::placeholder, textarea::placeholder { color: #b5bad0; }
+  input:hover, textarea:hover, select:hover { border-color: #c4cbe6; }
+  input:focus, textarea:focus, select:focus { outline: 0; border-color: var(--pri); box-shadow: 0 0 0 4px rgba(108,123,242,.14); }
+  textarea { min-height: 72px; resize: vertical; line-height: 1.6; }
+  select { appearance: none; -webkit-appearance: none; padding-right: 34px; cursor: pointer;
+    background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239399b5' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E") right 10px center / 16px no-repeat; }
+  .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 14px; }
+  .cfg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 14px; }
+  .row > *, .cfg-grid > *, .auth-stage > * { min-width: 0; }
+
+  /* ── 按钮：主按钮=羽光渐变；.gray=描边幽灵；.danger=柔玫瑰 ── */
+  button { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: linear-gradient(135deg, #7d8bf6 0%, var(--pri) 45%, var(--pri-2) 100%); color: #fff;
+    border: 0; border-radius: 999px; padding: 9px 18px; font: inherit; font-size: 13px; font-weight: 600;
+    cursor: pointer; margin: 14px 8px 0 0; letter-spacing: .3px;
+    box-shadow: 0 6px 16px -6px rgba(108,123,242,.6), inset 0 1px 0 rgba(255,255,255,.35);
+    transition: transform .18s var(--ease), box-shadow .18s, filter .18s, background .18s; }
+  button:hover { transform: translateY(-1px); filter: brightness(1.05); box-shadow: 0 10px 22px -8px rgba(108,123,242,.65), inset 0 1px 0 rgba(255,255,255,.35); }
+  button:active { transform: translateY(0) scale(.98); }
+  button:focus-visible { outline: 0; box-shadow: 0 0 0 4px rgba(108,123,242,.25); }
+  button.gray { background: #fff; color: var(--ink-2); box-shadow: inset 0 0 0 1px var(--line-2), 0 1px 2px rgba(38,43,74,.04); }
+  button.gray:hover { color: var(--pri-ink); box-shadow: inset 0 0 0 1px #c3cbf3, 0 6px 14px -8px rgba(108,123,242,.4); filter: none; }
+  button.danger { background: var(--rose-soft); color: var(--rose); box-shadow: inset 0 0 0 1px #f6cdd5; }
+  button.danger:hover { background: var(--rose); color: #fff; box-shadow: 0 8px 18px -8px rgba(224,101,122,.7); filter: none; }
+  button:disabled { opacity: .45; cursor: default; transform: none; filter: none; }
+  td button { padding: 5px 12px; font-size: 12px; margin: 2px 6px 2px 0; }
+
+  /* ── 表格 ── */
+  .tbl-wrap { overflow-x: auto; margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: #fff; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--mute); font-weight: 600; font-size: 12px; background: #fafbfe; letter-spacing: .3px; white-space: nowrap; }
+  tbody tr { transition: background .15s; }
+  tbody tr:hover { background: #f8f9ff; }
+  tbody tr:last-child td { border-bottom: 0; }
+  .tbl-wrap:has(tbody:empty)::after { content: "暂无数据 · 羽毛还没落下"; display: block; padding: 22px; color: #b5bad0; font-size: 12px; text-align: center; }
+  table:has(tbody:empty) thead { display: none; }
+
+  /* ── 提示 / 浮层 ── */
+  .msg { font-size: 13px; padding: 10px 14px 10px 38px; border-radius: 12px; margin: 10px 0; display: none; position: relative; line-height: 1.5; }
+  .msg::before { position: absolute; left: 12px; top: 10px; width: 18px; height: 18px; border-radius: 50%;
+                 display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: #fff; }
+  .msg.err { background: var(--rose-soft); color: #b2425a; display: block; }
+  .msg.err::before { content: "!"; background: var(--rose); }
+  .msg.ok { background: var(--ok-soft); color: #23795a; display: block; }
+  .msg.ok::before { content: "✓"; background: var(--ok); }
+  /* 操作反馈固定右上角：编辑区在页面下方时内联提示会落到视口外（「像没点到」）。 */
+  #app-msg { position: fixed; top: 20px; right: 20px; z-index: 60; margin: 0; max-width: 420px; cursor: pointer;
+             background-color: rgba(255,255,255,.97); border: 1px solid var(--line); box-shadow: var(--sh-2);
+             animation: toast-in .35s var(--ease); }
+  #app-msg.err { border-left: 3px solid var(--rose); }
+  #app-msg.ok { border-left: 3px solid var(--ok); }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(-8px) scale(.98); } }
+  /* 请求进行中指示：一枚旋转的羽毛。 */
+  #app-busy { position: fixed; bottom: 18px; right: 18px; z-index: 61; display: none; background: rgba(255,255,255,.96);
+              color: var(--ink-2); font-size: 12px; padding: 7px 14px 7px 10px; border-radius: 999px; border: 1px solid var(--line);
+              box-shadow: var(--sh-1); }
+  #app-busy svg { width: 16px; height: 16px; vertical-align: -3px; margin-right: 6px; fill: var(--gold); animation: spin 1.1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ════════ 登录 / 注册：吉祥物舞台 ════════ */
+  #auth-view { min-height: 100vh; display: grid; place-items: center; padding: 32px 20px; }
+  .auth-stage { width: 100%; max-width: 940px; display: grid; grid-template-columns: 1.1fr 1fr; gap: 40px; align-items: center; }
+  .auth-hero { text-align: center; }
+  .hero-svg { width: min(340px, 78vw); height: auto; display: block; margin: 0 auto -6px; cursor: pointer; overflow: visible;
+              -webkit-tap-highlight-color: transparent; }
+  .brand-xl { font-size: 40px; font-weight: 800; letter-spacing: -.5px; line-height: 1.1;
+    background: linear-gradient(120deg, #2e3561 10%, var(--pri) 55%, #c79a3d 95%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .tagline { color: var(--ink-2); margin-top: 10px; font-size: 14px; letter-spacing: .5px; }
+  .hero-pills { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 18px; }
+  .pill { font-size: 12px; color: var(--ink-2); background: rgba(255,255,255,.85); border: 1px solid var(--line);
+          padding: 4px 12px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px; }
+  .pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); display: inline-block; }
+  .pill:nth-child(2) i { background: var(--pri); } .pill:nth-child(3) i { background: var(--sky); }
+  .auth-card { padding: 34px 32px 28px; box-shadow: var(--sh-2); border-radius: 26px; overflow: hidden; }
+  .auth-card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 4px;
+    background: linear-gradient(90deg, var(--gold-2), var(--pri) 50%, var(--pri-2)); }
+  .auth-card h2 { font-size: 20px; margin-bottom: 4px; }
+  .auth-card .sub { color: var(--mute); font-size: 13px; margin-bottom: 8px; }
+  .auth-card button { width: 100%; margin: 22px 0 0; padding: 12px 18px; font-size: 14px; }
+  .op { display: block; text-align: center; margin-top: 16px; font-size: 13px; color: var(--pri-ink); cursor: pointer; }
+  .op:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+  /* 吉祥物动画：只动 transform / opacity；transform-box 让每个部件绕自身锚点 */
+  .pb-float { animation: pb-float 4.2s ease-in-out infinite alternate; }
+  .pb-shadow { transform-box: fill-box; transform-origin: center; animation: pb-shadow 4.2s ease-in-out infinite alternate; }
+  .pb-halo { animation: pb-halo 3.6s ease-in-out infinite alternate; }
+  .pb-halo-glow { animation: pb-glow 3.6s ease-in-out infinite alternate; }
+  .pb-wing { transform-origin: 90px 158px; animation: pb-flap 3.2s ease-in-out infinite; }
+  .pb-plume { transform-origin: 152px 68px; animation: pb-sway 3.8s ease-in-out infinite alternate; }
+  .pb-eyes { transform: translate(var(--ex, 0px), var(--ey, 0px)); transition: transform .3s var(--ease); }
+  .pb-eye { transform-box: fill-box; transform-origin: center; animation: pb-blink 5.5s infinite; }
+  .hero-svg.cheer .pb-wing { animation: pb-flap .32s ease-in-out 4; }
+  .hero-svg.cheer .pb-float { animation: pb-hop .64s var(--ease) 2; }
+  .hero-svg.cheer .pb-eye { animation: none; transform: scaleY(.35); }
+  @keyframes pb-float { from { transform: translateY(4px); } to { transform: translateY(-8px); } }
+  @keyframes pb-shadow { from { transform: scale(1); opacity: .12; } to { transform: scale(.78); opacity: .06; } }
+  @keyframes pb-halo { from { transform: translateY(2px); } to { transform: translateY(-4px); } }
+  @keyframes pb-glow { from { opacity: .55; } to { opacity: 1; } }
+  @keyframes pb-flap { 0%, 100% { transform: rotate(0); } 50% { transform: rotate(9deg); } }
+  @keyframes pb-sway { from { transform: rotate(-5deg); } to { transform: rotate(6deg); } }
+  @keyframes pb-blink { 0%, 93%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.1); } }
+  @keyframes pb-hop { 0%, 100% { transform: translateY(0); } 45% { transform: translateY(-16px); } }
+
+  /* ════════ 管理台：侧栏 + 主区 ════════ */
+  #app-bar { position: fixed; top: 0; bottom: 0; left: 0; width: var(--side-w); z-index: 40; display: flex; flex-direction: column;
+             background: rgba(255,255,255,.92); border-right: 1px solid var(--line); padding: 18px 14px 14px;
+             transition: transform .3s var(--ease); overflow: hidden; }
+  #app-bar::after { content: ""; position: absolute; right: -30px; bottom: 70px; width: 170px; height: 170px; opacity: .035; pointer-events: none;
+    background: var(--ink); -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; transform: rotate(-12deg); }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 18px; }
+  .brand svg { width: 42px; height: 42px; flex: none; filter: drop-shadow(0 6px 10px rgba(108,123,242,.25)); }
+  .brand b { display: block; font-size: 18px; font-weight: 800; letter-spacing: -.2px;
+    background: linear-gradient(120deg, #2e3561, var(--pri) 70%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .brand small { display: block; font-size: 11px; color: var(--mute); letter-spacing: 1.5px; }
+  #main-nav { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin: 0 -4px; padding: 0 4px; }
+  .nav-group { font-size: 11px; color: #b0b5cc; letter-spacing: 1.5px; padding: 14px 12px 6px; font-weight: 600; }
+  #main-nav .nv { position: relative; display: flex; align-items: center; gap: 11px; padding: 9px 12px; border-radius: 12px;
+                  color: var(--ink-2); cursor: pointer; font-size: 13.5px; font-weight: 550; user-select: none;
+                  transition: background .18s, color .18s; }
+  #main-nav .nv:hover { background: var(--soft); color: var(--ink); }
+  #main-nav .nv.active { color: var(--pri-ink); background: linear-gradient(90deg, #eceeff, rgba(236,238,255,.35)); }
+  #main-nav .nv.active::before { content: ""; position: absolute; left: -4px; top: 9px; bottom: 9px; width: 3px; border-radius: 3px;
+                                 background: linear-gradient(var(--gold-2), var(--gold)); }
+  #main-nav .nv.active .ico { stroke: var(--pri); }
+  .side-user { display: flex; align-items: center; gap: 10px; padding: 10px; margin-top: 10px; border-radius: 14px;
+               background: var(--soft); border: 1px solid var(--line); position: relative; z-index: 1; }
+  .side-user .u-ava { width: 34px; height: 34px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center;
+                      color: #fff; font-weight: 700; background: linear-gradient(135deg, var(--gold-2), var(--gold)); box-shadow: 0 0 0 3px #fff; }
+  .side-user .u-meta { flex: 1; min-width: 0; }
+  .side-user #whoami { display: block; font-size: 13px; font-weight: 650; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side-user .u-role { font-size: 11px; color: var(--mute); }
+  .side-user .logout { width: 32px; height: 32px; border-radius: 10px; display: flex; align-items: center; justify-content: center;
+                       color: var(--mute); cursor: pointer; transition: background .18s, color .18s; }
+  .side-user .logout:hover { background: var(--rose-soft); color: var(--rose); }
+  #nav-scrim { position: fixed; inset: 0; background: rgba(38,43,74,.25); z-index: 35; opacity: 0; pointer-events: none; transition: opacity .3s; }
+  #nav-scrim.on { opacity: 1; pointer-events: auto; }
+
+  #app-view { margin-left: var(--side-w); padding: 26px 34px 60px; max-width: calc(1180px + var(--side-w)); }
+  .topbar { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+  .topbar .t-text { flex: 1; min-width: 0; }
+  .crumb { font-size: 12px; color: var(--mute); letter-spacing: .5px; display: flex; align-items: center; gap: 6px; }
+  .crumb i { width: 5px; height: 5px; border-radius: 50%; background: var(--gold); display: inline-block; }
+  #page-title { font-size: 26px; font-weight: 800; letter-spacing: -.3px; margin-top: 2px; }
+  #page-sub { color: var(--ink-2); font-size: 13px; margin-top: 2px; }
+  .topbar-bot { width: 64px; height: 64px; flex: none; animation: pb-float 4.2s ease-in-out infinite alternate; }
+  .topbar-bot svg { width: 100%; height: 100%; filter: drop-shadow(0 10px 14px rgba(108,123,242,.25)); }
+  .nav-toggle { display: none; width: 40px; height: 40px; padding: 0; margin: 0; border-radius: 12px; background: #fff; color: var(--ink);
+                box-shadow: inset 0 0 0 1px var(--line-2); }
+  .nav-toggle:hover { filter: none; box-shadow: inset 0 0 0 1px #c3cbf3; }
+  .nav-toggle .ico { width: 20px; height: 20px; }
+  #app-view > section { animation: rise .42s var(--ease); }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+  .hint { margin-top: 14px; padding: 10px 14px; border-radius: 12px; background: linear-gradient(90deg, var(--gold-soft), rgba(255,246,221,.3));
+          color: #8a6c2a; font-size: 12px; line-height: 1.7; border: 1px solid #f6e6b8; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; }
+  .subpanel { margin-top: 18px; padding: 4px 18px 18px; border-radius: var(--r-md); background: var(--soft); border: 1px solid var(--line); }
+  .subpanel:empty { display: none; }
 
   /* ── 日志浏览 ── */
-  .lv-chip { display: inline-block; padding: 4px 12px; border-radius: 14px; border: 1px solid #d9dce1;
-             background: #fff; color: #888; font-size: 12px; cursor: pointer; user-select: none; margin-right: 6px; }
-  .lv-chip.on { color: #fff; }
-  .lv-chip.on[data-lv="info"] { background: #4b6eaf; border-color: #4b6eaf; }
-  .lv-chip.on[data-lv="warn"] { background: #d68a1e; border-color: #d68a1e; }
-  .lv-chip.on[data-lv="error"] { background: #c25050; border-color: #c25050; }
-  .lv-chip.on[data-lv="fatal"] { background: #8c1d40; border-color: #8c1d40; }
-  .lv-chip.on[data-lv="debug"] { background: #7d8694; border-color: #7d8694; }
-  #log-list { margin-top: 10px; font-size: 12px; }
-  .log-row { padding: 6px 8px; border-bottom: 1px solid #eceef1; border-left: 3px solid transparent; cursor: pointer; }
-  .log-row.lv-info { border-left-color: #4b6eaf; }
-  .log-row.lv-warn { border-left-color: #d68a1e; }
-  .log-row.lv-error { border-left-color: #c25050; }
-  .log-row.lv-fatal { border-left-color: #8c1d40; }
-  .log-row.lv-debug { border-left-color: #7d8694; }
-  .log-row:hover { background: #f7f8fa; }
-  .log-ts { color: #9aa3ad; font-family: Consolas, monospace; margin-right: 8px; }
-  .log-badge { display: inline-block; width: 46px; text-align: center; border-radius: 4px; color: #fff;
-               margin-right: 8px; font-size: 11px; padding: 1px 0; }
-  .log-badge.lv-info { background: #4b6eaf; }
-  .log-badge.lv-warn { background: #d68a1e; }
-  .log-badge.lv-error { background: #c25050; }
-  .log-badge.lv-fatal { background: #8c1d40; }
-  .log-badge.lv-debug { background: #7d8694; }
-  .log-fields { display: none; margin: 6px 0 2px 62px; color: #667; font-family: Consolas, monospace; word-break: break-all; }
-  .log-row.open .log-fields { display: block; }
-  .log-trace { color: #4b6eaf; cursor: pointer; text-decoration: underline; }
+  .lv-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 6px; }
+  .lv-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 14px; border-radius: 999px; border: 1px solid var(--line-2);
+             background: #fff; color: var(--mute); font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; transition: all .18s; }
+  .lv-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .55; }
+  .lv-chip.on { color: #fff; border-color: transparent; box-shadow: 0 6px 14px -8px currentColor; }
+  .lv-chip.on::before { background: #fff; opacity: .9; }
+  .lv-chip.on[data-lv="info"] { background: var(--pri); }
+  .lv-chip.on[data-lv="warn"] { background: var(--amber); }
+  .lv-chip.on[data-lv="error"] { background: var(--rose); }
+  .lv-chip.on[data-lv="fatal"] { background: #a3304f; }
+  .lv-chip.on[data-lv="debug"] { background: var(--mute); }
+  #log-hint { margin-left: 4px; margin-top: 14px; }
+  #log-list { margin-top: 14px; font-size: 12.5px; border: 1px solid var(--line); border-radius: var(--r-md); background: #fff; overflow: hidden; }
+  #log-list > .muted { padding: 22px; text-align: center; }
+  .log-row { padding: 9px 14px; border-bottom: 1px solid var(--line); border-left: 3px solid transparent; cursor: pointer; transition: background .15s; word-break: break-word; }
+  .log-row:last-child { border-bottom: 0; }
+  .log-row.lv-info { border-left-color: var(--pri); }
+  .log-row.lv-warn { border-left-color: var(--amber); }
+  .log-row.lv-error { border-left-color: var(--rose); }
+  .log-row.lv-fatal { border-left-color: #a3304f; background: #fff7f9; }
+  .log-row.lv-debug { border-left-color: #c4c8da; }
+  .log-row:hover { background: #f8f9ff; }
+  .log-row.open { background: #fafbff; }
+  .log-ts { color: var(--mute); font-family: Consolas, monospace; margin-right: 10px; font-size: 12px; }
+  .log-badge { display: inline-block; width: 48px; text-align: center; border-radius: 6px; margin-right: 10px; font-size: 11px; font-weight: 700; padding: 1px 0; text-transform: uppercase; letter-spacing: .4px; }
+  .log-badge.lv-info { background: var(--pri-soft); color: var(--pri-ink); }
+  .log-badge.lv-warn { background: #fdf2dc; color: #b27718; }
+  .log-badge.lv-error { background: var(--rose-soft); color: #c2445c; }
+  .log-badge.lv-fatal { background: #a3304f; color: #fff; }
+  .log-badge.lv-debug { background: #f0f1f6; color: #8a8fa8; }
+  .log-fields { display: none; margin: 8px 0 2px 0; padding: 10px 12px; border-radius: 10px; background: var(--soft); color: var(--ink-2);
+                font-family: Consolas, monospace; font-size: 12px; word-break: break-all; line-height: 1.7; }
+  .log-row.open .log-fields { display: block; animation: rise .25s var(--ease); }
+  .log-trace { color: var(--pri-ink); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
   /* 分页栏：每页固定条数，避免一次渲染几百行拖成长条。 */
-  #log-pager { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  #log-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
   #log-pager button { margin: 0; }
-  #log-pager button:disabled { opacity: .45; cursor: default; }
 
-  /* ── 顶栏导航：主行 + 「更多 ▾」下拉；窄屏收起为汉堡抽屉 ── */
-  header { position: relative; }
-  .nav-toggle { display: none; background: none; border: 0; color: #eee; font-size: 20px; line-height: 1;
-                cursor: pointer; margin: 0; padding: 2px 8px; }
-  #main-nav { display: flex; align-items: center; }
-  /* > .nv 限定顶栏直接子项；「更多」下拉内项走 .more-menu .nv，不被顶层规则误伤 */
-  #main-nav > .nv { font-size: 13px; color: #9fb0c3; cursor: pointer; margin-left: 14px; padding: 4px 0;
-        border-bottom: 2px solid transparent; white-space: nowrap; }
-  #main-nav > .nv:hover { color: #fff; }
-  #main-nav > .nv.active { color: #fff; border-bottom-color: #4b6eaf; }
-  .nav-more { position: relative; }
-  .more-menu { position: absolute; right: 0; top: 28px; background: #fff; border-radius: 8px;
-               box-shadow: 0 4px 16px rgba(0,0,0,.18); padding: 6px 0; z-index: 20; min-width: 110px; }
-  .more-menu .nv { display: block; color: #444; margin: 0; padding: 8px 16px; border: 0; white-space: nowrap; }
-  .more-menu .nv:hover { color: #444; background: #f2f4f8; }
-  .more-menu .nv.active { color: #4b6eaf; font-weight: 600; }
-
-  /* ── 对话历史：聊天气泡（无图标/图片，头像用首字符色块）── */
-  .chat { margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
-          max-height: 60vh; overflow-y: auto; padding-right: 4px; }
-  .hist-more-bar { display: flex; align-items: center; gap: 10px; margin-top: 10px; min-height: 32px; }
-  .chat-row { display: flex; gap: 8px; align-items: flex-start; }
+  /* ── 对话历史：聊天气泡（bot 头像 = 吉祥物）── */
+  .chat { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; max-height: 62vh; overflow-y: auto;
+          padding: 18px 16px; border-radius: var(--r-md); background: linear-gradient(180deg, #fbfcff, #f4f6fd); border: 1px solid var(--line);
+          scrollbar-width: thin; scrollbar-color: #d6dbee transparent; }
+  .chat:empty { display: none; }
+  .hist-more-bar { display: flex; align-items: center; gap: 10px; margin-top: 10px; min-height: 36px; }
+  .hist-more-bar button { margin: 0; }
+  .chat-row { display: flex; gap: 10px; align-items: flex-start; }
   .chat-row.me { flex-direction: row-reverse; }
-  .avatar { flex: none; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center;
-            justify-content: center; color: #fff; font-size: 14px; background: #7d8694; }
-  .chat-row.me .avatar { background: #4b6eaf; }
-  .bubble-wrap { max-width: 78%; display: flex; flex-direction: column; }
+  .avatar { flex: none; width: 34px; height: 34px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+            color: #fff; font-size: 14px; font-weight: 700; background: linear-gradient(135deg, #a6acc8, #7d84a6); box-shadow: 0 0 0 3px #fff, 0 4px 10px -4px rgba(38,43,74,.3); }
+  .chat-row.me .avatar { background: #fff; box-shadow: 0 0 0 2px #e7e3ff, 0 6px 12px -4px rgba(108,123,242,.4); }
+  .avatar svg { width: 30px; height: 30px; }
+  .bubble-wrap { max-width: 76%; display: flex; flex-direction: column; }
   .chat-row.me .bubble-wrap { align-items: flex-end; }
-  .who { font-size: 11px; color: #9aa3ad; margin-bottom: 2px; }
-  .ts { margin-left: 8px; color: #c3c9d2; font-family: Consolas, monospace; }
-  .bubble { display: inline-block; background: #fff; border: 1px solid #e4e7ec; border-radius: 10px;
-            padding: 8px 12px; font-size: 13px; line-height: 1.6; text-align: left;
-            word-break: break-word; white-space: pre-wrap; }
-  .chat-row.me .bubble { background: #eef4fd; border-color: #cfe0f5; }
-  .med { display: inline-block; color: #4b6eaf; background: #eef2f9; border-radius: 4px;
-         padding: 0 5px; font-size: 12px; margin: 0 1px; }
-  .hist-empty { color: #999; font-size: 13px; padding: 18px 0; text-align: center; }
+  .who { font-size: 11px; color: var(--mute); margin: 0 4px 4px; font-weight: 600; }
+  .ts { margin-left: 8px; color: #c0c5d8; font-family: Consolas, monospace; font-weight: 400; }
+  .bubble { display: inline-block; background: #fff; border: 1px solid var(--line); border-radius: 4px 16px 16px 16px;
+            padding: 9px 14px; font-size: 13.5px; line-height: 1.65; text-align: left; word-break: break-word; white-space: pre-wrap;
+            box-shadow: 0 4px 12px -8px rgba(38,43,74,.25); }
+  .chat-row.me .bubble { background: linear-gradient(135deg, #7d8bf6, var(--pri-2)); color: #fff; border-color: transparent; border-radius: 16px 4px 16px 16px;
+                         box-shadow: 0 8px 18px -10px rgba(108,123,242,.8); }
+  .med { display: inline-block; color: var(--pri-ink); background: var(--pri-soft); border-radius: 6px; padding: 0 6px; font-size: 12px; margin: 0 1px; }
+  .chat-row.me .med { background: rgba(255,255,255,.22); color: #fff; }
+  .hist-empty { color: var(--mute); font-size: 13px; padding: 26px 0; text-align: center; }
+  .hist-empty::before { content: ""; display: block; width: 34px; height: 34px; margin: 0 auto 8px; opacity: .5;
+    background: var(--gold); -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; }
 
   /* ── 更早的对话纪要（会话摘要热链，窗口上方）── */
-  .sum-wrap { margin-top: 12px; border: 1px dashed #d8dee7; border-radius: 10px;
-              padding: 10px 12px; background: #fafbfd; }
-  .sum-head { font-size: 12px; color: #7d8694; display: flex; align-items: center; gap: 6px; }
-  .sum-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-  .sum-card { background: #fff; border: 1px solid #e9edf3; border-radius: 8px; padding: 8px 10px; }
-  .sum-meta { font-size: 11px; color: #a6adb8; margin-bottom: 4px; }
-  .sum-text { font-size: 13px; line-height: 1.6; color: #4a5461; word-break: break-word; white-space: pre-wrap; }
-  .sum-chips { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
-  .chipk { font-size: 11px; color: #4b6eaf; background: #eef2f9; border-radius: 4px; padding: 1px 6px; }
-  .chipd { font-size: 11px; color: #8a6d3b; background: #fdf6e3; border-radius: 4px; padding: 1px 6px; }
+  .sum-wrap { margin-top: 16px; border: 1px dashed #e7d7a8; border-radius: var(--r-md); padding: 12px 14px; background: linear-gradient(180deg, #fffbf0, #fffdf8); }
+  .sum-head { font-size: 12px; color: #a07d2c; display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .sum-head::before { content: ""; width: 14px; height: 14px; background: var(--gold); -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; }
+  .sum-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .sum-card { background: #fff; border: 1px solid #f1e7cb; border-radius: 12px; padding: 10px 12px; }
+  .sum-meta { font-size: 11px; color: #b9a26a; margin-bottom: 4px; }
+  .sum-text { font-size: 13px; line-height: 1.65; color: var(--ink-2); word-break: break-word; white-space: pre-wrap; }
+  .sum-chips { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px; }
+  .chipk { font-size: 11px; color: var(--pri-ink); background: var(--pri-soft); border-radius: 999px; padding: 1px 9px; }
+  .chipd { font-size: 11px; color: #8a6d3b; background: var(--gold-soft); border-radius: 999px; padding: 1px 9px; }
 
-  /* 表格横滚容器（窄屏长文本不撑破布局） */
-  .tbl-wrap { overflow-x: auto; }
+  /* ── 运行态 ── */
+  #state-summary { font-size: 13px; margin-top: 14px; color: var(--ink-2); line-height: 1.8; }
+  #state-view { background: #20253f; color: #cfd6ff; padding: 14px 16px; border-radius: var(--r-md); margin-top: 12px; font-size: 12px;
+                font-family: Consolas, monospace; overflow-x: auto; line-height: 1.6; }
+  #state-view:empty { display: none; }
 
-  /* ── 手机端适配（768px 断点，零新依赖）── */
+  /* ── 系统更新 ── */
+  .sys-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 8px; }
+  .sys-box { background: var(--soft); border: 1px solid var(--line); border-radius: var(--r-md); padding: 12px 14px; min-width: 0; }
+  .sys-box .k { font-size: 11px; color: var(--mute); letter-spacing: .3px; }
+  .sys-box .v { font-size: 14px; font-weight: 700; color: var(--ink); margin-top: 3px; word-break: break-all; font-family: Consolas, monospace; }
+  .upd-panel { margin-top: 16px; padding: 14px 16px; border-radius: var(--r-md); background: var(--soft); border: 1px solid var(--line); }
+  .upd-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; color: var(--ink); margin-bottom: 8px; gap: 8px; }
+  .upd-track { height: 10px; border-radius: 999px; background: #e3e7f5; overflow: hidden; }
+  .upd-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--pri), var(--pri-2), var(--gold)); transition: width .25s var(--ease); }
+  .rel-notes { margin-top: 10px; padding: 12px 14px; border-radius: var(--r-sm); background: #fff; border: 1px solid var(--line);
+               font-size: 12.5px; line-height: 1.65; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; max-height: 200px; overflow-y: auto; }
+
+  /* ── 滚动条 ── */
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: #d6dbee; border-radius: 10px; border: 3px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-thumb:hover { background-color: #c1c8e4; }
+
+  /* ── 窄屏：侧栏变抽屉（零新依赖）── */
+  @media (max-width: 1100px) { .cfg-grid { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 860px) {
+    .auth-stage { grid-template-columns: 1fr; gap: 10px; max-width: 440px; }
+    .hero-svg { width: min(220px, 60vw); }
+    .brand-xl { font-size: 30px; }
+    .hero-pills { display: none; }
+  }
+  @media (max-width: 900px) {
+    #app-bar { transform: translateX(-102%); box-shadow: var(--sh-2); }
+    #app-bar.open { transform: none; }
+    #app-view { margin-left: 0; padding: 16px 16px 50px; }
+    .nav-toggle { display: inline-flex; }
+    .topbar-bot { width: 48px; height: 48px; }
+    #page-title { font-size: 21px; }
+  }
   @media (max-width: 768px) {
-    .nav-toggle { display: block; }
-    #main-nav { position: absolute; top: 52px; left: 0; right: 0; flex-direction: column;
-                align-items: stretch; background: #282c34; padding: 4px 18px 12px; display: none;
-                box-shadow: 0 6px 12px rgba(0,0,0,.2); z-index: 30; }
-    #main-nav.open { display: flex; }
-    #main-nav > .nv { display: block; margin: 0; padding: 10px 0; border-bottom: 1px solid #343b47; }
-    #main-nav > .nv.active { border-bottom-color: #4b6eaf; }
-    .nav-more { margin-top: 2px; }
-    .more-menu { position: static; background: none; box-shadow: none; padding: 0; min-width: 0;
-                 margin-left: 12px; }
-    .more-menu .nv { color: #7f92ab; padding: 8px 0; border: 0; }
-    .more-menu .nv:hover { color: #9fb0c3; background: none; }
-    .row { grid-template-columns: 1fr; }
-    #app-msg { left: 16px; right: 16px; max-width: none; }
-    .bubble-wrap { max-width: 85%; }
+    .row, .cfg-grid, .sys-grid { grid-template-columns: 1fr 1fr; }
+    .card { padding: 18px 16px; border-radius: 18px; }
+    #app-msg { left: 16px; right: 16px; top: 14px; max-width: none; }
+    .bubble-wrap { max-width: 84%; }
+    #page-sub { display: none; }
+  }
+  @media (max-width: 480px) { .row, .cfg-grid, .sys-grid { grid-template-columns: 1fr; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
 <body>
-<span id="app-busy">请求中…</span>
-<header id="app-bar" class="hidden">
-  <h1>PlumeBot 管理</h1>
-  <button id="nav-toggle" class="nav-toggle" onclick="toggleNav()" title="菜单">☰</button>
+<!-- 全局 SVG 资源：渐变 / 翅膀 / 图标 / 迷你吉祥物。不可 display:none（否则渐变在 Chrome/Firefox 失效）。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <radialGradient id="g-shell" cx="38%" cy="28%" r="80%"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#f3f5fd"/><stop offset="1" stop-color="#d7ddf2"/></radialGradient>
+    <linearGradient id="g-visor" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3d4677"/><stop offset="1" stop-color="#1c2245"/></linearGradient>
+    <linearGradient id="g-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#effcff"/><stop offset="1" stop-color="#7cc8ff"/></linearGradient>
+    <linearGradient id="g-gold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0c2"/><stop offset=".5" stop-color="#efc663"/><stop offset="1" stop-color="#d49b35"/></linearGradient>
+    <linearGradient id="g-wing" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset=".6" stop-color="#eef1fb"/><stop offset="1" stop-color="#cdd5f1"/></linearGradient>
+    <radialGradient id="g-glow"><stop offset="0" stop-color="#ffe3a0" stop-opacity=".95"/><stop offset="1" stop-color="#ffe3a0" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g-aura"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="#eef0ff" stop-opacity=".75"/><stop offset="1" stop-color="#eef0ff" stop-opacity="0"/></radialGradient>
+    <g id="wing-shape">
+      <path d="M90 148C62 144 34 124 20 92c22 9 46 22 70 44z"/>
+      <path d="M90 158c-29 3-54-7-71-28 23 4 48 9 71 19z"/>
+      <path d="M92 168c-25 9-48 7-65-5 21-1 44-3 65-7z"/>
+      <path d="M86 140C66 128 46 112 36 100M84 152c-22-4-42-10-56-18M86 163c-18 2-36 1-50-2" fill="none" stroke="#e2c27a" stroke-opacity=".75" stroke-width="1.3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <symbol id="i-feather" viewBox="0 0 24 24"><path d="M21 2.5c-7.6.3-13.4 4.7-15 12.4L4.2 21.2l1.5.5 1.9-4.6c3 .4 6.9-.7 9.6-3.6-1.6.1-3-.2-4-.8 2.3-.3 4.7-1.3 6.3-3.2-1.3 0-2.4-.3-3.3-.8 2.6-.9 4.2-3 4.8-6.2z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5z"/><path d="M8.5 9.5h7M8.5 12.5h4"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3 19.5c.4-3.3 3-5.3 6-5.3s5.6 2 6 5.3"/><circle cx="17" cy="9.5" r="2.5"/><path d="M16.5 14.3c2.4.2 4.2 1.9 4.5 4.7"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M10 4 8 20M16 4l-2 16M4.5 9h15M4 15h15"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M6.5 3.5h11v17l-5.5-3.6-5.5 3.6z"/><path d="M9.5 8h5M9.5 11h3"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5c.6 4.4 2.7 6.9 7.5 8.5-4.8 1.6-6.9 4.1-7.5 8.5-.6-4.4-2.7-6.9-7.5-8.5 4.8-1.6 6.9-4.1 7.5-8.5z"/><path d="M19 3.5v3M17.5 5h3"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12.5h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 10 2.5 2-2.5 2M12.5 14.5h4"/></symbol>
+  <symbol id="i-update" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.7M4 4v4.5h4.5M4 13a8 8 0 0 0 14.5 4.7M20 20v-4.5h-4.5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4.5h3.5A1.5 1.5 0 0 1 19 6v12a1.5 1.5 0 0 1-1.5 1.5H14M10 8l-4 4 4 4M6 12h9"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></symbol>
+  <symbol id="plume-mini" viewBox="0 0 64 64">
+    <ellipse cx="32" cy="9" rx="12" ry="3.6" fill="none" stroke="url(#g-gold)" stroke-width="2.6"/>
+    <path d="M40 19c3-7 8.5-11 16-13-1 4-3 7-5.2 9.2 1.6.2 3 0 4.2-.6-2.6 4.2-7 6.6-13 7.4z" fill="url(#g-wing)" stroke="#cfd6ee" stroke-width="1"/>
+    <rect x="9" y="17" width="46" height="38" rx="19" fill="url(#g-shell)" stroke="#cdd4ec" stroke-width="1.5"/>
+    <rect x="15" y="25" width="34" height="21" rx="10.5" fill="url(#g-visor)"/>
+    <rect x="23" y="30" width="5" height="9" rx="2.5" fill="url(#g-eye)"/>
+    <rect x="36" y="30" width="5" height="9" rx="2.5" fill="url(#g-eye)"/>
+    <path d="M29 42q3 2 6 0" stroke="#8fe3ff" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+    <ellipse cx="15" cy="49" rx="3" ry="1.6" fill="#ffb3c4" opacity=".6"/><ellipse cx="49" cy="49" rx="3" ry="1.6" fill="#ffb3c4" opacity=".6"/>
+  </symbol>
+</svg>
+
+<canvas id="feather-sky" aria-hidden="true"></canvas>
+<span id="app-busy"><svg><use href="#i-feather"/></svg>请求中…</span>
+<div id="nav-scrim" onclick="closeNav()"></div>
+
+<aside id="app-bar" class="hidden">
+  <div class="brand">
+    <svg><use href="#plume-mini"/></svg>
+    <div><b>PlumeBot</b><small>ANGEL CONSOLE</small></div>
+  </div>
   <nav id="main-nav">
-    <span id="whoami" class="muted"></span>
-    <a class="nv" data-tab="history" onclick="showTab('history')">对话历史</a>
-    <a class="nv" data-tab="cfg" onclick="showTab('cfg')">群配置</a>
-    <a class="nv" data-tab="profile" onclick="showTab('profile')">群画像</a>
-    <a class="nv" data-tab="jargon" onclick="showTab('jargon')">黑话</a>
-    <a class="nv" data-tab="facts" onclick="showTab('facts')">成员事实</a>
-    <a class="nv" data-tab="logs" onclick="showTab('logs')">日志</a>
-    <span class="nv nav-more" onclick="toggleMore(event)">更多 ▾
-      <span id="more-menu" class="more-menu hidden">
-        <a class="nv" data-tab="persona" onclick="showTab('persona')">人格</a>
-        <a class="nv" data-tab="state" onclick="showTab('state')">运行态</a>
-        <a class="nv" data-tab="pwd" onclick="showTab('pwd')">改密</a>
-      </span>
-    </span>
-    <a class="nv" onclick="logout()">退出</a>
+    <div class="nav-group">记忆与对话</div>
+    <a class="nv" data-tab="history" onclick="showTab('history')"><svg class="ico"><use href="#i-chat"/></svg>对话历史</a>
+    <a class="nv" data-tab="profile" onclick="showTab('profile')"><svg class="ico"><use href="#i-group"/></svg>群画像</a>
+    <a class="nv" data-tab="jargon" onclick="showTab('jargon')"><svg class="ico"><use href="#i-hash"/></svg>黑话</a>
+    <a class="nv" data-tab="facts" onclick="showTab('facts')"><svg class="ico"><use href="#i-note"/></svg>成员事实</a>
+    <div class="nav-group">行为与灵魂</div>
+    <a class="nv" data-tab="cfg" onclick="showTab('cfg')"><svg class="ico"><use href="#i-sliders"/></svg>群配置</a>
+    <a class="nv" data-tab="persona" onclick="showTab('persona')"><svg class="ico"><use href="#i-spark"/></svg>人格</a>
+    <a class="nv" data-tab="state" onclick="showTab('state')"><svg class="ico"><use href="#i-pulse"/></svg>运行态</a>
+    <div class="nav-group">系统</div>
+    <a class="nv" data-tab="logs" onclick="showTab('logs')"><svg class="ico"><use href="#i-log"/></svg>日志</a>
+    <a class="nv" data-tab="system" onclick="showTab('system')"><svg class="ico"><use href="#i-update"/></svg>系统更新</a>
+    <a class="nv" data-tab="pwd" onclick="showTab('pwd')"><svg class="ico"><use href="#i-lock"/></svg>修改密码</a>
   </nav>
-</header>
+  <div class="side-user">
+    <div class="u-ava" id="who-ava">P</div>
+    <div class="u-meta"><span id="whoami">管理员</span><span class="u-role">守护者 · Admin</span></div>
+    <a class="logout" onclick="logout()" title="退出登录"><svg class="ico"><use href="#i-out"/></svg></a>
+  </div>
+</aside>
 
 <main id="auth-view">
-  <div class="card">
-    <h2 id="auth-title">登录</h2>
-    <div id="register-form" class="hidden">
-      <label>用户名</label><input id="reg-user">
-      <label>密码（至少 8 位）</label><input id="reg-pass" type="password">
-      <button onclick="doRegister()">注册并登录</button>
-      <span class="op" onclick="toggleAuthForm()">已有账号？去登录</span>
+  <div class="auth-stage">
+    <div class="auth-hero">
+      <svg class="hero-svg" id="hero-bot" viewBox="0 0 240 250" role="img" aria-label="PlumeBot 吉祥物 Plume" onclick="cheer()">
+        <ellipse cx="120" cy="128" rx="118" ry="118" fill="url(#g-aura)"/>
+        <ellipse class="pb-shadow" cx="120" cy="234" rx="44" ry="6" fill="#2b3150" opacity=".12"/>
+        <g class="pb-float">
+          <g class="pb-wing"><use href="#wing-shape" fill="url(#g-wing)" stroke="#b9c3e6" stroke-width="1.5" stroke-linejoin="round"/></g>
+          <g transform="matrix(-1 0 0 1 240 0)"><g class="pb-wing"><use href="#wing-shape" fill="url(#g-wing)" stroke="#b9c3e6" stroke-width="1.5" stroke-linejoin="round"/></g></g>
+          <ellipse cx="120" cy="180" rx="38" ry="32" fill="url(#g-shell)" stroke="#d3d9ef" stroke-width="1.5"/>
+          <path d="M120 172c-5-7-15-3-13 4 1 5 9 10 13 13 4-3 12-8 13-13 2-7-8-11-13-4z" fill="url(#g-gold)"/>
+          <path d="M114 173.5c1.5-1.5 3.5-1.5 4.5 0" stroke="#fff" stroke-opacity=".7" stroke-width="1.4" fill="none" stroke-linecap="round"/>
+          <g class="pb-plume">
+            <path d="M150 70C160 47 178 32 205 24c-4 11-10 20-17 26 5 1 9 0 13-2-8 11-22 19-40 22z" fill="url(#g-wing)" stroke="#cfd6ee" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M151 69C165 51 181 37 202 27" fill="none" stroke="url(#g-gold)" stroke-width="2.2" stroke-linecap="round"/>
+          </g>
+          <rect x="56" y="62" width="128" height="100" rx="50" fill="url(#g-shell)" stroke="#d3d9ef" stroke-width="1.5"/>
+          <circle cx="56" cy="112" r="9" fill="url(#g-gold)"/><circle cx="184" cy="112" r="9" fill="url(#g-gold)"/>
+          <rect x="72" y="84" width="96" height="58" rx="29" fill="url(#g-visor)"/>
+          <path d="M88 92c12-4 50-4 64 0" stroke="#fff" stroke-opacity=".18" stroke-width="4" fill="none" stroke-linecap="round"/>
+          <g class="pb-eyes">
+            <rect class="pb-eye" x="97" y="100" width="13" height="22" rx="6.5" fill="url(#g-eye)"/>
+            <rect class="pb-eye" x="130" y="100" width="13" height="22" rx="6.5" fill="url(#g-eye)"/>
+          </g>
+          <path d="M113 130q7 5 14 0" stroke="#8fe3ff" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+          <ellipse cx="80" cy="150" rx="8" ry="4" fill="#ffb3c4" opacity=".55"/><ellipse cx="160" cy="150" rx="8" ry="4" fill="#ffb3c4" opacity=".55"/>
+          <g class="pb-halo">
+            <ellipse class="pb-halo-glow" cx="120" cy="36" rx="50" ry="17" fill="url(#g-glow)"/>
+            <ellipse cx="120" cy="36" rx="30" ry="8" fill="none" stroke="url(#g-gold)" stroke-width="5"/>
+            <ellipse cx="120" cy="34.6" rx="30" ry="8" fill="none" stroke="#fff6dc" stroke-width="1.2" opacity=".9"/>
+          </g>
+        </g>
+      </svg>
+      <h1 class="brand-xl">PlumeBot</h1>
+      <p class="tagline">羽落之处，皆有回响 · 你的天使系群聊伙伴</p>
+      <div class="hero-pills"><span class="pill"><i></i>记忆</span><span class="pill"><i></i>人格</span><span class="pill"><i></i>节律</span></div>
     </div>
-    <div id="login-form">
-      <label>用户名</label><input id="login-user">
-      <label>密码</label><input id="login-pass" type="password">
-      <button onclick="doLogin()">登录</button>
-      <span class="op" onclick="toggleAuthForm()">首次使用？去注册</span>
+    <div class="card auth-card">
+      <h2 id="auth-title">登录</h2>
+      <p class="sub">欢迎回到云端，守护者。</p>
+      <div id="register-form" class="hidden">
+        <label>用户名</label><input id="reg-user" autocomplete="username" placeholder="给自己起个名字">
+        <label>密码（至少 8 位）</label><input id="reg-pass" type="password" autocomplete="new-password" placeholder="••••••••" onkeydown="if(event.key==='Enter')doRegister()">
+        <button onclick="doRegister()">注册并登录</button>
+        <span class="op" onclick="toggleAuthForm()">已有账号？去登录</span>
+      </div>
+      <div id="login-form">
+        <label>用户名</label><input id="login-user" autocomplete="username" placeholder="用户名">
+        <label>密码</label><input id="login-pass" type="password" autocomplete="current-password" placeholder="••••••••" onkeydown="if(event.key==='Enter')doLogin()">
+        <button onclick="doLogin()">展翼登录</button>
+        <span class="op" onclick="toggleAuthForm()">首次使用？去注册</span>
+      </div>
+      <div id="auth-msg" class="msg"></div>
     </div>
-    <div id="auth-msg" class="msg"></div>
   </div>
 </main>
 
 <main id="app-view" class="hidden">
   <div class="msg" id="app-msg" onclick="flash('')" title="点击关闭"></div>
+  <div class="topbar">
+    <button id="nav-toggle" class="nav-toggle" onclick="toggleNav()" title="菜单"><svg class="ico"><use href="#i-menu"/></svg></button>
+    <div class="t-text">
+      <div class="crumb"><i></i>PlumeBot · 管理台</div>
+      <h1 id="page-title">群配置</h1>
+      <p id="page-sub"></p>
+    </div>
+    <div class="topbar-bot" title="Plume"><svg><use href="#plume-mini"/></svg></div>
+  </div>
 
   <section id="tab-history" class="hidden">
     <div class="card">
-      <h2>对话历史（只读窗口）</h2>
+      <h2>对话窗口（只读）</h2>
       <div class="row">
         <div><label>活跃会话</label>
           <select id="hist-sessions" onchange="histPick()">
             <option value="">— 选择活跃会话 —</option>
           </select>
         </div>
-        <div><label>或手动输入会话键（群号 / private:QQ）</label><input id="hist-key" placeholder="如 123456789 或 private:10001"></div>
+        <div><label>或手动输入会话键（群号 / private:QQ）</label><input id="hist-key" placeholder="如 123456789 或 private:10001" onkeydown="if(event.key==='Enter')loadHistWindow()"></div>
       </div>
-      <button onclick="loadHistSessions(false)">刷新会话列表</button>
-      <button onclick="loadHistWindow()">查看</button>
-      <div class="muted" style="margin-top:8px">
+      <div class="actions">
+        <button onclick="loadHistWindow()">查看</button>
+        <button class="gray" onclick="loadHistSessions(false)">刷新会话列表</button>
+      </div>
+      <div class="hint">
         读取的是 bot 内存中的上下文窗口（每会话 ≤100 条，群聊=群号、私聊=private:QQ）；
-        展示分页：首屏显示最新的一页，可点「加载更早」往前翻；bot 重启后窗口清空即为空态。
+        首屏显示最新的一页，可点「加载更早」往前翻；bot 重启后窗口清空即为空态。
         窗口上方为「更早的对话纪要」——该会话已压缩进摘要的旧对话（内存摘要链，随窗口一同刷新）。
       </div>
       <div id="hist-sum" class="sum-wrap hidden"></div>
@@ -225,24 +534,28 @@
         <div><label>群 ID</label><input id="cfg-gid-new" placeholder="如 123456789"></div>
         <div><label>触发模式</label><select id="cfg-mode-new"><option value="mention">mention</option><option value="auto">auto</option></select></div>
       </div>
-      <button onclick="loadCfgs()">配置列表</button>
-      <button onclick="upsertCfgInput()">新建/更新该群</button>
-      <div class="tbl-wrap"><table id="cfg-table"><thead><tr><th>群</th><th>模式</th><th>精力上限</th><th>开关</th><th></th></tr></thead><tbody></tbody></table></div>
-      <div id="cfg-editor"></div>
+      <div class="actions">
+        <button onclick="upsertCfgInput()">新建 / 更新该群</button>
+        <button class="gray" onclick="loadCfgs()">刷新配置列表</button>
+      </div>
+      <div class="tbl-wrap"><table id="cfg-table"><thead><tr><th>群</th><th>模式</th><th>精力上限</th><th>群管理</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div id="cfg-editor" class="subpanel"></div>
     </div>
   </section>
 
   <section id="tab-persona" class="hidden">
     <div class="card">
       <h2>人格模板</h2>
-      <button onclick="loadPersonas()">刷新列表</button>
+      <button class="gray" onclick="loadPersonas()">刷新列表</button>
       <div class="tbl-wrap"><table id="persona-table"><thead><tr><th>agent</th><th>名称</th><th>system_prompt</th><th></th></tr></thead><tbody></tbody></table></div>
     </div>
     <div class="card" id="persona-editor">
       <h2>编辑人格</h2>
-      <label>agent（不可修改）</label><input id="persona-agent">
-      <label>名称</label><input id="persona-name">
-      <label>system_prompt</label><textarea id="persona-prompt" rows="8"></textarea>
+      <div class="row">
+        <div><label>agent（不可修改）</label><input id="persona-agent"></div>
+        <div><label>名称</label><input id="persona-name"></div>
+      </div>
+      <label>system_prompt</label><textarea id="persona-prompt" rows="10"></textarea>
       <button onclick="upsertPersona()">保存（下一条消息生效）</button>
     </div>
   </section>
@@ -250,16 +563,22 @@
   <section id="tab-profile" class="hidden">
     <div class="card">
       <h2>群画像</h2>
-      <label>群 ID</label><input id="profile-gid">
-      <button onclick="loadProfile()">查看</button>
-      <div id="profile-editor">
-        <label>culture（群文化）</label><input id="profile-culture">
-        <label>active_hours（活跃时段）</label><input id="profile-active">
-        <label>topics（话题，逗号分隔）</label><input id="profile-topics">
-        <label>rules（群规，逗号分隔）</label><input id="profile-rules">
-        <label>atmosphere（氛围，逗号分隔）</label><input id="profile-atm">
-        <button onclick="saveProfile()">保存（写后失效缓存）</button>
-        <button class="danger" onclick="deleteProfile()">删除画像</button>
+      <div class="row">
+        <div><label>群 ID</label><input id="profile-gid" placeholder="如 123456789" onkeydown="if(event.key==='Enter')loadProfile()"></div>
+      </div>
+      <button class="gray" onclick="loadProfile()">查看</button>
+      <div id="profile-editor" class="subpanel">
+        <div class="row">
+          <div><label>culture（群文化）</label><input id="profile-culture"></div>
+          <div><label>active_hours（活跃时段）</label><input id="profile-active"></div>
+          <div><label>topics（话题，逗号分隔）</label><input id="profile-topics"></div>
+          <div><label>rules（群规，逗号分隔）</label><input id="profile-rules"></div>
+          <div><label>atmosphere（氛围，逗号分隔）</label><input id="profile-atm"></div>
+        </div>
+        <div class="actions">
+          <button onclick="saveProfile()">保存（写后失效缓存）</button>
+          <button class="danger" onclick="deleteProfile()">删除画像</button>
+        </div>
       </div>
     </div>
   </section>
@@ -268,11 +587,13 @@
     <div class="card">
       <h2>群黑话</h2>
       <div class="row">
-        <div><label>群 ID</label><input id="jargon-gid"></div>
-        <div><label>新增黑话（默认已确认）</label><input id="jargon-new"></div>
+        <div><label>群 ID</label><input id="jargon-gid" placeholder="如 123456789" onkeydown="if(event.key==='Enter')loadJargons()"></div>
+        <div><label>新增黑话（默认已确认）</label><input id="jargon-new" onkeydown="if(event.key==='Enter')addJargon()"></div>
       </div>
-      <button onclick="loadJargons()">列出</button>
-      <button onclick="addJargon()">添加</button>
+      <div class="actions">
+        <button class="gray" onclick="loadJargons()">列出</button>
+        <button onclick="addJargon()">添加</button>
+      </div>
       <div class="tbl-wrap"><table id="jargon-table"><thead><tr><th>黑话</th><th>状态</th><th></th></tr></thead><tbody></tbody></table></div>
     </div>
   </section>
@@ -282,11 +603,13 @@
       <h2>成员事实</h2>
       <div class="row">
         <div><label>群 ID（私聊留空）</label><input id="fact-gid"></div>
-        <div><label>用户 QQ</label><input id="fact-uid"></div>
-        <div><label>补记事实</label><input id="fact-new"></div>
+        <div><label>用户 QQ</label><input id="fact-uid" onkeydown="if(event.key==='Enter')loadFacts()"></div>
+        <div><label>补记事实</label><input id="fact-new" onkeydown="if(event.key==='Enter')addFact()"></div>
       </div>
-      <button onclick="loadFacts()">查询</button>
-      <button onclick="addFact()">补记</button>
+      <div class="actions">
+        <button class="gray" onclick="loadFacts()">查询</button>
+        <button onclick="addFact()">补记</button>
+      </div>
       <div class="tbl-wrap"><table id="fact-table"><thead><tr><th>事实</th><th></th></tr></thead><tbody></tbody></table></div>
     </div>
   </section>
@@ -294,19 +617,21 @@
   <section id="tab-state" class="hidden">
     <div class="card">
       <h2>运行态（只读）</h2>
-      <label>会话键（群 ID 或 private:QQ）</label><input id="state-key">
+      <div class="row">
+        <div><label>会话键（群 ID 或 private:QQ）</label><input id="state-key" onkeydown="if(event.key==='Enter')loadState()"></div>
+      </div>
       <button onclick="loadState()">查看</button>
-      <div id="state-summary" style="font-size:13px;margin-top:10px;color:#555;">
+      <div id="state-summary">
         群 ID 形如 <code>123456789</code>，私聊形如 <code>private:10001</code>。运行态在 bot 于该会话产生 auto 回复后才首次落库。
       </div>
-      <pre id="state-view" style="background:#f7f8fa;padding:12px;border-radius:6px;margin-top:10px;font-size:12px;"></pre>
+      <pre id="state-view"></pre>
     </div>
   </section>
 
   <section id="tab-logs" class="hidden">
     <div class="card">
       <h2>日志浏览</h2>
-      <div style="margin:10px 0">
+      <div class="lv-bar">
         <span class="lv-chip" data-lv="info" onclick="toggleLogLevel('info')">info</span>
         <span class="lv-chip" data-lv="warn" onclick="toggleLogLevel('warn')">warn</span>
         <span class="lv-chip" data-lv="error" onclick="toggleLogLevel('error')">error</span>
@@ -323,12 +648,14 @@
           </select>
         </div>
         <div><label>trace_id（管理端=IP；群=group:群号；私聊=private:QQ）</label>
-          <input id="log-trace" placeholder="如 group:123456789">
+          <input id="log-trace" placeholder="如 group:123456789" onkeydown="if(event.key==='Enter')refreshLogs()">
         </div>
       </div>
-      <button onclick="refreshLogs()">刷新</button>
-      <button class="gray" onclick="clearLogFilters()">清空筛选</button>
-      <span class="muted" id="log-hint">开关只切换显示，点「刷新」才重新查询</span>
+      <div class="actions">
+        <button onclick="refreshLogs()">刷新</button>
+        <button class="gray" onclick="clearLogFilters()">清空筛选</button>
+        <span class="muted" id="log-hint">开关只切换显示，点「刷新」才重新查询</span>
+      </div>
       <div id="log-list"></div>
       <div id="log-pager" class="hidden">
         <button class="gray" id="log-prev" onclick="logPage(-1)">← 上一页</button>
@@ -339,11 +666,62 @@
     </div>
   </section>
 
-  <section id="tab-pwd" class="hidden">
+  <section id="tab-system" class="hidden">
     <div class="card">
+      <h2>当前版本</h2>
+      <div class="sys-grid">
+        <div class="sys-box"><div class="k">版本号</div><div class="v" id="sys-ver">—</div></div>
+        <div class="sys-box"><div class="k">目标平台</div><div class="v" id="sys-plat">—</div></div>
+        <div class="sys-box"><div class="k">Commit</div><div class="v" id="sys-commit">—</div></div>
+        <div class="sys-box"><div class="k">构建时间</div><div class="v" id="sys-built">—</div></div>
+      </div>
+      <div id="sys-disable-hint" class="hint hidden"></div>
+      <div class="actions">
+        <button class="gray" onclick="loadSystemVersion(false)">刷新版本信息</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>检查与在线升级</h2>
+      <div class="actions">
+        <button id="sys-check-btn" onclick="checkSysReleases(true)">检查新版本</button>
+        <span class="muted" id="sys-check-meta" style="margin-top:14px">仅列出严格高于当前版本的同平台发布包；可在 config.yaml 配置 update.mirrors / proxy_url 加速。</span>
+      </div>
+
+      <div id="sys-rel-panel" class="hidden" style="margin-top:12px">
+        <div class="row">
+          <div><label>选择目标新版本</label>
+            <select id="sys-rel-select" onchange="pickSysRelease()"></select>
+          </div>
+          <div><label>发布压缩包信息</label>
+            <div id="sys-rel-meta" class="muted" style="padding:10px 0">—</div>
+          </div>
+        </div>
+        <label>更新日志（Release Notes）</label>
+        <div id="sys-rel-notes" class="rel-notes">暂无更新说明</div>
+        <div class="actions">
+          <button id="sys-upd-btn" onclick="startSysUpdate()">立即更新并重启</button>
+        </div>
+      </div>
+      <div id="sys-rel-empty" class="muted hidden" style="margin-top:14px">当前已是最新版本，没有可用的升级包。</div>
+
+      <div id="sys-up-panel" class="upd-panel hidden">
+        <div class="upd-head">
+          <span id="sys-up-stage">准备中…</span>
+          <span id="sys-up-pct" class="muted">0%</span>
+        </div>
+        <div class="upd-track"><div id="sys-up-bar" class="upd-fill"></div></div>
+        <div id="sys-up-msg" class="muted" style="margin-top:8px"></div>
+        <div id="sys-up-err" class="msg err" style="margin-top:10px"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-pwd" class="hidden">
+    <div class="card" style="max-width:520px">
       <h2>修改密码</h2>
-      <label>旧密码</label><input id="pwd-old" type="password">
-      <label>新密码（至少 8 位）</label><input id="pwd-new" type="password">
+      <label>旧密码</label><input id="pwd-old" type="password" autocomplete="current-password">
+      <label>新密码（至少 8 位）</label><input id="pwd-new" type="password" autocomplete="new-password" onkeydown="if(event.key==='Enter')changePassword()">
       <button onclick="changePassword()">提交</button>
     </div>
   </section>
@@ -375,7 +753,7 @@ async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json' };
   const token = localStorage.getItem('plumebot_admin_token');
   if (token) headers['Authorization'] = 'Bearer ' + token;
-  busy(1);
+  if (!opts.quiet) busy(1);
   try {
     const res = await fetch('/api/v1' + path, {
       method,
@@ -389,7 +767,7 @@ async function api(path, opts = {}) {
     if (data.code !== 0) throw new Error(data.message || ('请求失败 ' + res.status));
     return data.data;
   } finally {
-    busy(-1);
+    if (!opts.quiet) busy(-1);
   }
 }
 
@@ -397,8 +775,10 @@ async function api(path, opts = {}) {
 function showAuth() {
   localStorage.removeItem('plumebot_admin_token');
   resetLogState();
+  stopSysPoll();
   $('app-bar').classList.add('hidden'); $('app-view').classList.add('hidden');
   $('auth-view').classList.remove('hidden');
+  closeNav(); feathers.mode('auth');
   flashAuth(''); checkAuthStatus();
 }
 async function checkAuthStatus() {
@@ -428,35 +808,49 @@ async function doLogin() {
 function enterApp(token) {
   localStorage.setItem('plumebot_admin_token', token);
   $('auth-view').classList.add('hidden'); $('app-bar').classList.remove('hidden'); $('app-view').classList.remove('hidden');
-  api('/auth/me').then(d => { $('whoami').textContent = '当前：' + d.username; }).catch(() => {});
+  api('/auth/me').then(d => {
+    $('whoami').textContent = d.username;
+    $('who-ava').textContent = String(d.username || 'P').charAt(0).toUpperCase();
+  }).catch(() => {});
+  feathers.mode('app');
   showTab('cfg');
 }
 function logout() { showAuth(); }
 
 function showTab(name) {
-  ['history','cfg','persona','profile','jargon','facts','state','pwd','logs'].forEach(n => $('tab-' + n).classList.add('hidden'));
+  ['history','cfg','persona','profile','jargon','facts','state','pwd','logs','system'].forEach(n => $('tab-' + n).classList.add('hidden'));
   $('tab-' + name).classList.remove('hidden');
-  // 顶栏导航高亮当前 tab（「更多」内项同样高亮；退出无 data-tab 永不亮）。
+  // 侧栏导航高亮当前 tab；顶部标题/副标题随 tab 切换。
   document.querySelectorAll('#main-nav .nv').forEach(el => el.classList.toggle('active', el.dataset.tab === name));
+  const meta = TAB_META[name] || [name, ''];
+  $('page-title').textContent = meta[0]; $('page-sub').textContent = meta[1];
+  document.title = meta[0] + ' · PlumeBot 管理';
   closeNav();
   if (name === 'history') loadHistSessions(true); // 首次进入拉一次会话列表
   if (name === 'cfg') loadCfgs();
   if (name === 'persona') loadPersonas();
   if (name === 'logs') refreshLogs(); // 首次进入拉一次；此后仅「刷新」按钮触发查询
+  if (name === 'system') initSystemTab();
 }
 
-// ── 顶栏导航：汉堡抽屉（移动端）+「更多」下拉 ──
-function toggleNav() { $('main-nav').classList.toggle('open'); }
-function closeNav() { $('main-nav').classList.remove('open'); $('more-menu').classList.add('hidden'); }
-function toggleMore(e) {
-  e.stopPropagation(); // 阻止冒泡到全局 click，避免立即收起
-  $('more-menu').classList.toggle('hidden');
-}
-// 点击页面其他区域：收起「更多」下拉；点击导航外收起移动端抽屉。
-document.addEventListener('click', e => {
-  if (!e.target.closest('.nav-more')) $('more-menu').classList.add('hidden');
-  if (!e.target.closest('#main-nav') && !e.target.closest('#nav-toggle')) closeNav();
-});
+// 各 tab 的页面标题与副标题（顶部 topbar 展示）。
+const TAB_META = {
+  history: ['对话历史', 'bot 内存中的上下文窗口，以及已压缩的更早纪要'],
+  cfg: ['群配置', '触发模式、精力与冷却节律——每个群一套羽翼'],
+  persona: ['人格', 'bot 的灵魂模板，保存后下一条消息即生效'],
+  profile: ['群画像', '群文化、活跃时段、话题与氛围'],
+  jargon: ['黑话', '群内专属词汇表，帮 bot 听懂圈内话'],
+  facts: ['成员事实', 'bot 记住的关于每位成员的小事'],
+  state: ['运行态', '精力、连续回复与休息状态（只读）'],
+  logs: ['日志', '按等级与 trace 追溯每一次振翅'],
+  system: ['系统更新', '检查 GitHub 新版本压缩包，一键校验替换并优雅重启'],
+  pwd: ['修改密码', '守护管理台的那把钥匙'],
+};
+
+// ── 侧栏导航：窄屏为抽屉（遮罩点击/选中 tab/Esc 收起）──
+function toggleNav() { const open = $('app-bar').classList.toggle('open'); $('nav-scrim').classList.toggle('on', open); }
+function closeNav() { $('app-bar').classList.remove('open'); $('nav-scrim').classList.remove('on'); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeNav(); });
 
 // ── 群配置 ──
 async function loadCfgs() {
@@ -508,7 +902,7 @@ function renderCfgEditor(gid, c) {
     `<h3>编辑群 ${esc(gid)}（0/空 = 走全局）</h3>` +
     `<div class="muted">群首次被 bot 触达时，会按当时的全局生效值自动建行；建行后该群即独立于全局` +
     `（此后改 config.yaml 的 control 段不再影响它）。删除同样只是临时——下一条群消息会重新建行。</div>` +
-    fields.map(([k, label]) => cfgField(k, label, c)).join('') +
+    '<div class="cfg-grid">' + fields.map(([k, label]) => '<div>' + cfgField(k, label, c) + '</div>').join('') + '</div>' +
     `<button onclick="saveCfg('${escA(gid)}')">保存</button>`;
 }
 async function upsertCfgInput() {
@@ -975,9 +1369,10 @@ function loadHistOlder() {
 // histRow 渲染一条聊天气泡：bot(self) 居右、群成员居左，头像取发送者首字。
 function histRow(m) {
   const side = m.is_self ? 'me' : 'other';
-  const avatar = (m.sender || '?').charAt(0);
+  // bot 自己的头像 = 吉祥物 Plume（引用全局 SVG symbol，零额外请求）；成员取发送者首字。
+  const avatar = m.is_self ? '<svg><use href="#plume-mini"/></svg>' : esc((m.sender || '?').charAt(0));
   return `<div class="chat-row ${side}">
-    <div class="avatar">${esc(avatar)}</div>
+    <div class="avatar">${avatar}</div>
     <div class="bubble-wrap">
       <div class="who">${esc(m.sender)}<span class="ts">${esc(fmtHistTS(m.send_at))}</span></div>
       <div class="bubble">${renderHist(m.render)}</div>
@@ -998,9 +1393,270 @@ function fmtHistTS(unixSec) {
     : (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
 }
 
+// ── 系统更新（P8-004）──
+const sysState = { version: null, items: [], timer: null, restarting: false, lastStage: 'idle', targetTag: '' };
+const STAGE_TEXT = {
+  idle: '空闲',
+  fetching: '正在获取版本清单',
+  downloading: '正在下载压缩包',
+  verifying: '正在校验 SHA256 并解压',
+  prechecking: '正在预检新版本与配置兼容性',
+  applying: '正在替换可执行文件',
+  restarting: '正在重启新版服务',
+  failed: '更新失败',
+};
+function stopSysPoll() {
+  if (sysState.timer) { clearTimeout(sysState.timer); sysState.timer = null; }
+}
+function fmtBytes(n) {
+  const num = Number(n || 0);
+  if (!num) return '0 B';
+  if (num < 1024) return num + ' B';
+  if (num < 1048576) return (num / 1024).toFixed(1) + ' KB';
+  return (num / 1048576).toFixed(2) + ' MB';
+}
+async function initSystemTab() {
+  await loadSystemVersion(true);
+  await pollUpdateStatus(true);
+}
+async function loadSystemVersion(quiet) {
+  try {
+    const d = await api('/system/version', { quiet: !!quiet });
+    sysState.version = d;
+    $('sys-ver').textContent = d.version || 'dev';
+    $('sys-plat').textContent = (d.os || '—') + '/' + (d.arch || '—');
+    $('sys-commit').textContent = d.commit ? String(d.commit).slice(0, 12) : 'unknown';
+    $('sys-built').textContent = d.build_time || 'unknown';
+    const hint = $('sys-disable-hint');
+    if (d.can_update) {
+      hint.classList.add('hidden');
+      hint.textContent = '';
+    } else {
+      hint.textContent = d.disable_reason || '当前环境不可执行在线更新（仅可查看远端版本）';
+      hint.classList.remove('hidden');
+    }
+    $('sys-upd-btn').disabled = !d.can_update;
+    if (!quiet) flash('已刷新当前版本信息', true);
+  } catch (e) { if (!quiet) flash(e.message); }
+}
+async function checkSysReleases(refresh) {
+  try {
+    const d = await api('/system/releases?refresh=' + (refresh ? 'true' : 'false'));
+    const items = d.items || [];
+    sysState.items = items;
+    const src = d.source === 'mirror' ? '加速镜像' : 'GitHub API';
+    $('sys-check-meta').textContent = '来源：' + src + ' ｜ 检查于 ' + fmtLogTS(d.checked_at) + ' ｜ 可升级版本 ' + items.length + ' 个';
+    const panel = $('sys-rel-panel'), empty = $('sys-rel-empty');
+    if (!items.length) {
+      panel.classList.add('hidden');
+      empty.classList.remove('hidden');
+      flash('当前已是最新版本', true);
+      return;
+    }
+    empty.classList.add('hidden');
+    panel.classList.remove('hidden');
+    $('sys-rel-select').innerHTML = items.map((it, idx) =>
+      `<option value="${escA(it.tag)}">${esc(it.tag)}${idx === 0 ? '（最新）' : ''}${it.prerelease ? ' [预发布]' : ''}</option>`
+    ).join('');
+    pickSysRelease();
+    flash('发现 ' + items.length + ' 个可升级版本', true);
+  } catch (e) { flash(e.message); }
+}
+function pickSysRelease() {
+  const tag = $('sys-rel-select').value;
+  const it = sysState.items.find(x => x.tag === tag) || sysState.items[0];
+  if (!it) return;
+  $('sys-rel-meta').textContent = `${it.asset_name || '—'} · ${fmtBytes(it.asset_size)} · 发布于 ${fmtLogTS(it.published_at)}`;
+  $('sys-rel-notes').textContent = (it.body && it.body.trim()) ? it.body : '暂无更新说明';
+}
+async function startSysUpdate() {
+  const tag = $('sys-rel-select').value;
+  if (!tag) return flash('请先检查并选择目标新版本');
+  if (!confirm('确认下载并更新到 ' + tag + '？\n更新校验通过后将自动优雅关闭并重启服务。')) return;
+  try {
+    stopSysPoll();
+    sysState.restarting = false;
+    const st = await api('/system/update', { method: 'POST', body: { tag } });
+    renderUpdateStatus(st);
+    flash('已启动更新任务：' + tag, true);
+    sysState.timer = setTimeout(() => pollUpdateStatus(false), 1000);
+  } catch (e) { flash(e.message); }
+}
+function renderUpdateStatus(st) {
+  const panel = $('sys-up-panel');
+  if (!st || st.stage === 'idle') { panel.classList.add('hidden'); return; }
+  panel.classList.remove('hidden');
+  sysState.lastStage = st.stage;
+  if (st.target_tag) sysState.targetTag = st.target_tag;
+  const pct = Math.max(0, Math.min(100, Number(st.progress_percent || 0)));
+  $('sys-up-stage').textContent = (STAGE_TEXT[st.stage] || st.stage) + (st.target_tag ? '（' + st.target_tag + '）' : '');
+  $('sys-up-pct').textContent = st.total_bytes > 0
+    ? `${pct}%（${fmtBytes(st.downloaded_bytes)} / ${fmtBytes(st.total_bytes)}）`
+    : `${pct}%`;
+  $('sys-up-bar').style.width = pct + '%';
+  $('sys-up-msg').textContent = st.message || '';
+  const errEl = $('sys-up-err');
+  if (st.error) { errEl.textContent = st.error; errEl.style.display = 'block'; }
+  else { errEl.textContent = ''; errEl.style.display = 'none'; }
+  if (sysState.version) {
+    $('sys-upd-btn').disabled = !sysState.version.can_update || (st.stage !== 'idle' && st.stage !== 'failed');
+  }
+}
+async function pollUpdateStatus(initial) {
+  stopSysPoll();
+  if (sysState.restarting) return;
+  try {
+    const st = await api('/system/update/status', { quiet: true });
+    renderUpdateStatus(st);
+    if (st.stage === 'restarting') {
+      waitSysRestart(st.target_tag || sysState.targetTag);
+      return;
+    }
+    if (st.stage !== 'idle' && st.stage !== 'failed') {
+      sysState.timer = setTimeout(() => pollUpdateStatus(false), 1000);
+    }
+  } catch (e) {
+    if (!initial && (sysState.lastStage === 'applying' || sysState.lastStage === 'restarting')) {
+      waitSysRestart(sysState.targetTag);
+    }
+  }
+}
+function waitSysRestart(targetTag) {
+  if (sysState.restarting) return;
+  sysState.restarting = true;
+  stopSysPoll();
+  renderUpdateStatus({
+    stage: 'restarting',
+    target_tag: targetTag,
+    progress_percent: 100,
+    message: '正在重启新版服务并释放端口，请稍候（就绪后将自动刷新页面）…',
+  });
+  const oldVer = sysState.version ? sysState.version.version : '';
+  let attempts = 0;
+  const probe = async () => {
+    attempts++;
+    if (attempts > 40) {
+      sysState.restarting = false;
+      $('sys-up-msg').textContent = '等待服务恢复超时，请检查日志后手动刷新页面。';
+      flash('等待服务重启超时');
+      return;
+    }
+    try {
+      const pingRes = await fetch('/ping', { cache: 'no-store' });
+      if (pingRes.ok) {
+        const ver = await api('/system/version', { quiet: true }).catch(() => null);
+        if (ver && ((targetTag && ver.version === targetTag) || (!targetTag && oldVer && ver.version !== oldVer))) {
+          flash('已更新至 ' + ver.version + '，即将刷新页面', true);
+          setTimeout(() => location.reload(), 600);
+          return;
+        }
+      }
+    } catch (e) { /* 旧进程关闭或新进程尚未监听，继续探测 */ }
+    sysState.timer = setTimeout(probe, 1500);
+  };
+  sysState.timer = setTimeout(probe, 1000);
+}
+
 // ── 工具 ──
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 function escA(s) { return esc(s).replace(/'/g, "\\'"); }
+
+// ── 羽毛飘落背景 ──
+// 性能约定：单 canvas；羽毛形状一次性预渲染为离屏精灵，逐帧只做 drawImage + setTransform；
+// DPR 上限 1.5；登录页 60fps、管理台降到 ~30fps 且数量减半；标签页隐藏即停帧；
+// prefers-reduced-motion 时只画一帧静态羽毛。
+const feathers = (() => {
+  const cv = $('feather-sky'), ctx = cv.getContext('2d');
+  if (!ctx) return { mode() {} };
+  const reduce = window.matchMedia ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  // 羽毛精灵（60×120 设计尺寸，2x 绘制）：带缺口的羽片 + 金色羽轴。
+  const sprite = document.createElement('canvas');
+  sprite.width = 120; sprite.height = 240;
+  (() => {
+    const g = sprite.getContext('2d'); g.scale(2, 2);
+    const vane = new Path2D('M30 3C44 13 52 30 52 50L45 55L51 60C49 78 41 92 31 101H29C19 93 11 80 9 66L15 61L9 57C8 34 16 15 30 3Z');
+    const grad = g.createLinearGradient(8, 0, 52, 0);
+    grad.addColorStop(0, '#ffffff'); grad.addColorStop(.6, '#eef1fb'); grad.addColorStop(1, '#d9dff5');
+    g.fillStyle = grad; g.fill(vane);
+    g.strokeStyle = 'rgba(160,172,215,.55)'; g.lineWidth = 1; g.stroke(vane);
+    g.beginPath(); g.moveTo(30, 8); g.quadraticCurveTo(31, 70, 30, 117);
+    g.strokeStyle = 'rgba(220,180,98,.95)'; g.lineWidth = 1.6; g.lineCap = 'round'; g.stroke();
+  })();
+  let parts = [], w = 0, h = 0, dpr = 1, raf = 0, last = 0, gap = 0, cur = '';
+  function mk(anywhere) {
+    return { x: Math.random() * w, y: anywhere ? Math.random() * h : -70 - Math.random() * 120,
+      s: .22 + Math.random() * .4, vy: 12 + Math.random() * 18, vx: (Math.random() - .5) * 12,
+      ph: Math.random() * 6.283, rot: (Math.random() - .5) * 1.4, a: .35 + Math.random() * .5 };
+  }
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5); w = innerWidth; h = innerHeight;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  }
+  function draw(ts, dt) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+    const sw = sprite.width / 2, sh = sprite.height / 2;
+    for (const p of parts) {
+      p.y += p.vy * (.6 + p.s) * dt;
+      p.x += (p.vx + Math.sin(ts * .8 + p.ph) * 16) * dt;
+      if (p.y > h + 80 || p.x < -80 || p.x > w + 80) Object.assign(p, mk(false));
+      const r = p.rot + Math.sin(ts * 1.1 + p.ph) * .5, k = p.s * dpr * .5;
+      const c = Math.cos(r) * k, s = Math.sin(r) * k;
+      ctx.globalAlpha = p.a;
+      ctx.setTransform(c, s, -s, c, p.x * dpr, p.y * dpr);
+      ctx.drawImage(sprite, -sw, -sh);
+    }
+    ctx.globalAlpha = 1;
+  }
+  function frame(t) {
+    raf = requestAnimationFrame(frame);
+    if (t - last < gap) return;
+    const dt = Math.min(.05, (t - last) / 1000); last = t;
+    draw(t / 1000, dt);
+  }
+  function start() {
+    if (raf || document.hidden || !parts.length) return;
+    if (reduce.matches) { draw(0, 0); return; }
+    last = performance.now(); raf = requestAnimationFrame(frame);
+  }
+  function stop() { cancelAnimationFrame(raf); raf = 0; }
+  function mode(m) {
+    if (m === cur) return; cur = m;
+    const small = w < 700;
+    gap = m === 'auth' ? 0 : 30;
+    parts = Array.from({ length: m === 'auth' ? (small ? 10 : 18) : (small ? 4 : 9) }, () => mk(true));
+    cv.style.opacity = m === 'auth' ? '1' : '.65';
+    stop(); start();
+  }
+  let rzT = 0;
+  addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { resize(); if (!raf) start(); }, 120); }, { passive: true });
+  document.addEventListener('visibilitychange', () => (document.hidden ? stop() : start()));
+  if (reduce.addEventListener) reduce.addEventListener('change', () => { stop(); start(); });
+  resize();
+  return { mode };
+})();
+
+// ── 吉祥物互动：眼睛跟随指针（rAF 节流，仅登录页可见时计算）+ 点击欢呼 ──
+(() => {
+  const bot = $('hero-bot'); let pend = false, px = 0, py = 0;
+  addEventListener('pointermove', e => {
+    px = e.clientX; py = e.clientY;
+    if (pend || $('auth-view').classList.contains('hidden')) return;
+    pend = true;
+    requestAnimationFrame(() => {
+      pend = false;
+      const r = bot.getBoundingClientRect(); if (!r.width) return;
+      const clamp = v => Math.max(-1, Math.min(1, v));
+      bot.style.setProperty('--ex', (clamp((px - r.left - r.width / 2) / r.width) * 6).toFixed(1) + 'px');
+      bot.style.setProperty('--ey', (clamp((py - r.top - r.height * .45) / r.height) * 4).toFixed(1) + 'px');
+    });
+  }, { passive: true });
+})();
+let cheerT = 0;
+function cheer() {
+  const bot = $('hero-bot');
+  bot.classList.remove('cheer'); void bot.getBoundingClientRect(); bot.classList.add('cheer');
+  clearTimeout(cheerT); cheerT = setTimeout(() => bot.classList.remove('cheer'), 1300);
+}
 
 // 启动
 document.querySelectorAll('.lv-chip').forEach(el => el.classList.toggle('on', logState.on.has(el.dataset.lv)));

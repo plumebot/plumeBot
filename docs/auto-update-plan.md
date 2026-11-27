@@ -1,6 +1,6 @@
 # PlumeBot 自动更新与多平台发布计划书
 
-> 状态：**计划书（已评审定案，未实现）**
+> 状态：**已实现（P8-001～P8-004 全部落地）**
 > 日期：2026-11-26
 > 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[admin-web-api-plan.md](admin-web-api-plan.md)、[CLAUDE.md](../CLAUDE.md) 分层规则
 > 本文档只做**架构、流程与接口设计**，不含业务代码实现。

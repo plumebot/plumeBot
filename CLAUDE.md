@@ -165,7 +165,7 @@ config 新增 admin 段（enabled / port / jwt_secret / token_ttl_seconds，双�
 （活跃会话下拉 + 手动输入、bot(self) 居右气泡、首字色块头像、媒体占位标签、空态提示，
 展示分页「首屏最新一页 + 加载更早」）+ 顶栏导航折叠
 （主行 + 「更多 ▾」收纳人格/运行态/改密）+ 768px 移动适配（汉堡抽屉、.row 单列、表格横滚 tbl-wrap、
-#app-msg 收窄）；index.html ~48KB 维持单文件 go:embed。删除语义记 roadmap B-048 待定案。
+#app-msg 收窄）；index.html ~86KB（gzip ~25KB；Angel White 主题：内联 SVG 吉祥物 Plume + 单 canvas 羽毛飘落，零外部依赖）维持单文件 go:embed。删除语义记 roadmap B-048 待定案。
 另：**摘要纪要区块**（P7-003 补充）——`GET /sessions/:key/window` 响应扩展为
 `{items, summaries}`（一次拉取一次渲染），新增 `domain.SessionSummaryReader` 消费接口
 （`*memory.MemoryService.GetSummaries` → `SummaryStore` 内存热链，会话首次访问惰性回灌归档）

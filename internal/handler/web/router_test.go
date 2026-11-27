@@ -72,7 +72,7 @@ func newTestRouterWithWindowAndLogDir(t *testing.T, win *memory.Window, logDir s
 	memSvc := memory.NewMemoryService(win, store, nil, memory.BuilderConfig{})
 	svc := admin.NewService(store, memSvc, mgr)
 
-	return NewRouter(svc, logsvc.New(logfile.New(logDir)), mgr), mgr
+	return NewRouter(svc, logsvc.New(logfile.New(logDir)), nil, mgr), mgr
 }
 
 // writeTestLogs 写入 zap 形状的 JSON 日志样本：按级别落各自文件
@@ -297,6 +297,7 @@ func TestResourceAuthRequired(t *testing.T) {
 		"/api/v1/groups/configs", "/api/v1/personas", "/api/v1/groups/g1/profile",
 		"/api/v1/groups/g1/jargons", "/api/v1/member-facts", "/api/v1/sessions/g1/state",
 		"/api/v1/sessions", "/api/v1/sessions/g1/window",
+		"/api/v1/system/version", "/api/v1/system/releases", "/api/v1/system/update/status",
 	} {
 		if status, _ := doJSON(t, r, http.MethodGet, path, "", nil); status != http.StatusUnauthorized {
 			t.Errorf("资源端点 %s 无 token 应 401, 实际 %d", path, status)
@@ -678,7 +679,7 @@ func TestLogEndpointETagAndCacheHeaders(t *testing.T) {
 	t.Cleanup(func() { errStore.Close() })
 	errMgr := jwt.NewManager("test-secret", time.Hour)
 	errMem := memory.NewMemoryService(memory.NewWindow(), errStore, nil, memory.BuilderConfig{})
-	errR := NewRouter(admin.NewService(errStore, errMem, errMgr), logsvc.New(errQueryReader{}), errMgr)
+	errR := NewRouter(admin.NewService(errStore, errMem, errMgr), logsvc.New(errQueryReader{}), nil, errMgr)
 	errToken := registerAndLogin(t, errR)
 	errReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
 	errReq.Header.Set("Authorization", "Bearer "+errToken)
