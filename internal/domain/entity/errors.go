@@ -42,6 +42,9 @@ var (
 	ErrChecksumMismatch = errors.New("checksum mismatch")
 	// ErrUpstreamUnavailable GitHub API 与兜底镜像均不可达。
 	ErrUpstreamUnavailable = errors.New("upstream unavailable")
+
+	// ErrScheduleLimit 表示插件定时计划数量超出配额上限（每插件或每群）。
+	ErrScheduleLimit = errors.New("schedule limit exceeded")
 )
 
 // SensitiveWordError 是携带命中词的敏感词拦截错误。

@@ -281,26 +281,29 @@ P6-001 起：`service/memory BuildMessages` 每次组装按 `cfg.Agent.Name` 现
 - Tool = Agent 能力（"今天好热" → Agent 判断 → 调 weatherTool → 自然语言回复）
 - 两者并存，互不冲突
 
-### 8.6 插件协议（自定义规则，P4-002 定案）
+### 8.6 插件协议（自定义规则，P4-002 定案，v2 扩展）
 
 插件遵循统一的**指令集协议**：**插件零权限、只声明意图，宿主是唯一执行者**——插件进程碰不到 OneBot API，
-安全/审计/权限收敛在宿主侧（与 B-015 护栏精神一致）。
+安全/审计/权限收敛在宿主侧（与 B-015 护栏精神一致）。当前协议版本 **`Proto = 2`（`ProtoCurrent`）**，向后兼容 v1（新增字段均为 gob 追加）。
 
-- **请求**（宿主 → 插件）：`PluginRequest{Command, Args, Session{GroupID, UserID, MessageID}}`，
-  `group_id` 空 = 私聊（沿用 member_facts 约定）；`proto` 版本字段预留演进。
-- **结果**（插件 → 宿主）：`PluginResult{Reply, Actions}`——
-  - `Reply`：单条回复，多段混排 `Segments`（`text` / `image` / `face`），消息级 `quote`（引用触发消息）
+- **请求**（宿主 → 插件）：`PluginRequest{Proto, Command, Args, Session{GroupID, UserID}, MessageID, Trigger, ScheduleID}`：
+  - `Proto`：宿主在请求中填写自身支持的协议版本（当前 `2`），插件据此降级（`Proto < 2` 时不得返回 `at` 段或 `Schedules`，由 `ValidateForProto` 兜底拦截）；
+  - `group_id` 空 = 私聊（沿用 member_facts 约定）；
+  - `Trigger`：`""`/`"command"` 为用户命令触发；`"schedule"` 为定时计划到期回调（仅宿主调度器可构造，此时 `Command`/`Args`/`MessageID` 为空，`ScheduleID` 为到期计划 ID，`Session` 为创建计划时的原始会话）。
+- **结果**（插件 → 宿主）：`PluginResult{Reply, Actions, Schedules}`——
+  - `Reply`：单条回复，多段混排 `Segments`（`text` / `image` / `face` / `at`），消息级 `quote`（引用触发消息）
     与 `at`（`""` / `"sender"` / 具体 user_id）；
+  - **`at` 段（v2，`SegmentKindAt`）**：`Segment.Target` 为 5-12 位纯数字 QQ（拒绝 `"all"`）。群聊渲染为 OneBot `at` 段，可与文本/图片/表情任意混排；私聊降级为文本 `"@<Target>"`；同条回复内与 `Reply.At` 联合去重，单条上限 **30 个** `at` 段（超出丢弃并记 Warn）；
   - `Actions`：附加动作，强类型枚举 `GroupOp`（`mute` / `unmute` / `kick` / `set_card`），
-    对齐 B-015 `domain.GroupManager` 能力集。
-- **执行范围（P4-002 定案，P6-002/B-015 更新）**：协议完整定义 + 宿主校验（`Validate()` 校验枚举/必填字段）。
-  插件零权限只声明意图，宿主唯一执行者。**回复执行已落地**：校验通过的 `Reply` 由 event 命令分支经
+    对齐 B-015 `domain.GroupManager` 能力集；
+  - **`Schedules`（v2，`[]ScheduleOp`）**：定时计划声明（`create` / `cancel`，含插件内唯一 `ID`（≤64 字符，`[A-Za-z0-9_:.-]`）与 Unix 秒 `FireAt`），一次性语义、同 ID 覆盖（upsert）。宿主强制将目标会话绑定为创建请求的 `Session`（防越权跨群），并执行业务约束：**`now + 30s ≤ FireAt ≤ now + 7d`**、每插件最多 **200** 个待执行计划、同插件同群最多 **20** 个；`cancel` 幂等；到期先原子删除再回调插件（支持链式 `Schedules`），插件未加载或回调失败直接丢弃不重试；宿主重启时对错过窗口 **≤ 10 分钟**的计划立即补发，超过 10 分钟丢弃并记 Info；插件卸载/关闭保留待执行计划。
+- **执行范围（P4-002 定案，P6-002/B-015/v2 更新）**：协议完整定义 + 宿主校验（`ValidateForProto` 校验枚举/必填字段/协议能力）。
+  插件零权限只声明意图，宿主唯一执行者。**回复执行已落地**：校验通过的 `Reply` 由 event 命令分支/定时回调经
   B-003 `domain.Sender` 发送（P6-002，文本/图片/引用/@，见 §10.2）；**群管理动作 `Actions` 已执行**
-  （B-015）：dispatchCommand → executeActions 经 ctx 内 `domain.GroupManager` 执行，与 AI 工具共用
-  同一执行路径与护栏链（per-group 开关 + 管理员校验 + 时长钳制，见 §15）。
-- **协议类型落点（P6-004 更新）**：`plumebot-sdk/entity`（协议 wire 类型，单一事实来源）；`plumebot-sdk/plugin` 内含
-  go-plugin 的 RPC 接线（宿主/插件共用）。宿主 `internal/domain/entity` 对协议类型做**类型别名**
-  （`type X = sdkentity.X`）+ `ValidatePluginResult` 转发，宿主业务代码继续经 entity 引用，
+  （B-015）：dispatchCommand / 定时回调 → executeActions 经 ctx 内 `domain.GroupManager` 执行，与 AI 工具共用
+  同一执行路径与护栏链（per-group 开关 + 管理员校验 + 时长钳制，见 §15）；**定时计划 `Schedules` 已落地**：持久化于 SQLite `plugin_schedules`（`006` 迁移），由 `service/event.PluginScheduler` 调度执行。
+- **协议类型落点（P6-004 更新）**：`plumebot-sdk/plugin`（协议 wire 类型 + go-plugin RPC 接线，单一事实来源，当前 `v0.2.0`）。宿主 `internal/domain/entity` 对协议类型做**类型别名**
+  （`type X = sdkentity.X`）+ `ValidatePluginResult` / `ValidateForProto` 转发，宿主业务代码继续经 entity 引用，
   gob 类型名与插件侧一致（依赖同一远程 module `github.com/plumebot/plumebot-sdk`）。
 
 ---
@@ -440,8 +443,9 @@ Agent 上下文窗口仅保留消息事件，通知/请求/元事件不污染对
 | recall_vectors | SQLite BLOB embedding 向量（按文档、模型指纹与维数隔离） |
 | recall_chunk_buckets | 新版会话时间桶、待建版本和已应用版本 |
 | recall_index_state | 当前激活的索引代（持久化原子切换） |
+| plugin_schedules | 插件协议 v2 一次性定时计划（`006_plugin_schedules.sql`，PK `(plugin, id)`） |
 
-> 说明：当前迁移后共 18 张业务或派生表/虚拟表，不含 FTS 内部表；`recall_valid_documents` 视图统一校验各代文档及其来源。
+> 说明：当前迁移后共 19 张业务或派生表/虚拟表，不含 FTS 内部表；`recall_valid_documents` 视图统一校验各代文档及其来源。
 > member_profile（个人画像统计）已于 P3-005 移除——成员上下文由 member_facts 承担；人格为 DB 人格模板（见 §7）。
 > plugin_config（插件群配置）已移除——插件配置不落库，由插件自持（见 §8.6）。
 > group_config 为 P5-001 新增（per-group 静态配置，与 bot_state 运行态职责分离），P5-002 扩 10

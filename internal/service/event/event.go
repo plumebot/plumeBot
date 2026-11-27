@@ -21,10 +21,16 @@ type EventService struct {
 	memory        *memory.MemoryService
 	plugin        *plugin.PluginService
 	control       domain.Control
+	scheduler     *PluginScheduler
 	botID         string // bot 自身 QQ 号（BuildMessages 的 assistant 角色映射 + bot 回复 UserID）
 	botName       string // bot 展示名（cfg.Bot.Name，空兜底 DefaultBotName）：bot 自身回复的 SenderName，上下文渲染为 botID(botName)
 	msgChain      Handler
 	outboundChain OutboundHandler
+}
+
+// SetScheduler 注入插件定时计划调度器（可选，nil 时命令层忽略并告警 Schedules）。
+func (s *EventService) SetScheduler(sch *PluginScheduler) {
+	s.scheduler = sch
 }
 
 // NewEventService 创建 EventService，注入全部子 service 与中间件配置。

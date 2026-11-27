@@ -2,6 +2,7 @@ package onebot
 
 import (
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	zero "github.com/wdvxdr1123/ZeroBot"
@@ -119,5 +120,102 @@ func TestReplyToChainImageURLAndBase64(t *testing.T) {
 	}
 	if chain[1].Type != "image" || chain[1].Data["file"] != "base64://AAAA" {
 		t.Errorf("image base64 段错误: %+v", chain[1])
+	}
+}
+
+// TestReplyToChainAtSegmentsGroup 群聊混排文本与多个 at 段，保持顺序并按 Target 去重。
+func TestReplyToChainAtSegmentsGroup(t *testing.T) {
+	ev := &zero.Event{MessageID: 123, GroupID: 999, UserID: 456, MessageType: "group"}
+	chain := replyToChain(entity.Reply{
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindText, Text: "组队："},
+			{Kind: entity.SegmentKindAt, Target: "10001"},
+			{Kind: entity.SegmentKindText, Text: " "},
+			{Kind: entity.SegmentKindAt, Target: "10002"},
+			{Kind: entity.SegmentKindAt, Target: "10001"}, // 重复应去重
+		},
+	}, ev)
+	if len(chain) != 4 {
+		t.Fatalf("去重后应为 4 段, 实际 %d: %+v", len(chain), chain)
+	}
+	if chain[0].Type != "text" || chain[0].Data["text"] != "组队：" {
+		t.Errorf("第 0 段应为 text: %+v", chain[0])
+	}
+	if chain[1].Type != "at" || chain[1].Data["qq"] != "10001" {
+		t.Errorf("第 1 段应为 at 10001: %+v", chain[1])
+	}
+	if chain[2].Type != "text" || chain[2].Data["text"] != " " {
+		t.Errorf("第 2 段应为空格 text: %+v", chain[2])
+	}
+	if chain[3].Type != "at" || chain[3].Data["qq"] != "10002" {
+		t.Errorf("第 3 段应为 at 10002: %+v", chain[3])
+	}
+}
+
+// TestReplyToChainAtSegmentsPrivate 私聊时 at 段降级为 "@<Target>" 纯文本。
+func TestReplyToChainAtSegmentsPrivate(t *testing.T) {
+	ev := &zero.Event{MessageID: 123, GroupID: 0, UserID: 456, MessageType: "private"}
+	chain := replyToChain(entity.Reply{
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindText, Text: "通知 "},
+			{Kind: entity.SegmentKindAt, Target: "10001"},
+		},
+	}, ev)
+	if len(chain) != 2 {
+		t.Fatalf("私聊降级应为 2 段, 实际 %d: %+v", len(chain), chain)
+	}
+	if chain[1].Type != "text" || chain[1].Data["text"] != "@10001" {
+		t.Errorf("私聊 at 段应降级为 @10001 文本, 实际 %+v", chain[1])
+	}
+}
+
+// TestReplyToChainAtSegmentsDedupWithReplyAt Reply.At 与 at 段指向同一用户时只 @ 一次。
+func TestReplyToChainAtSegmentsDedupWithReplyAt(t *testing.T) {
+	ev := &zero.Event{MessageID: 123, GroupID: 999, UserID: 10001, MessageType: "group"}
+	chain := replyToChain(entity.Reply{
+		At: "sender",
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindAt, Target: "10001"},
+			{Kind: entity.SegmentKindAt, Target: "10002"},
+			{Kind: entity.SegmentKindText, Text: "hi"},
+		},
+	}, ev)
+	var ats []string
+	for _, seg := range chain {
+		if seg.Type == "at" {
+			ats = append(ats, seg.Data["qq"])
+		}
+	}
+	if len(ats) != 2 || ats[0] != "10001" || ats[1] != "10002" {
+		t.Fatalf("应只 @ 10001 和 10002 各一次, 实际 %v", ats)
+	}
+}
+
+// TestReplyToChainAtSegmentsCapAndInvalid 超过 30 个 at 段截断，非法目标/all 忽略。
+func TestReplyToChainAtSegmentsCapAndInvalid(t *testing.T) {
+	ev := &zero.Event{GroupID: 999, UserID: 456, MessageType: "group"}
+	segs := []entity.Segment{
+		{Kind: entity.SegmentKindAt, Target: "all"},
+		{Kind: entity.SegmentKindAt, Target: "0"},
+		{Kind: entity.SegmentKindAt, Target: "abc"},
+	}
+	for i := 0; i < 35; i++ {
+		segs = append(segs, entity.Segment{Kind: entity.SegmentKindAt, Target: strconv.Itoa(10000 + i)})
+	}
+	chain := replyToChain(entity.Reply{Quote: true, Segments: segs}, ev)
+	atCount := 0
+	for _, seg := range chain {
+		if seg.Type == "reply" {
+			t.Fatalf("MessageID 为 0 时不应生成 reply 段: %+v", seg)
+		}
+		if seg.Type == "at" {
+			atCount++
+			if seg.Data["qq"] == "all" || seg.Data["qq"] == "0" {
+				t.Fatalf("不应生成非法 at: %+v", seg)
+			}
+		}
+	}
+	if atCount != maxAtSegments {
+		t.Fatalf("at 段上限应截断为 %d，实际 %d", maxAtSegments, atCount)
 	}
 }

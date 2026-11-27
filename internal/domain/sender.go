@@ -30,3 +30,9 @@ func SenderFrom(ctx context.Context) (Sender, bool) {
 	s, ok := ctx.Value(senderCtxKey{}).(Sender)
 	return s, ok
 }
+
+// SessionContextProvider 为无入站事件的主动场景（如插件定时计划回调）构造会话上下文，
+// 注入绑定到目标会话的 Sender、GroupManager 与会话级 trace_id。
+type SessionContextProvider interface {
+	SessionContext(ctx context.Context, session entity.Session) context.Context
+}

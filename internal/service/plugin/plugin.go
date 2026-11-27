@@ -130,7 +130,29 @@ func (s *PluginService) loadPlugin(dir string) error {
 
 // Dispatch 按 req.Command 路由到对应插件执行，并校验返回的指令集。
 func (s *PluginService) Dispatch(ctx context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
+	_, res, err := s.DispatchCommand(ctx, req)
+	return res, err
+}
+
+// DispatchCommand 按 req.Command 路由到对应插件执行，返回命中插件名与经协议版本校验的结果。
+func (s *PluginService) DispatchCommand(ctx context.Context, req entity.PluginRequest) (string, entity.PluginResult, error) {
 	h, ok := s.commands[req.Command]
+	if !ok {
+		return "", entity.PluginResult{}, entity.ErrNotFound
+	}
+	res, err := h.plugin.Execute(ctx, req)
+	if err != nil {
+		return h.name, entity.PluginResult{}, err
+	}
+	if err := entity.ValidateForProto(res, req.Proto); err != nil {
+		return h.name, entity.PluginResult{}, err
+	}
+	return h.name, res, nil
+}
+
+// ExecuteSchedule 按插件名执行定时计划回调（Trigger=schedule），并校验返回的指令集。
+func (s *PluginService) ExecuteSchedule(ctx context.Context, pluginName string, req entity.PluginRequest) (entity.PluginResult, error) {
+	h, ok := s.byName[pluginName]
 	if !ok {
 		return entity.PluginResult{}, entity.ErrNotFound
 	}
@@ -138,7 +160,7 @@ func (s *PluginService) Dispatch(ctx context.Context, req entity.PluginRequest) 
 	if err != nil {
 		return entity.PluginResult{}, err
 	}
-	if err := entity.ValidatePluginResult(res); err != nil {
+	if err := entity.ValidateForProto(res, req.Proto); err != nil {
 		return entity.PluginResult{}, err
 	}
 	return res, nil
@@ -210,6 +232,7 @@ func (s *PluginService) pluginHelp(ctx context.Context, h *handle, req entity.Pl
 		Args:      req.Args[1:],
 		Session:   req.Session,
 		MessageID: req.MessageID,
+		Trigger:   entity.TriggerCommand,
 	}
 	res, err := h.plugin.Execute(ctx, helpReq)
 	if err != nil {

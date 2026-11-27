@@ -242,3 +242,42 @@ func TestHelpCaseInsensitiveName(t *testing.T) {
 		t.Fatalf("忽略大小写查插件应命中：%s", text)
 	}
 }
+
+func TestDispatchValidateForProtoAndSchedule(t *testing.T) {
+	svc := newHelpSvc(t, "csstats", "csstats.exe", "CS", []string{"team"}, func(_ context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
+		if req.Trigger == entity.TriggerSchedule {
+			return entity.PluginResult{
+				Reply: &entity.Reply{Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: "fire:" + req.ScheduleID}}},
+			}, nil
+		}
+		return entity.PluginResult{
+			Reply: &entity.Reply{Segments: []entity.Segment{
+				{Kind: entity.SegmentKindText, Text: "ok"},
+				{Kind: entity.SegmentKindAt, Target: "10001"},
+			}},
+			Schedules: []entity.ScheduleOp{{Op: entity.ScheduleOpCreate, ID: "t1", FireAt: 1700000000}},
+		}, nil
+	})
+
+	// Proto=1 时拒绝 at 段与 Schedules
+	if _, _, err := svc.DispatchCommand(context.Background(), entity.PluginRequest{Proto: entity.ProtoV1, Command: "team"}); err == nil {
+		t.Fatal("Proto=1 应拒绝 at 段与 Schedules")
+	}
+
+	// Proto=2 返回插件名与完整结果
+	name, res, err := svc.DispatchCommand(context.Background(), entity.PluginRequest{Proto: entity.ProtoV2, Command: "team"})
+	if err != nil || name != "csstats" || len(res.Schedules) != 1 {
+		t.Fatalf("Proto=2 DispatchCommand 失败: name=%q err=%v res=%+v", name, err, res)
+	}
+
+	// ExecuteSchedule 按插件名回调
+	sres, err := svc.ExecuteSchedule(context.Background(), "csstats", entity.PluginRequest{
+		Proto: entity.ProtoV2, Trigger: entity.TriggerSchedule, ScheduleID: "t1",
+	})
+	if err != nil || sres.Reply == nil || sres.Reply.Segments[0].Text != "fire:t1" {
+		t.Fatalf("ExecuteSchedule 失败: err=%v res=%+v", err, sres)
+	}
+	if _, err := svc.ExecuteSchedule(context.Background(), "missing", entity.PluginRequest{Proto: entity.ProtoV2, Trigger: entity.TriggerSchedule}); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("未知插件应返回 ErrNotFound，实际 %v", err)
+	}
+}

@@ -305,4 +305,16 @@ ORDER BY timestamp, id LIMIT ?`
 
 	sqlRecallMessageVersion = `SELECT content_version FROM messages WHERE id=? AND session_key=?`
 	sqlRecallSummaryVersion = `SELECT content_version FROM conversation_summary WHERE id=? AND chat_id=?`
+
+	// ── plugin_schedules ──
+
+	sqlExistsPluginSchedule          = `SELECT EXISTS(SELECT 1 FROM plugin_schedules WHERE plugin = ? AND id = ?)`
+	sqlCountPluginSchedules          = `SELECT COUNT(*) FROM plugin_schedules WHERE plugin = ?`
+	sqlCountPluginGroupSchedules     = `SELECT COUNT(*) FROM plugin_schedules WHERE plugin = ? AND group_id = ?`
+	sqlUpsertPluginSchedule          = `INSERT INTO plugin_schedules (plugin, id, fire_at, group_id, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(plugin, id) DO UPDATE SET fire_at=excluded.fire_at, group_id=excluded.group_id, user_id=excluded.user_id, created_at=excluded.created_at`
+	sqlDeletePluginSchedule          = `DELETE FROM plugin_schedules WHERE plugin = ? AND id = ?`
+	sqlClaimDuePluginSchedule        = `DELETE FROM plugin_schedules WHERE plugin = ? AND id = ? AND fire_at = ?`
+	sqlListPluginSchedules           = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules ORDER BY fire_at, plugin, id`
+	sqlListDuePluginSchedules        = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules WHERE fire_at <= ? ORDER BY fire_at, plugin, id`
+	sqlDeletePluginSchedulesByPlugin = `DELETE FROM plugin_schedules WHERE plugin = ?`
 )

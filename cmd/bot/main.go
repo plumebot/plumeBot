@@ -272,6 +272,13 @@ func run() (bool, string) {
 	// 5. 创建 onebot 连接（ZeroBot 底层自动重连；实际启动见 5.2——goroutine 方式，
 	// 主流程让位信号等待以实现优雅关闭）。
 	client := onebot.New(cfg.Onebot, cfg.Log.Level, msgHandler, noticeHandler, imgCache, storageInfra, cfg.Bot.SelfID)
+	pluginScheduler := event.NewPluginScheduler(storageInfra, pluginSvc, client, eventSvc, event.SchedulerOptions{})
+	eventSvc.SetScheduler(pluginScheduler)
+	defer func() {
+		if err := pluginScheduler.Close(); err != nil {
+			logger.Warn("关闭插件定时调度器失败", logger.Err(err))
+		}
+	}()
 	if cfg.Bot.Name == "" {
 		cfg.Bot.Name = config.DefaultBotName // 展示用兜底
 	}
@@ -332,10 +339,11 @@ func run() (bool, string) {
 		web = startPingWeb(cfg.Admin.Port)
 	}
 
-	// 5.3 启动 onebot 连接（goroutine）：ZeroBot 无官方优雅停止 API
+	// 5.3 启动 onebot 连接与插件定时调度器（goroutine）：ZeroBot 无官方优雅停止 API
 	//（RunAndBlock 阻塞在无限重连循环），停止由 5.4 信号路径 return run() 后
 	// 进程退出终止其内部 goroutine，本进程资源经 defer 链清理。
 	go client.Run()
+	pluginScheduler.Start(ctx)
 
 	// 5.4 阻塞等待退出信号（Ctrl+C / SIGTERM）或自更新重启信号，收到后优雅关闭：
 	// 先 http.Server.Shutdown 释放端口并排空在途请求，再 return run() 触发既有 defer 链
@@ -360,7 +368,7 @@ func run() (bool, string) {
 			logger.Warn("web 服务优雅关闭超时/失败", logger.Err(err))
 		}
 	}
-	logger.Info("web 服务已关闭，清理剩余资源（插件 → 召回索引 → 存储 → 日志）")
+	logger.Info("web 服务已关闭，清理剩余资源（定时调度 → 插件 → 召回索引 → 存储 → 日志）")
 
 	return shouldRestart, exePath
 }
