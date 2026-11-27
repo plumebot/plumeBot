@@ -7,8 +7,53 @@
 <title>PlumeBot 管理</title>
 <link rel="icon" type="image/webp" href="/static/seraph-avatar.webp">
 <link rel="preload" as="image" href="/static/seraph.webp" fetchpriority="high">
+<link rel="preload" as="image" href="/static/3d/feather-sprite.webp">
+<script>
+  // 首帧前就确定昼夜，避免暗色主题闪白
+  (function () {
+    try {
+      var o = localStorage.getItem('plumebot_phase') || 'auto'
+      var h = new Date().getHours() + new Date().getMinutes() / 60
+      var p = o !== 'auto' ? o : (h >= 5 && h < 8 ? 'dawn' : h >= 8 && h < 17 ? 'day' : h >= 17 && h < 19.5 ? 'dusk' : 'night')
+      var d = document.documentElement
+      d.dataset.phase = p
+      d.dataset.theme = p === 'night' ? 'dark' : 'light'
+      d.dataset.fx = localStorage.getItem('plumebot_fx') || 'full'
+    } catch (e) {}
+  })()
+</script>
+<style>
+  #splash { position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center; background: #f7f8fc;
+    transition: opacity .8s cubic-bezier(.22,.8,.26,1), visibility .8s; }
+  html[data-theme="dark"] #splash { background: #0a0d1f; }
+  #splash.done { opacity: 0; visibility: hidden; }
+  #splash .sp-wrap { display: grid; justify-items: center; gap: 18px; }
+  #splash svg { width: 132px; height: 132px; overflow: visible; }
+  #splash circle, #splash path { fill: none; stroke: #d9a94a; stroke-linecap: round; }
+  #splash .c1 { stroke-width: 2.2; stroke-dasharray: 340; stroke-dashoffset: 340; animation: sp-draw 1.1s cubic-bezier(.6,0,.2,1) forwards; }
+  #splash .c2 { stroke-width: 1; stroke-dasharray: 4 7; opacity: .6; transform-origin: 66px 66px; animation: sp-spin 6s linear infinite; }
+  #splash .c3 { stroke-width: 1.2; stroke-dasharray: 60 30 120 50; transform-origin: 66px 66px; animation: sp-spin 2.4s linear infinite reverse; }
+  #splash .ft { fill: #d9a94a; stroke: none; opacity: 0; transform-origin: 66px 66px; animation: sp-fade .6s .6s forwards, sp-float 3s 1.2s ease-in-out infinite alternate; }
+  #splash .sp-name { font: 600 13px/1 system-ui, sans-serif; letter-spacing: 8px; color: #a27c33; opacity: 0; animation: sp-fade .8s .5s forwards; padding-left: 8px; }
+  @keyframes sp-draw { to { stroke-dashoffset: 0; } }
+  @keyframes sp-spin { to { transform: rotate(360deg); } }
+  @keyframes sp-fade { to { opacity: 1; } }
+  @keyframes sp-float { to { transform: translateY(-4px) rotate(-6deg); } }
+</style>
 </head>
 <body>
+<div id="splash" aria-hidden="true">
+  <div class="sp-wrap">
+    <svg viewBox="0 0 132 132">
+      <circle class="c2" cx="66" cy="66" r="62" />
+      <circle class="c1" cx="66" cy="66" r="54" />
+      <circle class="c3" cx="66" cy="66" r="44" />
+      <path class="ft" d="M84 36c-14 .5-24.700 8.600-27.600 22.800L53.100 70.400l2.800.9 3.500-8.500c5.500.7 12.700-1.300 17.700-6.600-2.900.2-5.500-.4-7.400-1.500 4.200-.6 8.700-2.400 11.600-5.900-2.400 0-4.400-.6-6.100-1.500 4.800-1.700 7.700-5.500 8.800-11.400z" />
+    </svg>
+    <div class="sp-name">PLUMEBOT</div>
+  </div>
+</div>
+<script>document.getElementById('splash').dataset.born = String(performance.now())</script>
 <div id="app"></div>
 <script type="module" src="/src/main.js"></script>
 </body>
