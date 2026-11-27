@@ -52,10 +52,14 @@ func main() {
 	logger.Init(logger.Config{})
 	defer logger.Sync()
 
-	// 1. 加载配置
-	cfg, err := config.Load("config.yaml")
+	// 1. 加载并校验配置（数据根目录同时用于检查更新待补全标记）
+	dataDir := "data"
+	cfg, err := config.LoadWithUpdateCheck("config.yaml", dataDir)
 	if err != nil {
 		logger.Fatal("加载配置失败", logger.Err(err))
+	}
+	if err := config.Validate(cfg); err != nil {
+		logger.Fatal("配置校验失败", logger.Err(err))
 	}
 	logger.SetLevel(cfg.Log.Level)
 
@@ -70,7 +74,6 @@ func main() {
 		logger.Fatal("注册 LLM provider 失败", logger.Err(err))
 	}
 	// 数据根目录：SQLite 库 + base64:// 图片缓存（data/image_cache/）共用。
-	dataDir := "data"
 	storageInfra, err := sqlite.Open(dataDir)
 	if err != nil {
 		logger.Fatal("打开 SQLite 失败", logger.Err(err))

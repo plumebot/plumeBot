@@ -75,3 +75,10 @@ admin:                        # 管理后端（P7-001）；本段只含服务配
   port: 9321                  # gin 监听起始端口；被占用逐次 +1（扫描至 10024）
   jwt_secret: ""              # JWT 签名密钥；空 → 首启生成并持久化 data/admin_jwt_secret（0600）
   token_ttl_seconds: 86400    # 登录 token 有效期（秒）；≤0 → 86400
+
+update:                       # 在线自动更新（P8-002）；仅更新后首次启动按需补全本段
+  enabled: true               # 是否启用在线更新；false → 禁用在线更新操作
+  repo: plumebot/plumeBot     # GitHub 仓库（owner/repo）；空 → plumebot/plumeBot
+  proxy_url: ""               # 可选 HTTP/HTTPS/SOCKS5 代理地址；非空时优先走代理
+  mirrors: []                 # 兜底加速前缀列表（直连失败/超时按序回退，如 ["https://gh-proxy.com/"]）
+  allow_prerelease: false     # 是否允许检查并更新到预发布版本

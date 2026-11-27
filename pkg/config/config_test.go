@@ -350,10 +350,43 @@ func TestLoadAdminSection(t *testing.T) {
 // 嵌入的默认配置应包含全部配置节（与 Config 结构对应）。
 func TestDefaultYAMLHasAllSections(t *testing.T) {
 	content := string(defaultConfigYAML)
-	for _, section := range []string{"bot:", "onebot:", "log:", "control:", "middleware:", "rate_limit:", "llm:", "models:", "chat_model:", "vision_model:", "prompt:", "native_multimodal:", "tools:", "agent:", "admin:"} {
+	for _, section := range []string{"bot:", "onebot:", "log:", "control:", "middleware:", "rate_limit:", "llm:", "models:", "chat_model:", "vision_model:", "prompt:", "native_multimodal:", "tools:", "agent:", "admin:", "update:"} {
 		if !strings.Contains(content, section) {
 			t.Errorf("默认配置缺少 %q 节", section)
 		}
+	}
+}
+
+// update 段（P8-002）解析与 IsEnabled 消费侧兜底。
+func TestLoadUpdateSection(t *testing.T) {
+	path := writeTempConfig(t,
+		"update:\n"+
+			"  enabled: false\n"+
+			"  repo: custom/bot\n"+
+			"  proxy_url: http://127.0.0.1:7890\n"+
+			"  mirrors:\n"+
+			"    - https://gh-proxy.com/\n"+
+			"  allow_prerelease: true\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载 update 配置失败: %v", err)
+	}
+	if cfg.Update.Enabled == nil || *cfg.Update.Enabled || cfg.Update.IsEnabled() {
+		t.Fatalf("显式 enabled=false 应禁用更新: %+v", cfg.Update)
+	}
+	if cfg.Update.Repo != "custom/bot" || cfg.Update.ProxyURL != "http://127.0.0.1:7890" ||
+		len(cfg.Update.Mirrors) != 1 || cfg.Update.Mirrors[0] != "https://gh-proxy.com/" || !cfg.Update.AllowPrerelease {
+		t.Fatalf("update 段解析不符: %+v", cfg.Update)
+	}
+
+	// 缺省 update 段 → Enabled=nil，IsEnabled 兜底 true。
+	path2 := writeTempConfig(t, "bot:\n  name: x\n")
+	cfg2, err := Load(path2)
+	if err != nil {
+		t.Fatalf("加载无 update 段配置失败: %v", err)
+	}
+	if cfg2.Update.Enabled != nil || !cfg2.Update.IsEnabled() {
+		t.Fatalf("缺省 update.enabled 应为 nil 且 IsEnabled()=true: %+v", cfg2.Update)
 	}
 }
 

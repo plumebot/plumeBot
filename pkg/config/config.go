@@ -79,6 +79,13 @@ const (
 	DefaultAdminPort            = 9321  // admin.port 空 → 9321（起始端口，被占用逐次 +1）
 	MaxAdminPort                = 10024 // 端口扫描上限（含；全范围占用仅告警）
 	DefaultAdminTokenTTLSeconds = 86400 // admin.token_ttl_seconds ≤0 → 24h
+
+	// 自动更新默认值（P8-002 起由消费方兜底）。
+	DefaultUpdateEnabled = true
+	DefaultUpdateRepo    = "plumebot/plumeBot"
+
+	// UpdatePendingFile 是更新器在替换二进制后重启前写入的数据目录标记文件名。
+	UpdatePendingFile = ".update_pending"
 )
 
 // Config 是应用程序的根配置结构体。
@@ -92,6 +99,7 @@ type Config struct {
 	Tools      ToolsConfig      `mapstructure:"tools"`
 	Agent      AgentConfig      `mapstructure:"agent"`
 	Admin      AdminConfig      `mapstructure:"admin"`
+	Update     UpdateConfig     `mapstructure:"update"`
 }
 
 // BotConfig 包含 bot 基础信息。
@@ -272,6 +280,24 @@ type AdminConfig struct {
 	TokenTTLSeconds int `mapstructure:"token_ttl_seconds"`
 }
 
+// UpdateConfig 包含在线自动更新配置（P8-002）。
+// Enabled 使用指针区分「未配置 nil → 消费方兜底 true」与「显式 false → 禁用」。
+type UpdateConfig struct {
+	Enabled         *bool    `mapstructure:"enabled"`
+	Repo            string   `mapstructure:"repo"`
+	ProxyURL        string   `mapstructure:"proxy_url"`
+	Mirrors         []string `mapstructure:"mirrors"`
+	AllowPrerelease bool     `mapstructure:"allow_prerelease"`
+}
+
+// IsEnabled 返回在线更新是否启用；未配置时兜底 DefaultUpdateEnabled（true）。
+func (c UpdateConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return DefaultUpdateEnabled
+	}
+	return *c.Enabled
+}
+
 // Load 从 path 加载 YAML 配置文件。
 // 配置文件不存在时，将嵌入的默认配置（config.default.yaml）写入 path 后再加载。
 // 字段空值/缺省不做 Go 侧兜底，由各消费包自行处理默认值。
@@ -298,11 +324,15 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	// 敏感字段环境变量覆盖：仅当对应环境变量非空时生效，空值保留文件配置。
-	// - 模型条目 api_key：每个条目独立读取 PLUMEBOT_APIKEY_<模型名大写>（name 空的条目不参与，
-	//   无法推导稳定变量名）。
-	// - bot.self_id：读取 EnvSelfID，非空时覆盖（与 NapCat 登录 QQ 号共用同一来源）。
-	// 只记录变量**名**，绝不记录其值（密钥/账号不入日志，架构 §17.5）。
+	applyEnvOverrides(&cfg, true)
+
+	logger.Info("配置加载完成", logger.S("path", path))
+	return &cfg, nil
+}
+
+// applyEnvOverrides 应用敏感/机器相关字段的环境变量覆盖。
+// logChanges 为 true 时记录变量名日志（绝不打印值）；只读预检可传 false 避免依赖日志初始化。
+func applyEnvOverrides(cfg *Config, logChanges bool) {
 	for i := range cfg.LLM.Models {
 		m := &cfg.LLM.Models[i]
 		if m.Name == "" {
@@ -310,17 +340,18 @@ func Load(path string) (*Config, error) {
 		}
 		if key := os.Getenv(ModelAPIKeyEnvVar(m.Name)); key != "" {
 			m.APIKey = key
-			logger.Info("api_key 已被环境变量覆盖", logger.S("env", ModelAPIKeyEnvVar(m.Name)),
-				logger.S("model", m.Name))
+			if logChanges {
+				logger.Info("api_key 已被环境变量覆盖", logger.S("env", ModelAPIKeyEnvVar(m.Name)),
+					logger.S("model", m.Name))
+			}
 		}
 	}
 	if selfID := os.Getenv(EnvSelfID); selfID != "" {
 		cfg.Bot.SelfID = selfID
-		logger.Info("bot.self_id 已被环境变量覆盖", logger.S("env", EnvSelfID))
+		if logChanges {
+			logger.Info("bot.self_id 已被环境变量覆盖", logger.S("env", EnvSelfID))
+		}
 	}
-
-	logger.Info("配置加载完成", logger.S("path", path))
-	return &cfg, nil
 }
 
 // writeDefault 将嵌入的默认配置写入 path（自动创建父目录）。

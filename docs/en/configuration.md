@@ -4,7 +4,7 @@
 
 - **Location**: `config.yaml` in the working directory (local file, gitignored — may contain real keys, never committed);
 - **Generation**: on first run, if the file does not exist it is written from the embedded default template (`pkg/config/config.default.yaml`) and loaded;
-- **Template sync**: after a main-binary update, `config.yaml` and `config.default.yaml` may gain new fields — keeping the two in sync is a manual duty;
+- **Template sync**: on the first startup after an online self-update (when `data/.update_pending` is present), missing required fields introduced by the update are losslessly added while preserving existing comments and values; regular startups never rewrite the file. During development, keep `config.yaml` and `config.default.yaml` in sync manually;
 - **Fallbacks**: empty / absent fields are not written to config; the consumer keeps a code-level default (values in the tables below are those fallbacks).
 
 ## Environment overrides
@@ -35,6 +35,7 @@ export PLUMEBOT_SELFID=10001
 | `tools` | enabled tools | restart |
 | `agent` | agent metadata + global fallback persona | restart |
 | `admin` | admin backend service | restart |
+| `update` | online self-update & mirror fallback | restart |
 
 ## `bot`
 
@@ -161,3 +162,15 @@ Service configuration for the admin backend (holds **no** account / password —
 | `token_ttl_seconds` | `86400` | token TTL (seconds); ≤0 → 86400 |
 
 See the [admin backend guide](admin.md).
+
+## `update`
+
+Online self-update and fallback mirror acceleration configuration (missing required keys are losslessly added only on the first startup after an update).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | enable online updates; `false` → disable online update operations |
+| `repo` | `plumebot/plumeBot` | GitHub repository (`owner/repo`); empty → `plumebot/plumeBot` |
+| `proxy_url` | empty | optional `http` / `https` / `socks5` proxy URL; used first when non-empty |
+| `mirrors` | `[]` | fallback acceleration URL prefixes (tried in order when direct connection fails or times out, e.g. `https://gh-proxy.com/`) |
+| `allow_prerelease` | `false` | whether to check and allow updating to pre-release versions |

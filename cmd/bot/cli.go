@@ -1,15 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
-
-	"github.com/spf13/viper"
 
 	"plumebot/pkg/config"
 	"plumebot/pkg/version"
@@ -67,67 +63,7 @@ func handleCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode 
 	return false, 0
 }
 
-// checkConfigReadOnly 以纯只读方式校验配置文件语法、结构体映射与启动硬约束。
-// 绝不创建缺失文件、绝不写回磁盘、不初始化日志/SQLite/插件。
+// checkConfigReadOnly 以纯只读方式委托 config.CheckFile 校验指定配置文件。
 func checkConfigReadOnly(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return fmt.Errorf("%s 是目录而非配置文件", path)
-	}
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return fmt.Errorf("配置文件 %s 为空", path)
-	}
-
-	v := viper.New()
-	v.SetConfigType("yaml")
-	if err := v.ReadConfig(bytes.NewReader(raw)); err != nil {
-		return fmt.Errorf("YAML 语法或顶层结构错误: %w", err)
-	}
-
-	var cfg config.Config
-	if err := v.Unmarshal(&cfg); err != nil {
-		return fmt.Errorf("配置字段类型错误: %w", err)
-	}
-
-	// 仅在内存中按与 config.Load 一致的规则检查环境变量覆盖（不落盘）。
-	for i := range cfg.LLM.Models {
-		m := &cfg.LLM.Models[i]
-		if m.Name == "" {
-			continue
-		}
-		if key := os.Getenv(config.ModelAPIKeyEnvVar(m.Name)); key != "" {
-			m.APIKey = key
-		}
-	}
-	if selfID := os.Getenv(config.EnvSelfID); selfID != "" {
-		cfg.Bot.SelfID = selfID
-	}
-
-	chat, ok := cfg.LLM.ChatEntry()
-	if !ok {
-		return fmt.Errorf("llm.models 为空或 chat_model(%q) 未命中任何模型条目", cfg.LLM.ChatModel)
-	}
-	if strings.TrimSpace(chat.Model) == "" {
-		return fmt.Errorf("对话模型条目 %q 的 model 字段不能为空", chat.Name)
-	}
-
-	if cfg.Control.Mode != "" && cfg.Control.Mode != "mention" && cfg.Control.Mode != "auto" {
-		return fmt.Errorf("control.mode 非法 %q（仅允许 mention 或 auto）", cfg.Control.Mode)
-	}
-
-	switch cfg.Log.Level {
-	case "", "debug", "info", "warn", "error":
-	default:
-		return fmt.Errorf("log.level 非法 %q（仅允许 debug/info/warn/error）", cfg.Log.Level)
-	}
-
-	return nil
+	return config.CheckFile(path)
 }

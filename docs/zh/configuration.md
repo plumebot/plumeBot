@@ -4,7 +4,7 @@
 
 - **位置**：运行目录下的 `config.yaml`（本机文件，已被 .gitignore 忽略，不含密钥，不会入库）；
 - **生成**：首次运行若不存在，则由嵌入二进制的默认模板（`pkg/config/config.default.yaml`）自动写入并加载；
-- **模板同步**：主程序更新后，`config.yaml` 与 `config.default.yaml` 可能产生新字段——模板双处同步靠人工维护（见 `go.mod`/`CLAUDE.md` 约定）；
+- **模板同步**：在线自动更新后的首次启动（检测到 `data/.update_pending`）会自动按需无损补全缺失的更新后必要字段并保留原有注释与值，日常启动不改写文件；开发期新增字段仍需同步 `config.yaml` 与 `config.default.yaml`；
 - **兜底**：空值 / 缺省字段不写入配置，由各消费方按代码默认兜底（下文各表的默认值即消费方兜底值）。
 
 ## 环境变量覆盖
@@ -37,6 +37,7 @@ export PLUMEBOT_SELFID=10001
 | `tools` | 启用的工具列表 | 重启 |
 | `agent` | agent 三要素（元数据 + 全局兜底人设） | 重启 |
 | `admin` | 管理后端服务配置 | 重启 |
+| `update` | 在线自动更新与兜底加速配置 | 重启 |
 
 ## `bot`
 
@@ -163,3 +164,15 @@ llm:
 | `token_ttl_seconds` | `86400` | 登录 token 有效期（秒）；≤0 → 86400 |
 
 详见 [管理后端指南](admin.md)。
+
+## `update`
+
+在线自动更新与兜底网络加速配置（仅更新后首次启动按需补全缺失必要字段）。
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `enabled` | `true` | 是否启用在线更新；`false` → 禁用在线更新操作 |
+| `repo` | `plumebot/plumeBot` | GitHub 仓库（`owner/repo`）；空 → `plumebot/plumeBot` |
+| `proxy_url` | 留空 | 可选 `http` / `https` / `socks5` 代理地址；非空时优先走代理 |
+| `mirrors` | `[]` | 兜底加速前缀列表（直连失败或超时按序回退，如 `https://gh-proxy.com/`） |
+| `allow_prerelease` | `false` | 是否允许检查并更新到预发布版本 |
