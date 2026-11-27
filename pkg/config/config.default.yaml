@@ -53,6 +53,7 @@ llm:
   chat_model: chat              # 对话模型条目引用；空 → models[0]
   vision_model: ""              # 图片描述模型条目引用；空 = 描述关闭
   embedding_model: ""           # OpenAI 兼容 embedding 模型条目引用；空 = 关闭向量语义检索（只用关键词）
+  recall_min_similarity: 0.45   # 余弦相似度下限（-1 到 1）；应按当前模型和数据校准
   prompt:                       # prompt 组装预算/上限（P6-001，架构 §6）
     facts_per_member: 3         # 窗口内每成员事实条数上限；≤0 → 3
     jargon_cap: 20              # confirmed 黑话条数上限；≤0 → 20

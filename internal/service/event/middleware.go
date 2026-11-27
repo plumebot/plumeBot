@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"crypto/rand"
 
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/logger"
@@ -29,6 +30,8 @@ func chain(mws []Middleware, final Handler) Handler {
 // logOutcome 输出（恰好 1 入口 + 1 结局）。经 logger.From(ctx) 输出，携带 ctx 内 trace_id。
 func logMiddleware(next Handler) Handler {
 	return func(ctx context.Context, msg entity.Message) error {
+		// 在现有会话 trace_id 上派生每条入站消息独立的 turn_id。
+		ctx = logger.WithLogger(ctx, logger.From(ctx).With(logger.S("turn_id", rand.Text())))
 		logger.From(ctx).Info("收到消息",
 			logger.S("message_id", msg.MessageID),
 			logger.S("group_id", msg.GroupID),

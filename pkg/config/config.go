@@ -164,6 +164,8 @@ type LLMConfig struct {
 	VisionModel string `mapstructure:"vision_model"`
 	// EmbeddingModel 引用 Models[].name 指定向量模型；空 = 关闭语义向量检索。
 	EmbeddingModel string `mapstructure:"embedding_model"`
+	// RecallMinSimilarity 是当前向量模型的余弦相似度下限；nil 或非法值由消费方兜底。
+	RecallMinSimilarity *float64 `mapstructure:"recall_min_similarity"`
 	// Prompt 是 prompt 组装（BuildMessages，P6-001）的上限/预算参数。
 	Prompt PromptConfig `mapstructure:"prompt"`
 }

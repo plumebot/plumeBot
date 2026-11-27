@@ -118,8 +118,8 @@ func TestRecallVectorCosineAndCoverage(t *testing.T) {
 		t.Fatalf("读取待向量化文档: %v, %+v", err, pending)
 	}
 	coverage, err := store.RecallCoverage(ctx, entity.RecallScope{SessionKeys: []string{"g1"}}, entity.RecallQuery{}, "model-v1", 3)
-	if err != nil || !coverage.Indexing {
-		t.Fatalf("待向量化文档应标记 Indexing: %+v, err=%v", coverage, err)
+	if err != nil || !coverage.Indexing || coverage.HasReadyVectors {
+		t.Fatalf("待向量化文档应标记 Indexing 且不可查: %+v, err=%v", coverage, err)
 	}
 	if err := store.SaveRecallVectors(ctx, []entity.RecallVector{{
 		DocumentID: pending[0].ID, ContentVersion: pending[0].Version, ModelKey: "model-v1", Values: []float32{1, 0, 0},
@@ -127,8 +127,8 @@ func TestRecallVectorCosineAndCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	coverage, err = store.RecallCoverage(ctx, entity.RecallScope{SessionKeys: []string{"g1"}}, entity.RecallQuery{}, "model-v1", 3)
-	if err != nil || coverage.Indexing {
-		t.Fatalf("向量写入后不应继续标记 Indexing: %+v, err=%v", coverage, err)
+	if err != nil || coverage.Indexing || !coverage.HasReadyVectors {
+		t.Fatalf("向量写入后应可查且不再标记 Indexing: %+v, err=%v", coverage, err)
 	}
 	candidates, err := store.SearchRecallVectors(ctx, entity.RecallScope{SessionKeys: []string{"g1"}}, entity.RecallQuery{}, []float32{1, 0, 0}, "model-v1", 5)
 	if err != nil {
@@ -151,8 +151,8 @@ func TestRecallVectorCosineAndCoverage(t *testing.T) {
 		t.Fatalf("维数不匹配应安全跳过: candidates=%+v err=%v", candidates, err)
 	}
 	coverage, err = store.RecallCoverage(ctx, entity.RecallScope{SessionKeys: []string{"g1"}}, entity.RecallQuery{}, "model-v1", 2)
-	if err != nil || !coverage.Indexing {
-		t.Fatalf("维数不匹配应标记待重建: coverage=%+v err=%v", coverage, err)
+	if err != nil || !coverage.Indexing || coverage.HasReadyVectors {
+		t.Fatalf("维数不匹配应标记待重建、不可查: coverage=%+v err=%v", coverage, err)
 	}
 	pending, err = store.ListPendingRecallVectors(ctx, "model-v1", 2, 10)
 	if err != nil || len(pending) != 1 {

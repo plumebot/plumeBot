@@ -105,6 +105,8 @@ export PLUMEBOT_SELFID=10001
 | `models[].max_tokens` | 不传 | 最大输出 token；≤0 → 不传 |
 | `chat_model` | `models[0].name` | 对话模型条目引用；空 → 第一条 |
 | `vision_model` | `""` | 图片描述模型条目引用；空 = 图片描述关闭 |
+| `embedding_model` | `""` | 召回向量模型条目引用；空时只用本地关键词，非空时只用向量，失败不回退 |
+| `recall_min_similarity` | `0.45` | 当前召回向量模型的余弦相似度下限，范围 `[-1,1]`；需用样例按模型校准，工具不能下调 |
 | `prompt.facts_per_member` | 3 | 窗口内每成员事实条数注入上限；≤0 → 3 |
 | `prompt.jargon_cap` | 20 | confirmed 黑话条数注入上限；≤0 → 20 |
 | `prompt.describe_recent_rounds` | 5 | 只描述窗口最近 N 轮消息中的图片；≤0 → 5 |
@@ -138,6 +140,7 @@ llm:
 内置工具：
 
 - 记忆更新：`store_fact` / `learn_jargon` / `forget_fact`（Agent 在对话中经 tool calling 写 `member_facts` / `group_jargon`）；
+- 历史召回：`recall_memory`，读取权限范围内的历史。启用向量时，查询以及待建立索引的历史（含可归属私聊）会发往配置的 embedding 服务。升级到第二代索引会重新向量化，可能重复计费；日志出现「记忆召回索引已切换」或 `index_generation=2` 后即可确认启用新版；
 - 群管理：`group_mute` / `group_unmute` / `group_kick` / `group_set_card`（受 `group_config.group_mgmt_enabled` 开关与管理员校验双重护栏，见 [功能指南](features.md)）。
 
 ## `agent`

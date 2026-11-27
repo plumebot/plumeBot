@@ -120,6 +120,64 @@ const (
 
 	// ── memory recall index ──
 
+	sqlListDirtyRecallChunkSources = `SELECT 'message_chunk', id, session_key, revision, bucket_start, unknown_message_id, '', '[]', '[]', NULL, NULL
+FROM recall_chunk_buckets WHERE indexed_revision < revision
+UNION ALL
+SELECT 'summary_chunk', s.id, s.chat_id, s.content_version, 0, 0, s.text, s.keywords, s.decisions, s.event_from, s.event_to
+FROM conversation_summary s LEFT JOIN recall_indexed_sources i ON i.source_kind='summary_chunk' AND i.source_id=s.id
+WHERE COALESCE(i.source_version,0) < s.content_version
+ORDER BY 2, 1 LIMIT ?`
+	sqlRecallChunkMessages = `SELECT id, content_version, message_id, group_id, user_id, parts, timestamp, message_type
+FROM messages WHERE session_key=? AND timestamp>=? AND timestamp<? ORDER BY timestamp,id`
+	sqlRecallUnknownChunkMessage = `SELECT id, content_version, message_id, group_id, user_id, parts, timestamp, message_type
+FROM messages WHERE session_key=? AND id=? AND timestamp<=0`
+	sqlClaimRecallChunkBucket = `UPDATE recall_chunk_buckets SET indexed_revision=revision
+WHERE id=? AND session_key=? AND revision=? AND indexed_revision<revision`
+	sqlExistingRecallChunkDocuments = `SELECT id, segment_no, content_hash, content, event_from, event_to
+FROM recall_documents WHERE source_kind='message_chunk' AND source_id=? AND session_key=?`
+	sqlDeleteRecallChunkSpans       = `DELETE FROM recall_document_messages WHERE document_id=?`
+	sqlDeleteRecallChunkFTS         = `DELETE FROM recall_chunk_fts WHERE rowid=?`
+	sqlInsertRecallChunkFTS         = `INSERT INTO recall_chunk_fts(rowid, content) VALUES (?, ?)`
+	sqlDeleteRecallChunkFTSBySource = `DELETE FROM recall_chunk_fts WHERE rowid IN (
+ SELECT id FROM recall_documents WHERE source_kind=? AND source_id=?)`
+	sqlActiveRecallGeneration    = `SELECT active_generation FROM recall_index_state WHERE id=1`
+	sqlDeleteRecallChunkVector   = `DELETE FROM recall_vectors WHERE document_id=?`
+	sqlDeleteRecallChunkDocument = `DELETE FROM recall_documents WHERE id=?`
+	sqlInsertRecallChunkSpan     = `INSERT INTO recall_document_messages(document_id, message_row_id, source_version, position, from_rune, to_rune)
+SELECT ?, id, content_version, ?, ?, ? FROM messages WHERE id=? AND session_key=? AND content_version=?`
+
+	// 重启还未请求 embedding 时，用同模型的最近有效向量维数续建，不混用多个空间。
+	sqlRecallExpectedChunkDimensions = `CASE WHEN ?2>0 THEN ?3 ELSE (
+ SELECT v.dimensions FROM recall_valid_documents d JOIN recall_vectors v ON v.document_id=d.id AND v.content_version=d.source_version
+ WHERE d.index_generation=2 AND v.model_key=?1 AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+ ORDER BY d.id DESC LIMIT 1) END`
+
+	sqlListPendingRecallChunkVectors = `WITH expected(dimensions) AS (SELECT ` + sqlRecallExpectedChunkDimensions + `)
+SELECT d.id, d.source_kind, d.source_id, d.segment_no, d.session_key, d.source_version, d.content, d.event_from, d.event_to
+FROM recall_valid_documents d CROSS JOIN expected e
+LEFT JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=?1 AND v.content_version=d.source_version
+ AND v.dimensions=e.dimensions AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+WHERE d.index_generation=2 AND v.document_id IS NULL ORDER BY d.id LIMIT ?4`
+
+	// 读写同条语句，发布时重新确认所有目标索引均已就绪，不依赖 worker 的分次快照。
+	sqlActivateRecallChunks = `WITH expected(dimensions) AS (SELECT ` + sqlRecallExpectedChunkDimensions + `)
+UPDATE recall_index_state SET active_generation=2
+WHERE id=1 AND active_generation=1
+ AND NOT EXISTS (SELECT 1 FROM recall_chunk_buckets WHERE indexed_revision<revision)
+ AND NOT EXISTS (SELECT 1 FROM conversation_summary s LEFT JOIN recall_indexed_sources i ON i.source_kind='summary_chunk' AND i.source_id=s.id WHERE COALESCE(i.source_version,0)<s.content_version)
+ AND (?1='' OR NOT EXISTS (
+     SELECT 1 FROM recall_valid_documents d CROSS JOIN expected e
+     LEFT JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=?1 AND v.content_version=d.source_version
+      AND v.dimensions=e.dimensions AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+     WHERE d.index_generation=2 AND v.document_id IS NULL))`
+
+	sqlLoadRecallChunkSpans = `SELECT r.from_rune, r.to_rune, m.id, m.timestamp, m.user_id
+FROM recall_valid_documents d JOIN recall_document_messages r ON r.document_id=d.id
+JOIN messages m ON m.id=r.message_row_id AND m.content_version=r.source_version AND m.session_key=d.session_key
+WHERE d.id=? AND d.session_key=? AND d.source_version=? AND d.source_kind='message_chunk'
+ORDER BY r.position`
+	sqlRecallSummaryDocumentExists = `SELECT EXISTS(SELECT 1 FROM recall_valid_documents d WHERE d.id=? AND d.session_key=? AND d.source_version=? AND d.source_kind=?)`
+
 	sqlListDirtyRecallSources = `
 SELECT 'message', m.id, m.session_key, m.content_version, m.message_id, m.group_id, m.user_id, m.parts, m.timestamp, m.message_type,
        '', '', '', NULL, NULL
@@ -156,45 +214,76 @@ FROM recall_documents d
 LEFT JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=? AND v.content_version=d.source_version AND (?<=0 OR v.dimensions=?)
 WHERE v.document_id IS NULL ORDER BY d.id LIMIT ?`
 	sqlUpsertRecallVector = `INSERT INTO recall_vectors(document_id, model_key, content_version, dimensions, vector)
-VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(document_id, model_key) DO UPDATE SET content_version=excluded.content_version, dimensions=excluded.dimensions, vector=excluded.vector
-WHERE EXISTS (SELECT 1 FROM recall_documents d WHERE d.id=excluded.document_id AND d.source_version=excluded.content_version)`
+SELECT ?1, ?2, ?3, ?4, ?5 FROM recall_valid_documents WHERE id=?1 AND source_version=?3
+ON CONFLICT(document_id, model_key) DO UPDATE SET content_version=excluded.content_version, dimensions=excluded.dimensions, vector=excluded.vector`
 
 	sqlRecallLexical = `SELECT d.id, d.session_key, d.source_kind, d.source_id, d.segment_no, d.source_version, d.content, d.event_from, d.event_to, bm25(recall_fts)
-FROM recall_fts JOIN recall_documents d ON d.id=recall_fts.rowid
+FROM recall_fts JOIN recall_valid_documents d ON d.id=recall_fts.rowid
 WHERE recall_fts MATCH ?
  AND d.session_key IN (SELECT value FROM json_each(?))
  AND ((? IS NULL AND ? IS NULL) OR (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (? IS NULL OR d.event_from >= ?) AND (? IS NULL OR d.event_to < ?)))
- AND ((d.source_kind='message' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=d.source_id AND m.content_version=d.source_version))
-   OR (d.source_kind='summary' AND EXISTS(SELECT 1 FROM conversation_summary s WHERE s.id=d.source_id AND s.content_version=d.source_version)))
-ORDER BY bm25(recall_fts) LIMIT ?`
+ AND d.index_generation=COALESCE(NULLIF(?,0),(SELECT active_generation FROM recall_index_state WHERE id=1))
+ORDER BY bm25(recall_fts), d.id LIMIT ?`
+
+	sqlRecallChunkLexical = `SELECT d.id, d.session_key, d.source_kind, d.source_id, d.segment_no, d.source_version, d.content, d.event_from, d.event_to, bm25(recall_chunk_fts)
+FROM recall_chunk_fts JOIN recall_valid_documents d ON d.id=recall_chunk_fts.rowid
+WHERE recall_chunk_fts MATCH ?
+ AND d.session_key IN (SELECT value FROM json_each(?))
+ AND ((? IS NULL AND ? IS NULL) OR (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (? IS NULL OR d.event_from >= ?) AND (? IS NULL OR d.event_to < ?)))
+ AND d.index_generation=?
+ORDER BY bm25(recall_chunk_fts), d.id LIMIT ?`
 
 	sqlRecallSubstring = `SELECT d.id, d.session_key, d.source_kind, d.source_id, d.segment_no, d.source_version, d.content, d.event_from, d.event_to, 0.0
-FROM recall_documents d
+FROM recall_valid_documents d
 WHERE instr(d.content, ?) > 0
  AND d.session_key IN (SELECT value FROM json_each(?))
  AND ((? IS NULL AND ? IS NULL) OR (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (? IS NULL OR d.event_from >= ?) AND (? IS NULL OR d.event_to < ?)))
- AND ((d.source_kind='message' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=d.source_id AND m.content_version=d.source_version))
-   OR (d.source_kind='summary' AND EXISTS(SELECT 1 FROM conversation_summary s WHERE s.id=d.source_id AND s.content_version=d.source_version)))
+ AND d.index_generation=COALESCE(NULLIF(?,0),(SELECT active_generation FROM recall_index_state WHERE id=1))
 ORDER BY d.event_from DESC, d.id DESC LIMIT ?`
 
-	sqlRecallCoverageWithVectors = `SELECT
-	 EXISTS(SELECT 1 FROM messages m LEFT JOIN recall_indexed_sources i ON i.source_kind='message' AND i.source_id=m.id WHERE m.session_key IN (SELECT value FROM json_each(?)) AND COALESCE(i.source_version,0)<m.content_version)
-	 OR EXISTS(SELECT 1 FROM conversation_summary s LEFT JOIN recall_indexed_sources i ON i.source_kind='summary' AND i.source_id=s.id WHERE s.chat_id IN (SELECT value FROM json_each(?)) AND COALESCE(i.source_version,0)<s.content_version)
-	 OR (? <> '' AND EXISTS(SELECT 1 FROM recall_documents d LEFT JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=? AND v.content_version=d.source_version AND (?<=0 OR v.dimensions=?) WHERE d.session_key IN (SELECT value FROM json_each(?)) AND v.document_id IS NULL)),
-	 EXISTS(SELECT 1 FROM recall_documents d WHERE d.session_key IN (SELECT value FROM json_each(?)) AND (d.event_from IS NULL OR d.event_to IS NULL)),
-	 EXISTS(SELECT 1 FROM recall_documents d WHERE d.session_key IN (SELECT value FROM json_each(?))
-	 AND ((? IS NOT NULL AND d.event_from < ? AND d.event_to >= ?)
-		 OR (? IS NOT NULL AND d.event_from < ? AND d.event_to >= ?))
-	 AND d.event_from IS NOT NULL AND d.event_to IS NOT NULL)`
+	sqlRecallCoverageWithVectors = `WITH p AS (
+	 SELECT ? AS scope_json, ? AS model_key, ? AS dimensions, ? AS time_from, ? AS time_to,
+	        (SELECT active_generation FROM recall_index_state WHERE id=1) AS generation
+	), scoped AS (
+	 SELECT d.* FROM recall_valid_documents d CROSS JOIN p
+	 WHERE d.index_generation=p.generation AND d.session_key IN (SELECT value FROM json_each(p.scope_json))
+	), eligible AS (
+	 SELECT d.* FROM scoped d CROSS JOIN p
+	 WHERE (p.time_from IS NULL AND p.time_to IS NULL) OR
+	       (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (p.time_from IS NULL OR d.event_from>=p.time_from) AND (p.time_to IS NULL OR d.event_to<p.time_to))
+	), vector_state AS (
+	 SELECT v.document_id FROM eligible d CROSS JOIN p
+	 LEFT JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=p.model_key AND v.content_version=d.source_version
+	  AND (p.dimensions<=0 OR v.dimensions=p.dimensions) AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+	 WHERE p.model_key<>''
+	)
+	SELECT
+	 EXISTS(SELECT 1 FROM messages m LEFT JOIN recall_indexed_sources i ON i.source_kind='message' AND i.source_id=m.id CROSS JOIN p
+	   WHERE p.generation=1 AND m.session_key IN (SELECT value FROM json_each(p.scope_json)) AND COALESCE(i.source_version,0)<m.content_version
+	   AND ((p.time_from IS NULL AND p.time_to IS NULL) OR (m.timestamp>0 AND (p.time_from IS NULL OR m.timestamp>=p.time_from) AND (p.time_to IS NULL OR m.timestamp<p.time_to))))
+	 OR EXISTS(SELECT 1 FROM recall_chunk_buckets b CROSS JOIN p
+	   WHERE p.generation=2 AND b.indexed_revision<b.revision AND b.session_key IN (SELECT value FROM json_each(p.scope_json))
+	    AND EXISTS(SELECT 1 FROM messages m WHERE m.session_key=b.session_key AND (
+	     (b.unknown_message_id<>0 AND m.id=b.unknown_message_id AND p.time_from IS NULL AND p.time_to IS NULL)
+	     OR (b.unknown_message_id=0 AND m.timestamp>0 AND m.timestamp>=b.bucket_start AND m.timestamp<b.bucket_start+600
+	      AND (p.time_from IS NULL OR m.timestamp>=p.time_from) AND (p.time_to IS NULL OR m.timestamp<p.time_to)))))
+	 OR EXISTS(SELECT 1 FROM conversation_summary s LEFT JOIN recall_indexed_sources i
+	   ON i.source_kind=CASE (SELECT generation FROM p) WHEN 1 THEN 'summary' ELSE 'summary_chunk' END AND i.source_id=s.id CROSS JOIN p
+	   WHERE s.chat_id IN (SELECT value FROM json_each(p.scope_json)) AND COALESCE(i.source_version,0)<s.content_version
+	   AND ((p.time_from IS NULL AND p.time_to IS NULL) OR (s.event_from IS NOT NULL AND s.event_to IS NOT NULL AND (p.time_from IS NULL OR s.event_from>=p.time_from) AND (p.time_to IS NULL OR s.event_to<p.time_to))))
+	 OR EXISTS(SELECT 1 FROM vector_state WHERE document_id IS NULL),
+	 EXISTS(SELECT 1 FROM scoped WHERE event_from IS NULL OR event_to IS NULL),
+	 EXISTS(SELECT 1 FROM scoped d CROSS JOIN p WHERE (d.event_from < p.time_from AND d.event_to >= p.time_from)
+	    OR (d.event_from < p.time_to AND d.event_to >= p.time_to)),
+	 EXISTS(SELECT 1 FROM vector_state WHERE document_id IS NOT NULL),
+	 (SELECT generation FROM p)`
 
 	sqlRecallVectorWithDimensions = `WITH scoped AS MATERIALIZED (
 	 SELECT d.id, d.session_key, d.source_kind, d.source_id, d.segment_no, d.source_version, d.content, d.event_from, d.event_to, v.vector
-	 FROM recall_documents d JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=? AND v.content_version=d.source_version
-	 WHERE d.session_key IN (SELECT value FROM json_each(?)) AND v.dimensions=?
+	 FROM recall_valid_documents d JOIN recall_vectors v ON v.document_id=d.id AND v.model_key=? AND v.content_version=d.source_version
+	 WHERE d.session_key IN (SELECT value FROM json_each(?)) AND v.dimensions=? AND length(v.vector)=v.dimensions*4
 	  AND ((? IS NULL AND ? IS NULL) OR (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (? IS NULL OR d.event_from >= ?) AND (? IS NULL OR d.event_to < ?)))
-	  AND ((d.source_kind='message' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=d.source_id AND m.content_version=d.source_version))
-	    OR (d.source_kind='summary' AND EXISTS(SELECT 1 FROM conversation_summary s WHERE s.id=d.source_id AND s.content_version=d.source_version)))
+	  AND d.index_generation=COALESCE(NULLIF(?,0),(SELECT active_generation FROM recall_index_state WHERE id=1))
 	), scored AS MATERIALIZED (
 	 SELECT id, session_key, source_kind, source_id, segment_no, source_version, content, event_from, event_to,
 	        vec_distance_cosine(vector, ?) AS distance
@@ -202,9 +291,9 @@ ORDER BY d.event_from DESC, d.id DESC LIMIT ?`
 	)
 SELECT id, session_key, source_kind, source_id, segment_no, source_version, content, event_from, event_to, distance
 FROM scored WHERE (? IS NULL OR 1.0-distance >= ?)
-ORDER BY distance LIMIT ?`
+ORDER BY distance, id LIMIT ?`
 
-	sqlRecallAnchor = `SELECT timestamp, user_id, parts, message_type FROM messages WHERE id=? AND session_key=?`
+	sqlRecallAnchor = `SELECT timestamp, user_id, parts, message_type FROM messages WHERE id=? AND session_key=? AND content_version=?`
 	sqlRecallBefore = `SELECT id, timestamp, user_id, parts FROM messages
 WHERE session_key=? AND (timestamp < ? OR (timestamp=? AND id < ?))
  AND (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp < ?)

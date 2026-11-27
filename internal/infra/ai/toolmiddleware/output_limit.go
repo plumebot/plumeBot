@@ -11,6 +11,8 @@ import (
 
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+
+	"plumebot/internal/domain/entity"
 )
 
 const (
@@ -108,6 +110,11 @@ func NewToolOutputLimiter(cfg ToolOutputLimitConfig) compose.ToolMiddleware {
 		Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
 			return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
 				budget, limit, reserved, skip, err := reserveFor(ctx, input.Arguments)
+				if (err != nil || skip) && input.Name == recallToolName {
+					RecordRecallResult(ctx, entity.RecallDiagnostics{
+						Mode: entity.RecallModeNone, Status: entity.RecallStatusSkipped, Reason: "output_budget_exhausted",
+					}, 0, false)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -123,7 +130,9 @@ func NewToolOutputLimiter(cfg ToolOutputLimitConfig) compose.ToolMiddleware {
 					budget.refund(reserved, 0)
 					return &compose.ToolOutput{}, nil
 				}
-				output.Result, _ = clampToolOutput(output.Result, limit)
+				var truncated bool
+				output.Result, truncated = clampToolOutput(output.Result, limit)
+				recordRecallTruncation(ctx, truncated)
 				budget.refund(reserved, utf8.RuneCountInString(output.Result))
 				return output, nil
 			}

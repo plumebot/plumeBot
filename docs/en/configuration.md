@@ -103,6 +103,8 @@ Global defaults for the trigger mode and state rules. `mode` defaults to `mentio
 | `models[].max_tokens` | not sent | max output tokens; ≤0 → not sent |
 | `chat_model` | `models[0].name` | chat model entry ref; empty → first entry |
 | `vision_model` | `""` | image-description model entry ref; empty = image description off |
+| `embedding_model` | `""` | recall embedding entry ref; empty = local keyword search only, set = vector search only, with no keyword fallback |
+| `recall_min_similarity` | `0.45` | minimum cosine similarity for the selected recall model, in `[-1,1]`; calibrate on examples, the tool cannot lower it |
 | `prompt.facts_per_member` | 3 | per-member fact injection cap in the persona block; ≤0 → 3 |
 | `prompt.jargon_cap` | 20 | confirmed jargon injection cap; ≤0 → 20 |
 | `prompt.describe_recent_rounds` | 5 | only images in the last N rounds are described; ≤0 → 5 |
@@ -136,6 +138,7 @@ llm:
 Built-in tools:
 
 - Memory: `store_fact` / `learn_jargon` / `forget_fact` (the agent writes `member_facts` / `group_jargon` via tool calling);
+- History recall: `recall_memory`. With vector search enabled, queries and history pending indexing (including private chats with known ownership) go to the configured embedding endpoint. The second-generation index rebuild can incur embedding costs again. An `index_generation=2` recall log confirms the new index is in use;
 - Group management: `group_mute` / `group_unmute` / `group_kick` / `group_set_card` (guarded by the per-group switch and admin check — see [features](features.md)).
 
 ## `agent`

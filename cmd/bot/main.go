@@ -91,23 +91,29 @@ func main() {
 	// 记忆召回始终注册，但仅在 recall_memory 已启用时启动后台索引器。
 	// embedding_model 留空时索引/查询仍可用 FTS 关键词，不发起外部向量请求。
 	recallEnabled := slices.Contains(cfg.Tools.Enabled, "recall_memory")
+	vectorEnabled := cfg.LLM.EmbeddingModel != ""
 	var recallEmbedder domain.Embedder
-	if recallEnabled && cfg.LLM.EmbeddingModel != "" {
-		if entry, ok := cfg.LLM.EmbeddingEntry(); !ok {
-			logger.Warn("llm.embedding_model 未指向任何 models 条目，语义检索关闭（关键词检索仍可用）",
-				logger.S("embedding_model", cfg.LLM.EmbeddingModel))
-		} else if embedder, err := ai.NewOpenAIEmbedder(entry, cfg.LLM.TimeoutSeconds); err != nil {
-			logger.Warn("初始化 embedding 模型失败，语义检索关闭（关键词检索仍可用）", logger.Err(err))
-		} else {
-			recallEmbedder = embedder
-			logger.Info("记忆召回 embedding 已启用", logger.S("model", entry.Model))
-		}
+	if !recallEnabled {
+		logger.Info("记忆召回配置", logger.S("effective_mode", "none"), logger.S("reason", "tool_disabled"))
+	} else if !vectorEnabled {
+		logger.Info("记忆召回配置", logger.S("effective_mode", "keyword"), logger.S("reason", "embedding_not_configured"))
+	} else if entry, ok := cfg.LLM.EmbeddingEntry(); !ok {
+		logger.Warn("记忆召回配置：向量客户端不可用，索引器未启动", logger.S("effective_mode", "vector"), logger.S("reason", "embedding_model_not_found"))
+	} else if embedder, err := ai.NewOpenAIEmbedder(entry, cfg.LLM.TimeoutSeconds); err != nil {
+		logger.Warn("记忆召回配置：向量客户端不可用，索引器未启动", logger.S("effective_mode", "vector"), logger.S("reason", "embedding_init_failed"))
+	} else {
+		recallEmbedder = embedder
+		// 这里只确认客户端已构造，不表示向量请求成功或索引已就绪。
+		logger.Info("记忆召回配置", logger.S("effective_mode", "vector"),
+			logger.S("reason", "embedding_client_initialized"), logger.S("model", entry.Model))
 	}
-	recallSvc := memory.NewRecallService(storageInfra, recallEmbedder)
+	recallSvc := memory.NewRecallService(storageInfra, recallEmbedder, memory.RecallConfig{
+		VectorEnabled: vectorEnabled, MinSimilarity: cfg.LLM.RecallMinSimilarity,
+	})
 	if err := toolsRegistry.Register("recall_memory", tools.NewRecallTool(recallSvc).Tool()); err != nil {
 		logger.Fatal("注册 recall_memory 失败", logger.Err(err))
 	}
-	if recallEnabled {
+	if recallEnabled && (!vectorEnabled || recallEmbedder != nil) {
 		recallIndexer := memory.NewRecallIndexer(storageInfra, recallEmbedder)
 		recallIndexer.Start(ctx)
 		defer func() {

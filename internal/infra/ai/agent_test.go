@@ -304,7 +304,7 @@ func TestEinoRecallToolLoopUsesSQLiteAndCurrentMemberScope(t *testing.T) {
 		}
 	}
 
-	recaller := memory.NewRecallService(store, nil)
+	recaller := memory.NewRecallService(store, nil, memory.RecallConfig{})
 	recallTool := recalltools.NewRecallTool(recaller).Tool()
 	fake := &fakeChatModel{script: []*schema.Message{
 		schema.AssistantMessage("", []schema.ToolCall{{

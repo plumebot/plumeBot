@@ -31,12 +31,28 @@ type RecallStore interface {
 	RecallCoverage(ctx context.Context, scope entity.RecallScope, query entity.RecallQuery, modelKey string, dimensions int) (entity.RecallCoverage, error)
 }
 
-// RecallIndexStore 是后台索引 worker 消费的窄存储接口。
+// RecallIndexStore 是新版后台索引 worker 消费的窄存储接口。
 type RecallIndexStore interface {
-	ListDirtyRecallSources(ctx context.Context, limit int) ([]entity.RecallSource, error)
+	ListDirtyRecallChunkSources(ctx context.Context, limit int) ([]entity.RecallSource, error)
+	LoadRecallChunkMessages(ctx context.Context, source entity.RecallSource) ([]entity.RecallChunkMessage, error)
 	ReplaceRecallDocuments(ctx context.Context, source entity.RecallSource, docs []entity.RecallDocument) (bool, error)
-	ListPendingRecallVectors(ctx context.Context, modelKey string, dimensions int, limit int) ([]entity.RecallDocument, error)
+	ListPendingRecallChunkVectors(ctx context.Context, modelKey string, dimensions int, limit int) ([]entity.RecallDocument, error)
 	SaveRecallVectors(ctx context.Context, vectors []entity.RecallVector) error
+	ActivateRecallChunks(ctx context.Context, modelKey string, dimensions int) (bool, error)
+}
+
+type recallCallObserverContextKey struct{}
+
+// WithRecallCallObserver 注入当前 Agent 轮次的召回终态观察者。
+// 工具调用可能并行，observer 必须支持并发调用。
+func WithRecallCallObserver(ctx context.Context, observer func(entity.RecallDiagnostics)) context.Context {
+	return context.WithValue(ctx, recallCallObserverContextKey{}, observer)
+}
+
+// RecallCallObserverFrom 读取当前轮次的召回终态观察者。
+func RecallCallObserverFrom(ctx context.Context) (func(entity.RecallDiagnostics), bool) {
+	observer, ok := ctx.Value(recallCallObserverContextKey{}).(func(entity.RecallDiagnostics))
+	return observer, ok && observer != nil
 }
 
 type groupMemberReaderContextKey struct{}

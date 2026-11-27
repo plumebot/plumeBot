@@ -10,26 +10,41 @@ import (
 )
 
 type recallStoreStub struct {
-	coverage      entity.RecallCoverage
-	lexical       []entity.RecallCandidate
-	vectors       []entity.RecallCandidate
-	seenScope     entity.RecallScope
-	loaded        []entity.RecallCandidate
-	vectorQueried bool
+	coverage           entity.RecallCoverage
+	lexical            []entity.RecallCandidate
+	vectors            []entity.RecallCandidate
+	seenScope          entity.RecallScope
+	loaded             []entity.RecallCandidate
+	lexicalCalls       int
+	vectorCalls        int
+	coverageModelKey   string
+	coverageDimensions int
+	vectorQuery        entity.RecallQuery
+	vectorQueried      bool
+	coverageErr        error
+	lexicalErr         error
+	vectorErr          error
+	loadErr            error
 }
 
 func (s *recallStoreStub) SearchRecallLexical(_ context.Context, scope entity.RecallScope, _ entity.RecallQuery, _ int) ([]entity.RecallCandidate, error) {
+	s.lexicalCalls++
 	s.seenScope = scope
-	return s.lexical, nil
+	return s.lexical, s.lexicalErr
 }
 
-func (s *recallStoreStub) SearchRecallVectors(_ context.Context, scope entity.RecallScope, _ entity.RecallQuery, _ []float32, _ string, _ int) ([]entity.RecallCandidate, error) {
+func (s *recallStoreStub) SearchRecallVectors(_ context.Context, scope entity.RecallScope, query entity.RecallQuery, _ []float32, _ string, _ int) ([]entity.RecallCandidate, error) {
+	s.vectorCalls++
+	s.vectorQuery = query
 	s.vectorQueried = true
 	s.seenScope = scope
-	return s.vectors, nil
+	return s.vectors, s.vectorErr
 }
 
 func (s *recallStoreStub) LoadRecallContext(_ context.Context, _ entity.RecallScope, candidates []entity.RecallCandidate, _ entity.RecallQuery) ([]entity.RecallCandidate, error) {
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
 	if s.loaded != nil {
 		byID := make(map[int64]entity.RecallCandidate, len(s.loaded))
 		for _, candidate := range s.loaded {
@@ -46,15 +61,20 @@ func (s *recallStoreStub) LoadRecallContext(_ context.Context, _ entity.RecallSc
 	return candidates, nil
 }
 
-func (s *recallStoreStub) RecallCoverage(_ context.Context, _ entity.RecallScope, _ entity.RecallQuery, _ string, _ int) (entity.RecallCoverage, error) {
-	return s.coverage, nil
+func (s *recallStoreStub) RecallCoverage(_ context.Context, _ entity.RecallScope, _ entity.RecallQuery, modelKey string, dimensions int) (entity.RecallCoverage, error) {
+	s.coverageModelKey, s.coverageDimensions = modelKey, dimensions
+	return s.coverage, s.coverageErr
 }
 
 type recallEmbedderStub struct {
 	vector []float32
+	err    error
 }
 
 func (e recallEmbedderStub) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	if e.err != nil {
+		return nil, e.err
+	}
 	if len(texts) != 1 {
 		return nil, errors.New("expected one query")
 	}
@@ -75,7 +95,7 @@ func (r groupMemberReaderStub) ListCurrentMembers(context.Context) ([]string, er
 
 func TestRecallServiceBuildsFailClosedScopes(t *testing.T) {
 	store := &recallStoreStub{}
-	svc := NewRecallService(store, nil)
+	svc := NewRecallService(store, nil, RecallConfig{})
 	groupSession := entity.Session{GroupID: "g1", UserID: "100"}
 
 	ctx := domain.WithGroupMemberReader(context.Background(), groupMemberReaderStub{members: []string{"200", "100", "bad", "0"}})
@@ -116,46 +136,43 @@ func TestRecallServiceBuildsFailClosedScopes(t *testing.T) {
 	}
 }
 
-func TestRecallServiceFusesAndDeduplicatesContexts(t *testing.T) {
+func TestRecallServiceKeepsVectorOrderAndDeduplicatesContexts(t *testing.T) {
 	doc1 := entity.RecallDocument{ID: 1, Kind: entity.RecallSourceMessage, SessionKey: "g1", Text: "第一段"}
 	doc2 := entity.RecallDocument{ID: 2, Kind: entity.RecallSourceMessage, SessionKey: "g1", Text: "更早的约定"}
 	store := &recallStoreStub{
-		lexical: []entity.RecallCandidate{
-			{Document: doc1, Rank: 1},
-			{Document: doc2, Rank: 2},
-		},
-		vectors: []entity.RecallCandidate{{Document: doc2, Rank: 1}},
+		lexical: []entity.RecallCandidate{{Document: doc1, Rank: 1}},
+		vectors: []entity.RecallCandidate{{Document: doc2, Rank: 1}, {Document: doc1, Rank: 2}},
 		loaded: []entity.RecallCandidate{
 			{Document: doc1, Messages: []entity.RecallMessage{{ID: 10, Text: "甲"}, {ID: 11, Text: "乙"}}},
 			{Document: doc2, Messages: []entity.RecallMessage{{ID: 11, Text: "乙"}, {ID: 12, Text: "丙"}}},
 		},
 	}
-	svc := NewRecallService(store, recallEmbedderStub{vector: []float32{1, 0}})
+	svc := NewRecallService(store, recallEmbedderStub{vector: []float32{1, 0}}, RecallConfig{VectorEnabled: true})
 	result, err := svc.Recall(context.Background(), entity.Session{GroupID: "g1"}, entity.RecallQuery{Text: "约定", Limit: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !store.vectorQueried {
-		t.Fatal("启用 embedder 后应执行向量召回")
+	if !store.vectorQueried || store.lexicalCalls != 0 {
+		t.Fatalf("向量模式必须只执行向量查询: vector=%v keyword=%d", store.vectorQueried, store.lexicalCalls)
 	}
 	if len(result.Items) != 2 {
-		t.Fatalf("融合结果条数错误: %+v", result.Items)
+		t.Fatalf("向量结果条数错误: %+v", result.Items)
 	}
 	if len(result.Items[0].Messages) != 2 || result.Items[0].Messages[0].ID != 11 || result.Items[0].Messages[1].ID != 12 {
-		t.Fatalf("RRF 排名或重复消息合并错误: %+v", result.Items)
+		t.Fatalf("向量排序或重复消息合并错误: %+v", result.Items)
 	}
 	if len(result.Items[1].Messages) != 1 || result.Items[1].Messages[0].ID != 10 {
 		t.Fatalf("重叠上下文未去重: %+v", result.Items)
 	}
 }
 
-func TestBuildRecallDocumentsKeepsUnknownMessageTimeUnknown(t *testing.T) {
+func TestBuildRecallChunksKeepsUnknownMessageTimeUnknown(t *testing.T) {
 	source := entity.RecallSource{
-		Kind: entity.RecallSourceMessage, ID: 8, SessionKey: "private:9", Version: 1,
-		Message: &entity.Message{MessageID: "m", UserID: "9", Timestamp: 0, MessageType: "private",
-			Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "历史文本"}}},
+		Kind: entity.RecallSourceMessageChunk, ID: 8, SessionKey: "private:9", Version: 1, UnknownMessageID: 9,
 	}
-	docs := buildRecallDocuments(source)
+	docs := buildRecallMessageChunks(source, []entity.RecallChunkMessage{{ID: 9, Version: 1, Message: entity.Message{
+		UserID: "9", Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "历史文本"}},
+	}}})
 	if len(docs) != 1 || docs[0].EventFrom != nil || docs[0].EventTo != nil {
 		t.Fatalf("时间戳无效的消息不能伪装为 epoch 事件: %+v", docs)
 	}

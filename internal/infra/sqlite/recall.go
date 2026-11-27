@@ -76,6 +76,9 @@ func (s *Storage) ListDirtyRecallSources(ctx context.Context, limit int) ([]enti
 }
 
 func (s *Storage) ReplaceRecallDocuments(ctx context.Context, source entity.RecallSource, docs []entity.RecallDocument) (bool, error) {
+	if source.Kind == entity.RecallSourceMessageChunk {
+		return s.replaceRecallChunkBucket(ctx, source, docs)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -86,7 +89,7 @@ func (s *Storage) ReplaceRecallDocuments(ctx context.Context, source entity.Reca
 	switch source.Kind {
 	case entity.RecallSourceMessage:
 		query = sqlRecallMessageVersion
-	case entity.RecallSourceSummary:
+	case entity.RecallSourceSummary, entity.RecallSourceSummaryChunk:
 		query = sqlRecallSummaryVersion
 	default:
 		return false, fmt.Errorf("未知召回来源类型 %q", source.Kind)
@@ -100,7 +103,11 @@ func (s *Storage) ReplaceRecallDocuments(ctx context.Context, source entity.Reca
 	if current != source.Version {
 		return false, nil
 	}
-	if _, err := tx.ExecContext(ctx, sqlDeleteRecallFTSBySource, source.Kind, source.ID); err != nil {
+	deleteFTS := sqlDeleteRecallFTSBySource
+	if source.Kind == entity.RecallSourceSummaryChunk {
+		deleteFTS = sqlDeleteRecallChunkFTSBySource
+	}
+	if _, err := tx.ExecContext(ctx, deleteFTS, source.Kind, source.ID); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, sqlDeleteRecallDocumentMessagesBySource, source.Kind, source.ID); err != nil {
@@ -116,16 +123,8 @@ func (s *Storage) ReplaceRecallDocuments(ctx context.Context, source entity.Reca
 		if doc.Kind != source.Kind || doc.SourceID != source.ID || doc.Version != source.Version || doc.SessionKey != source.SessionKey {
 			return false, errors.New("召回文档来源与待索引记录不匹配")
 		}
-		res, err := tx.ExecContext(ctx, sqlInsertRecallDocument,
-			doc.SessionKey, doc.Kind, doc.SourceID, doc.SegmentNo, doc.Version, doc.Text, doc.ContentHash, doc.EventFrom, doc.EventTo)
+		docID, err := insertRecallDocument(ctx, tx, doc)
 		if err != nil {
-			return false, err
-		}
-		docID, err := res.LastInsertId()
-		if err != nil {
-			return false, err
-		}
-		if _, err := tx.ExecContext(ctx, sqlInsertRecallFTS, docID, doc.Text); err != nil {
 			return false, err
 		}
 		if source.Kind == entity.RecallSourceMessage {
@@ -144,17 +143,37 @@ func (s *Storage) ReplaceRecallDocuments(ctx context.Context, source entity.Reca
 	return true, nil
 }
 
+func insertRecallDocument(ctx context.Context, tx *sql.Tx, doc entity.RecallDocument) (int64, error) {
+	res, err := tx.ExecContext(ctx, sqlInsertRecallDocument,
+		doc.SessionKey, doc.Kind, doc.SourceID, doc.SegmentNo, doc.Version, doc.Text, doc.ContentHash, doc.EventFrom, doc.EventTo)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	fts := sqlInsertRecallFTS
+	if doc.Kind == entity.RecallSourceMessageChunk || doc.Kind == entity.RecallSourceSummaryChunk {
+		fts = sqlInsertRecallChunkFTS
+	}
+	_, err = tx.ExecContext(ctx, fts, id, doc.Text)
+	return id, err
+}
+
 func (s *Storage) ListPendingRecallVectors(ctx context.Context, modelKey string, dimensions, limit int) ([]entity.RecallDocument, error) {
+	return s.listPendingRecallVectors(ctx, sqlListPendingRecallVectors, modelKey, dimensions, limit)
+}
+
+func (s *Storage) ListPendingRecallChunkVectors(ctx context.Context, modelKey string, dimensions, limit int) ([]entity.RecallDocument, error) {
+	return s.listPendingRecallVectors(ctx, sqlListPendingRecallChunkVectors, modelKey, dimensions, limit)
+}
+
+func (s *Storage) listPendingRecallVectors(ctx context.Context, stmt, modelKey string, dimensions, limit int) ([]entity.RecallDocument, error) {
 	if modelKey == "" {
 		return nil, nil
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 128 {
-		limit = 128
-	}
-	rows, err := s.db.QueryContext(ctx, sqlListPendingRecallVectors, modelKey, dimensions, dimensions, limit)
+	rows, err := s.db.QueryContext(ctx, stmt, modelKey, dimensions, dimensions, max(1, min(limit, 128)))
 	if err != nil {
 		return nil, err
 	}
@@ -210,11 +229,21 @@ func (s *Storage) SearchRecallLexical(ctx context.Context, scope entity.RecallSc
 	if utf8.RuneCountInString(needle) < ftsQueryTokenLength || match == "" {
 		rows, err = s.db.QueryContext(ctx, sqlRecallSubstring,
 			needle, string(scopeJSON), query.From, query.To,
-			query.From, query.From, query.To, query.To, limit)
+			query.From, query.From, query.To, query.To, query.IndexGeneration, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, sqlRecallLexical,
+		generation := query.IndexGeneration
+		if generation == 0 {
+			if err := s.db.QueryRowContext(ctx, sqlActiveRecallGeneration).Scan(&generation); err != nil {
+				return nil, err
+			}
+		}
+		stmt := sqlRecallLexical
+		if generation == entity.RecallIndexChunks {
+			stmt = sqlRecallChunkLexical
+		}
+		rows, err = s.db.QueryContext(ctx, stmt,
 			match, string(scopeJSON), query.From, query.To,
-			query.From, query.From, query.To, query.To, limit)
+			query.From, query.From, query.To, query.To, generation, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -233,7 +262,7 @@ func (s *Storage) SearchRecallVectors(ctx context.Context, scope entity.RecallSc
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, sqlRecallVectorWithDimensions,
-		modelKey, string(scopeJSON), len(vector), query.From, query.To, query.From, query.From, query.To, query.To,
+		modelKey, string(scopeJSON), len(vector), query.From, query.To, query.From, query.From, query.To, query.To, query.IndexGeneration,
 		blob, query.MinSimilarity, query.MinSimilarity, limit)
 	if err != nil {
 		return nil, err
@@ -252,9 +281,8 @@ func (s *Storage) RecallCoverage(ctx context.Context, scope entity.RecallScope, 
 	}
 	var coverage entity.RecallCoverage
 	if err := s.db.QueryRowContext(ctx, sqlRecallCoverageWithVectors,
-		string(encoded), string(encoded), modelKey, modelKey, dimensions, dimensions, string(encoded), string(encoded), string(encoded),
-		query.From, query.From, query.From, query.To, query.To, query.To).Scan(
-		&coverage.Indexing, &coverage.UnknownTime, &coverage.BoundaryExcluded); err != nil {
+		string(encoded), modelKey, dimensions, query.From, query.To).Scan(
+		&coverage.Indexing, &coverage.UnknownTime, &coverage.BoundaryExcluded, &coverage.HasReadyVectors, &coverage.IndexGeneration); err != nil {
 		return entity.RecallCoverage{}, err
 	}
 	if query.From == nil && query.To == nil {
@@ -275,11 +303,28 @@ func (s *Storage) LoadRecallContext(ctx context.Context, scope entity.RecallScop
 		if _, ok := allowed[doc.SessionKey]; !ok {
 			continue
 		}
-		if doc.Kind != entity.RecallSourceMessage {
-			out = append(out, candidate)
+		if (query.From != nil || query.To != nil) && (doc.EventFrom == nil || doc.EventTo == nil ||
+			(query.From != nil && *doc.EventFrom < *query.From) || (query.To != nil && *doc.EventTo >= *query.To)) {
 			continue
 		}
-		messages, err := s.loadMessageContext(ctx, doc, query)
+		var messages []entity.RecallMessage
+		var err error
+		switch doc.Kind {
+		case entity.RecallSourceMessage:
+			messages, err = s.loadMessageContext(ctx, doc, query)
+		case entity.RecallSourceMessageChunk:
+			messages, err = s.loadRecallChunkContext(ctx, doc, query.MaxMessages)
+		case entity.RecallSourceSummary, entity.RecallSourceSummaryChunk:
+			var current bool
+			if err := s.db.QueryRowContext(ctx, sqlRecallSummaryDocumentExists, doc.ID, doc.SessionKey, doc.Version, doc.Kind).Scan(&current); err != nil {
+				return nil, err
+			}
+			if !current {
+				continue
+			}
+		default:
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -295,9 +340,13 @@ func (s *Storage) LoadRecallContext(ctx context.Context, scope entity.RecallScop
 func (s *Storage) loadMessageContext(ctx context.Context, doc entity.RecallDocument, query entity.RecallQuery) ([]entity.RecallMessage, error) {
 	var anchorTimestamp int64
 	var userID, parts, messageType string
-	if err := s.db.QueryRowContext(ctx, sqlRecallAnchor, doc.SourceID, doc.SessionKey).
+	if err := s.db.QueryRowContext(ctx, sqlRecallAnchor, doc.SourceID, doc.SessionKey, doc.Version).
 		Scan(&anchorTimestamp, &userID, &parts, &messageType); err != nil {
 		return nil, err
+	}
+	if (query.From != nil || query.To != nil) && (anchorTimestamp <= 0 ||
+		(query.From != nil && anchorTimestamp < *query.From) || (query.To != nil && anchorTimestamp >= *query.To)) {
+		return nil, sql.ErrNoRows
 	}
 	maxMessages := query.MaxMessages
 	maxMessages = max(1, min(maxMessages, 12))
@@ -329,7 +378,7 @@ func (s *Storage) queryRecallNeighbors(ctx context.Context, querySQL, sessionKey
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, querySQL,
-		sessionKey, timestamp, timestamp, rowID, query.From, query.From, query.To, query.To, limit)
+		sessionKey, timestamp, timestamp, rowID, query.From, query.From, query.To, query.To, query.IndexGeneration, limit)
 	if err != nil {
 		return nil, err
 	}

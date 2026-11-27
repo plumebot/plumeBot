@@ -111,9 +111,12 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 		logOutcome(ctx, msg, OutcomePromptFail, logger.Err(err))
 		return nil
 	}
+	// 仅在实际进入 Agent 前创建本轮统计，工具终态观察者可被并发调用。
+	stats := &recallCallStats{}
+	sctx = domain.WithRecallCallObserver(sctx, stats.observe)
 	reply, err := s.agent.GenerateReply(sctx, msgs)
 	if err != nil {
-		logOutcome(ctx, msg, OutcomeAgentFail, logger.Err(err))
+		logOutcome(ctx, msg, OutcomeAgentFail, append(stats.fields(), logger.Err(err))...)
 		return nil
 	}
 	// 剥除 reply 开头可能出现的 "[...]:" 前缀（可能连续出现多个）。
@@ -125,13 +128,13 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 		reply = strings.TrimPrefix(reply, reply[:end+2])
 	}
 	if strings.TrimSpace(reply) == "" {
-		logOutcome(ctx, msg, OutcomeEmptyReply)
+		logOutcome(ctx, msg, OutcomeEmptyReply, stats.fields()...)
 		return nil
 	}
 
 	// 发送（B-003）。发送失败 = bot 未说话，不记账、不追加窗口。
 	if err := sender.Send(ctx, agentReply(msg, reply)); err != nil {
-		logOutcome(ctx, msg, OutcomeSendFail, logger.Err(err))
+		logOutcome(ctx, msg, OutcomeSendFail, append(stats.fields(), logger.Err(err))...)
 		return nil
 	}
 
@@ -149,7 +152,7 @@ func (s *EventService) respond(ctx context.Context, msg entity.Message) error {
 		logger.From(ctx).Warn("回复状态记录失败",
 			logger.S("group_id", msg.GroupID), logger.S("user_id", msg.UserID), logger.Err(err))
 	}
-	logOutcome(ctx, msg, OutcomeAgentReplied, logger.S("reason", string(d.Reason)))
+	logOutcome(ctx, msg, OutcomeAgentReplied, append(stats.fields(), logger.S("reason", string(d.Reason)))...)
 	return nil
 }
 

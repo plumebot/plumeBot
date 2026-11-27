@@ -111,6 +111,8 @@
 | P6-004 | 插件 SDK 抽取（方案 A） | 把插件协议 wire 类型与 go-plugin 接线抽为独立 module `github.com/plumebot/plumebot-sdk`（`plumebot-sdk/entity` 协议类型 + `plumebot-sdk/plugin` `Serve`/`NewClient`，已发布为远程依赖 v0.1.0）；宿主 `internal/domain/entity` 协议类型改类型别名 + `ValidatePluginResult` 转发；删除 `internal/infra/plugin_exe`；`cmd/bot` 直接用 SDK `NewClient`；示例插件改为只依赖 SDK（第三方可独立编写插件，不 import 宿主 internal） | P1 | plumebot-sdk + domain/entity + cmd/bot + plugins/example | P4-002 完成 | 宿主 build/vet 通过；plumebot-sdk entity/plugin 单测全绿（含 go-plugin 子进程往返）；示例插件经 SDK 编译并往返可用 | ✅ |
 | P6-005 | 主动历史记忆召回（混合 RAG） | Agent `recall_memory` tool；SQLite FTS5 trigram + 可选 OpenAI 兼容 embedding / BLOB cosine 精确排序；原始消息与归档摘要同权，RRF/去重/时间范围/候选限制；004 迁移显式 `session_key`、源版本与派生索引；私聊仅当前用户，群聊另含当前成员私聊（成员列表失败 fail-closed 到本群并标记 partial）；Eino 工具中间件集中在 `internal/infra/ai/toolmiddleware`，覆盖普通/流式/增强 endpoint：按 call_id 记录单次调用终态（含未知工具名兜底）并携带 trace_id，不记参数/结果正文；输出预算默认 2500/4000 单次与 6000 单轮字符预算；`cmd/bot` 注入与索引 worker 生命周期；文档记录外部 embedding 隐私、费用及旧私聊 bot 回复归属缺口 | P1 | domain + service/memory + infra/ai + infra/sqlite + infra/onebot + cmd/bot + pkg/config | P6-002 完成 | 无 embedding 配置时只查本地 FTS；SQLite/服务/工具/中间件单测覆盖隔离、短中文、余弦、版本、时间、预算；全量 build/vet/test 通过 | ✅ |
 
+P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索路径和结果；取消混排，向量/关键词互斥且失败不兜回关键词；005 迁移增加会话切块和后台第二代索引，待就绪原子切换，原始消息和摘要不改。离线固定样例通过旧代与新版对照：一条跨消息问题的 Top 3 证据由 0/1 到 1/1，另一个无答案样例保持空结果。真实模型质量和阈值实测留 B-057。
+
 ---
 
 ## 第七阶段｜管理后端
@@ -179,7 +181,7 @@
 | B-051 | ✅ 已完成 | 管理后端契约分层合规（接口在 domain / 通信结构体在 entity / json 归 web dto） | service/admin 层架构审查 | 已完成 | **已完成**：① `domain.Admin` 接口（全部管理方法，entity 签名）+ 消费侧接口 `domain.SessionWindowReader`/`domain.GroupProfileInvalidator` 上移定义在 domain 层，`service/admin.Service` 实现接口，`handler/web` 8 个 handler 与 `NewRouter` 依赖 `domain.Admin` 而非具体类型（与其他 service→domain 接口一致）；② 通信/出参结构体 `entity.AuthResult`/`entity.SessionOverview`/`entity.SessionMessage` 入 `domain/entity`（纯结构、无 json tag）。**json 职责收口**：`entity.GroupConfig`/`entity.LogEntry`/`entity.LogPage` 的 json tag 一并移除，出参形态改由 `response.GroupConfig`（13 字段不再嵌入 entity，新增 `toGroupConfigDTO` 映射）/`response.LogEntry`/`response.LogPage` 自持（新增 `toLogEntryDTOs` 映射）——wire 键名与顺序逐一实测零变化（前端 index.html 无改动）；**唯一豁免 = `entity.ContentPart`**：`messages.parts` 列为 JSON 文本、由 `infra/sqlite` 直接 Marshal/Unmarshal，其 tag 是持久化形态约定（非 web 出参形态），已在文件头与 CLAUDE.md §5.6 标明判据「有无非 web 的序列化消费方」。wire 契约零变化（HTTP 路由/字段/包络/业务码不变），`go build/vet/test` + `-race` 全绿 |
 | B-052 | 后置 | 旧私聊 bot 回复的会话归属未知 | P6-005 数据迁移边界 | 有外部可靠来源可补归属时 | 004 迁移不猜测旧私聊 `self:` 回复属于哪个用户，保留空 `session_key` 且不纳入召回；只有补到可信会话映射后才能安全回填，禁止按 bot `user_id` 扩大到所有私聊查询 |
 | B-053 | 后置 | embedding 同名模型权重替换不可自动识别 | P6-005 召回模型指纹边界 | 服务端静默替换模型版本时 | `model_key` 基于 provider/base_url/model 与向量维数；服务端在同名且同维数下替换权重无法从响应判断。需要重建时使用新的配置 model 标识生成独立向量空间；只重建派生向量，不删除原始消息/摘要 |
-| B-054 | 后置 | 召回派生元数据清理或明确用途 | P6-005 实现审查 | 004 迁移发布前确认 | `recall_documents.content_hash` 当前只计算并写入、没有读取端；`recall_document_messages` 当前只建表/维护、没有读取端。暂不删改已版本化迁移或丢弃已有派生数据；若确认无消费者，应新增迁移清理并同步架构文档；若保留，需明确实际消费路径。 |
+| B-057 | P6-005 | 真实 embedding 召回基线与阈值校准 | B-055/B-056 离线验收 | 使用者授权后，或使用本地模型和脱敏样例 | 离线测试已覆盖互斥、升级、Top 3 证据和无答案返回；尚无真实模型质量基线。对相同题集比较旧/新索引的证据命中、无答案误报和查询延迟，再按模型调整 `llm.recall_min_similarity`；不将模拟向量延迟视为线上结果。 |
 
 ---
 

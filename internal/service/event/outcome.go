@@ -14,6 +14,7 @@ package event
 
 import (
 	"context"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -48,6 +49,49 @@ func isWarnOutcome(oc Outcome) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+// recallCallStats 在单轮 Agent 调用内汇总工具终态；各工具可并发执行。
+type recallCallStats struct {
+	mu       sync.Mutex
+	calls    int
+	hits     int
+	empty    int
+	skipped  int
+	failed   int
+	fallback int
+}
+
+func (s *recallCallStats) observe(d entity.RecallDiagnostics) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	switch d.Status {
+	case entity.RecallStatusHit:
+		s.hits++
+	case entity.RecallStatusEmpty:
+		s.empty++
+	case entity.RecallStatusSkipped:
+		s.skipped++
+	case entity.RecallStatusUnavailable:
+		s.failed++
+	}
+	if d.FallbackReason != "" {
+		s.fallback++
+	}
+}
+
+func (s *recallCallStats) fields() []zap.Field {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return []zap.Field{
+		logger.I("recall_calls", s.calls),
+		logger.I("recall_hit_calls", s.hits),
+		logger.I("recall_empty_calls", s.empty),
+		logger.I("recall_skipped_calls", s.skipped),
+		logger.I("recall_failed_calls", s.failed),
+		logger.I("recall_fallback_calls", s.fallback),
 	}
 }
 

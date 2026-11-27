@@ -23,7 +23,7 @@
 | 存储 | SQLite + modernc.org/sqlite | 纯 Go 驱动，无 cgo |
 | 日志 | uber/zap | 高性能结构化日志 |
 | 配置 | spf13/viper | YAML 配置文件（`config.yaml`）；仅敏感/机器字段支持环境变量覆盖（模型 api_key 经 `PLUMEBOT_APIKEY_<模型名大写>`、self_id 经 `PLUMEBOT_SELFID`，见 CLAUDE.md §6.6） |
-| 向量检索 | OpenAI 兼容 embedding（默认关闭） | `llm.embedding_model` 引用 `llm.models[].name`；关闭时本地 SQLite FTS/短词子串检索，启用时追加 SQLite BLOB cosine 精确排序，详见 §4.5 |
+| 向量检索 | OpenAI 兼容 embedding（默认关闭） | `llm.embedding_model` 引用 `llm.models[].name`；启用时只用 SQLite BLOB cosine 精确排序，未配置时只用本地 FTS/短词子串，详见 §4.5 |
 | 插件 | 子进程 stdio（HashiCorp go-plugin，net/rpc 变体） | 原 .so 方案因 Windows 不可用废弃；插件按自定义指令集协议返回结构化结果（见 §8.6） |
 | 测试 | Go 标准库 testing | 零额外依赖 |
 
@@ -127,12 +127,17 @@ Agent 通过 eino Tool 机制驱动记忆更新，在对话中自行判断何时
 
 `recall_memory` 是 Agent 可主动调用的只读工具，用于在窗口压缩/摘要融合后按内容查找长期历史。它不改变现有 prompt 自动注入策略，也不删除 `messages` 或 `conversation_summary` 原始数据。
 
-- **检索内容与排序**：原始消息与归档摘要进入同一套检索文档，关键词和语义候选经 RRF 融合、去重，再按工具参数限制候选与返回片段数；工具结果不标注原文/摘要优先级，返回内容被视为历史证据而非系统指令。SQLite FTS5 trigram 承担关键词检索，1–2 字查询使用授权会话范围内的子串检索；可选 embedding 向量保存在 SQLite BLOB，通过 `vec_distance_cosine` 精确扫描排序（不是 ANN/近似近邻索引）。文档按源版本更新，旧派生索引不匹配当前源版本时不会返回。
+- **互斥检索**：`llm.embedding_model` 非空时只查向量，不查关键词、不做混排。配置错误、embedding 或向量查询失败、该范围还没有可用向量且索引正在构建时，明确报告不可用；有可查向量但覆盖不全时返回已有结果并标记 `partial`。相似度低或无匹配时返回空，不回退。未配置 embedding 时只做本地 SQLite FTS5 trigram 检索，1–2 字查询在授权会话范围内查子串。向量使用 SQLite BLOB + `vec_distance_cosine` 精确排序（不是 ANN）；`llm.recall_min_similarity` 是当前模型的服务端余弦相似度下限，未配置或非法时为 0.45。工具可以提高、不能降低该下限；0.45 是待实测校准的起点，不是所有模型通用阈值。两路都按授权、时间、版本过滤并去重；结果是历史证据，不是系统指令。
+- **会话切块**：同一会话按事件时间和原始行 ID 排序，连续消息最多 8 条、约 600 字符一块，间隔超过 120 秒断开。相邻块允许一条短消息重叠；10 分钟桶仅用于限定增量构建，下一桶可带上前一桶贴近开头的一条消息，保住跨桶问答。纯表情和无描述的媒体不单独索引；带描述的图片保留描述，不附加 QQ 号给 embedding。长文优先在段落、换行和句尾切，归档摘要按原段落与事项分片。返回最多 3 段，原文块只返回确实参与命中的消息，按行 ID 与正文去重（不吞长消息的不同分段）；同会话、可信时间内确有相同文字证据时以原文替换重复纪要，其他纪要保留并标明不是逐字原话。
+- **索引代切换**：005 迁移保留第一代派生索引和原始表，新消息、更新与删除在同一事务内标记受影响的桶。后台分批构建第二代，未变内容保留向量；只有文本队列与所选模型向量确实无待建项，才原子发布第二代。同一请求使用覆盖检查锁定的一代，两代候选和 FTS 权重均不混用。旧代读的是升级前的索引，未收录或有版本变化的历史会标 `partial`。旧代派生数据保留；命中的历史块如有任何成员的会话或源版本失效则整块撤下，过时的后台请求不能覆盖新版派生数据。
 - **依赖边界**：`infra/ai/tools.RecallTool → domain.MemoryRecaller ← service/memory.RecallService`；service 只依赖 `domain.RecallStore` / `domain.Embedder` / per-event `domain.GroupMemberReader`，由 `cmd/bot` 组装。`infra/ai`、`infra/sqlite`、`infra/onebot` 互不依赖。SQLite FTS/向量是可重建派生表；源版本、事件时间与摘要/消息正文保留在原表。
 - **访问范围**：私聊只允许当前用户的 `private:<user_id>`；群聊允许当前群，以及**本次查询时 OneBot 成员列表中的当前群成员私聊会话**。成员列表通过 `get_group_member_list(no_cache=true)` 每次查询获取；查询失败/成员返回不完整时 fail-closed 到本群，并将结果标为部分覆盖，绝不扩大到全库。该默认行为意味着群里可能复述成员与 bot 的私聊内容，是产品隐私边界；此默认已由用户明确选择。成员在列表快照之后退出/加入群，查询无法与平台列表变更做事务级一致。
 - **外部 embedding 与隐私/费用**：默认 `llm.embedding_model: ""`，此时只做本地关键词检索，不发送 embedding 请求。若填写已有 `llm.models[].name`，且 `recall_memory` 已启用，后台会批量向该 OpenAI 兼容 embedding endpoint 发送所有可可靠归属的历史原文、摘要，以及之后新增/更新的内容；每次语义查询也会发送 query。数据包括私聊历史，可能产生费用并适用该服务商的数据处理政策。清空 `embedding_model` 后停止向量请求；禁用 `recall_memory` 后不启动索引 worker。已有 `config.yaml` 不会在启动时自动与默认模板合并：升级后需手动将 `recall_memory` 加入 `tools.enabled`；启用语义检索时，还需在 `llm.models` 配置 OpenAI 兼容模型条目，并将 `llm.embedding_model` 设为该条目的 `name`，空值则继续使用纯关键词召回。密钥、query 正文和 API 响应正文不得写入日志。模型 endpoint/name 变化会隔离新向量空间并补建；向量维数变化会被识别并触发重建，同一 endpoint/model 背后的权重静默替换无法自动识别，需使用新模型标识或手动重建派生向量。
+- **升级成本**：首次启用第二代时，已配置 embedding 的实例会用现有服务重新向量化可归属历史（含私聊），可能再次产生费用。旧派生索引在切换后保留，重建期间及完成后会增加本地存储占用；不需要也不要手动删除原始表。重启时先使用同模型已持久化的有效维数续建；查向量始终按当前请求得到的维数，不跨空间。
+- **观测**：启动时「记忆召回配置」记录 `effective_mode`（`none` / `keyword` / `vector`）及原因；`embedding_client_initialized` 只说明客户端已构造，不代表远端请求成功。每次工具调用的检索路径、候选、索引代和片段数以 §17.5 的终态为准，不以启动配置或 `outcome=returned` 推断。发布第二代时有「记忆召回索引已切换」，`index_generation=2`。
+- **后台索引进度**：「记忆召回索引状态」记录 `started`、首次 `backlog`、节流后的 `indexing` 和 `caught_up`；失败另在 Warn 记录 `stage`、`cause`，不写原始错误。`source_batch_size_observed` / `vector_batch_size_observed` 是当次查到的待处理批大小（`-1` 表示未查或读取失败），不是全库积压量；累计计数从本次进程的索引器启动时开始。`caught_up` 只表示本轮已启用的待处理列表均成功扫空，不是 embedding 接口健康保证。
 - **会话与时间边界**：004 迁移为 `messages` 增加显式 `session_key`，新消息（包括私聊 bot 回复）按触发会话落库；旧群消息与可确认的私聊入站消息回填。无法可靠归属的旧私聊 `self:` bot 回复保持空 session，不猜测用户且不进入私聊召回；这部分历史无法由现有行恢复归属。摘要事件时间与 `created_at`（摘要生成时间）分开保存；旧摘要事件时间未知。带时间查询只返回事件范围完整落在边界内的内容，对未知时间与跨界摘要标记部分覆盖，不把生成时间冒充对话时间。
-- **工具中间件与输出上限**：集中在 `internal/infra/ai/toolmiddleware`，对普通、流式及增强工具调用统一挂载生命周期日志和输出限额；每个已分发调用按 `tool_call_id` 记录一条终态（Info `returned`、Warn 错误/取消/panic），未知工具由 `UnknownToolsHandler` 记录后仍返回错误。每次工具调用默认最多 2500 字符（配置 `tools.max_output_chars`，硬上限 4000），单轮 Agent 工具结果累计默认 6000 字符（`tools.max_total_output_chars`）。并行调用原子预留预算；不足以容纳提示时跳过可能有副作用的工具，完全放不下提示则终止本轮。JSON 截断保持合法包络。字符预算不是 token 预算，不能单独保证完整 prompt 未超过模型上下文。
+- **工具中间件与输出上限**：集中在 `internal/infra/ai/toolmiddleware`，对普通、流式及增强工具调用统一挂载生命周期日志和输出限额；每个已分发调用按 `tool_call_id` 记录一条终态，级别与召回诊断见 §17.5，未知工具由 `UnknownToolsHandler` 记录后仍返回错误。每次工具调用默认最多 2500 字符（配置 `tools.max_output_chars`，硬上限 4000），单轮 Agent 工具结果累计默认 6000 字符（`tools.max_total_output_chars`）。并行调用原子预留预算；不足以容纳提示时跳过可能有副作用的工具，完全放不下提示则终止本轮。JSON 截断保持合法包络。字符预算不是 token 预算，不能单独保证完整 prompt 未超过模型上下文。
 
 ---
 
@@ -430,11 +435,13 @@ Agent 上下文窗口仅保留消息事件，通知/请求/元事件不污染对
 | admin_user | 管理后端管理员账号（bcrypt 密码散列） |
 | recall_indexed_sources | 召回索引源版本确认，驱动可恢复增量重建 |
 | recall_documents | 由消息/摘要派生的有界检索文档，含 session/source/version/hash/事件时间 |
-| recall_document_messages | 检索文档与原始消息主键、分片位置映射 |
-| recall_fts | SQLite FTS5 trigram 关键词检索虚拟表 |
-| recall_vectors | SQLite BLOB embedding 向量（按模型指纹与维数隔离） |
+| recall_document_messages | 检索文档与原始消息主键、源版本和 Unicode 正文范围；新版块用它核验全部来源并还原证据 |
+| recall_fts / recall_chunk_fts | 两代相互独立的 SQLite FTS5 trigram 索引 |
+| recall_vectors | SQLite BLOB embedding 向量（按文档、模型指纹与维数隔离） |
+| recall_chunk_buckets | 新版会话时间桶、待建版本和已应用版本 |
+| recall_index_state | 当前激活的索引代（持久化原子切换） |
 
-> 说明：当前迁移后共 15 张 SQLite 表/虚拟表（7 张核心业务表 + conversation_summary + admin_user + schema_migrations + 4 张召回派生表 + FTS5 虚拟表）。
+> 说明：当前迁移后共 18 张业务或派生表/虚拟表，不含 FTS 内部表；`recall_valid_documents` 视图统一校验各代文档及其来源。
 > member_profile（个人画像统计）已于 P3-005 移除——成员上下文由 member_facts 承担；人格为 DB 人格模板（见 §7）。
 > plugin_config（插件群配置）已移除——插件配置不落库，由插件自持（见 §8.6）。
 > group_config 为 P5-001 新增（per-group 静态配置，与 bot_state 运行态职责分离），P5-002 扩 10
@@ -741,7 +748,8 @@ Ctrl+C 直接终止进程（防卡死）。
 - **群管理动作**：`GroupManager.Execute` 统一审计（group_id、actor、op、target、结果）；护栏拒绝
   （开关关 / 非管理员 / 时长钳制）Warn。
 - **记忆工具写库**（store_fact / learn_jargon / forget_fact）：成功 Info / 失败 Warn，带会话归属。
-- **AI 工具调用生命周期**：`infra/ai/toolmiddleware` 按每次 endpoint 调用记录 `tool_name`、`tool_call_id`、`outcome`、`latency_ms`，并经 `logger.From(ctx)` 携带 `trace_id`；未知工具名经 `UnknownToolsHandler` 同样记录后维持失败。只记录调用元数据，不记录原始参数/返回正文；`returned` 表示工具端点正常返回，不代表业务操作一定成功。记忆写入与 `GroupManager.Execute` 的动作审计仍记录各自业务细节，不在通用调用行重复记录。
+- **AI 工具调用生命周期**：`infra/ai/toolmiddleware` 按每次 endpoint 调用记录 `tool_name`、`tool_call_id`、`outcome`、`latency_ms`，并经 `logger.From(ctx)` 携带 `trace_id` 与 QQ 消息的 `turn_id`；未知工具名经 `UnknownToolsHandler` 同样记录后维持失败。只记录调用元数据，不记录原始参数/返回正文；`returned` 表示工具端点正常返回，不代表业务操作一定成功。记忆写入与 `GroupManager.Execute` 的动作审计仍记录各自业务细节，不在通用调用行重复记录。
+- **历史召回诊断**：`tool_name=recall_memory` 的同一条终态增加 `recall_mode` 与 `recall_status`。`vector` / `keyword` 表示本次选择的互斥路径，需与状态合读（例如 `vector` + `unavailable` 不代表底层已执行）；`none` 表示未选路径。`hit`/`empty` 表示有/无返回片段，`skipped` 表示工具未执行检索，`unavailable` 表示失败。`keyword_candidates`、`vector_candidates` 是各路候选数，未选路计数为 0；`hits` 是去重后、工具输出截断前的片段数。`partial`、`output_truncated` 和安全的原因码说明结果限制。正常命中或空结果走 Info，召回故障走 Warn，即使 endpoint 的 `outcome=returned`。不记录查询文本、历史原文、向量或供应商响应正文。
 - **绝不入日志**：API key、JWT 密钥、密码、token——只标 `api_key_set: true/false`，只记录环境变量**名**不记录值。
 
 ### 17.6 日志浏览（管理后端）
@@ -758,7 +766,7 @@ Ctrl+C 直接终止进程（防卡死）。
 
 - `logger.Context(ctx, fields...)` 注入带附加字段的派生 logger；`logger.WithLogger(ctx, l)` 注入指定 logger；`logger.From(ctx)` 取出，未注入时**回退全局 logger**（故存量调用无需一次改完，可渐进接入）。
 - 已接入 trace_id 的行（关键路径）：消息入口行与结局行（`logOutcome` 带 ctx）、命令/限流/敏感词拦截、插件回复失败、固定文案发送、群管理动作审计、记忆工具写库、三类模型调用度量（agent/摘要/图片描述）、AI 工具调用生命周期（含未知工具名），admin 审计与登录注册改密。**其余人工 Debug 细节行不带 trace_id**（覆盖范围以本节为准）。
-- 一次会话的全部动态因此可在浏览页按 trace_id 一键串联（入口行 → 结局行 → 模型调用 → 工具调用 → 群管理动作）。
+- 一次会话的全部动态因此可在浏览页按 trace_id 一键串联（入口行 → 结局行 → 模型调用 → 工具调用 → 群管理动作）。接收入站消息时另生成 `turn_id`，同一 `trace_id` 下并发的消息可通过它与模型/工具行精确对账。进入 Agent 的消息在结局行记录 `recall_calls`（已分发召回调用数，含跳过）；`recall_hit_calls`、`recall_empty_calls`、`recall_skipped_calls`、`recall_failed_calls` 分别统计四种业务状态。`recall_fallback_calls` 统计故障降级，可以与前述状态重叠。`recall_calls=0` 表示本轮没调召回，未进入 Agent 的消息不写这组字段。
 
 **读取实现**（`internal/infra/logfile`，纯标准库零依赖）：
 

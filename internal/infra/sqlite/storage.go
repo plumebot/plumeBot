@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	_ "modernc.org/sqlite"
 	_ "modernc.org/sqlite/vec"
@@ -110,24 +109,16 @@ func (s *Storage) migrate(ctx context.Context) error {
 			logger.Error("读取迁移文件失败", logger.S("version", version), logger.Err(err))
 			return fmt.Errorf("读取迁移文件 %s 失败: %w", name, err)
 		}
-		var sb strings.Builder
-		sb.Write(b)
-		sb.WriteString(";")
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			logger.Error("开启迁移事务失败", logger.S("version", version), logger.Err(err))
 			return fmt.Errorf("开启迁移事务 %s 失败: %w", version, err)
 		}
-		for _, stmt := range strings.Split(sb.String(), ";") {
-			stmt = strings.TrimSpace(stmt)
-			if stmt == "" {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				tx.Rollback()
-				logger.Error("执行迁移失败", logger.S("version", version), logger.Err(err))
-				return fmt.Errorf("执行迁移 %s 失败: %w\n%s", version, err, stmt)
-			}
+		// 驱动按 SQLite 语法解析完整脚本，避免把触发器体内的分号误作语句边界。
+		if _, err := tx.ExecContext(ctx, string(b)); err != nil {
+			tx.Rollback()
+			logger.Error("执行迁移失败", logger.S("version", version), logger.Err(err))
+			return fmt.Errorf("执行迁移 %s 失败: %w", version, err)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES (?)`, version); err != nil {
 			tx.Rollback()
