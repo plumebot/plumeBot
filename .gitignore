@@ -35,3 +35,5 @@ reasonix.toml
 /data/
 # 插件目录（运行时；csstats 自持配置含 api_key 等不入库；示例插件已在 git 中跟踪不受影响）
 /plugins/
+#构建目录
+/builds/
