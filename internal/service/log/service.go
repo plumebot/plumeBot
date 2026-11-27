@@ -30,6 +30,15 @@ func New(reader domain.LogReader) *Service {
 // Query 归一查询参数后转调读取实现：
 // limit ≤0 → 200、>1000 → 1000；offset <0 → 0。其余条件原样透传。
 func (s *Service) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, error) {
+	return s.reader.Query(ctx, normalizeQuery(q))
+}
+
+// Fingerprint 归一查询参数后计算轻量指纹，与 Query 保持一致的参数语义。
+func (s *Service) Fingerprint(ctx context.Context, q entity.LogQuery) (string, error) {
+	return s.reader.Fingerprint(ctx, normalizeQuery(q))
+}
+
+func normalizeQuery(q entity.LogQuery) entity.LogQuery {
 	if q.Limit <= 0 {
 		q.Limit = defaultLimit
 	}
@@ -39,5 +48,5 @@ func (s *Service) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage,
 	if q.Offset < 0 {
 		q.Offset = 0
 	}
-	return s.reader.Query(ctx, q)
+	return q
 }

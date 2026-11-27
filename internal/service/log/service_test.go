@@ -17,6 +17,11 @@ func (f *fakeReader) Query(_ context.Context, q entity.LogQuery) (entity.LogPage
 	return entity.LogPage{Items: []entity.LogEntry{{Message: "样本"}}}, nil
 }
 
+func (f *fakeReader) Fingerprint(_ context.Context, q entity.LogQuery) (string, error) {
+	f.got = q
+	return "fp-sample", nil
+}
+
 // TestQueryNormalizesLimitAndOffset 验证 limit 缺省/上限与 offset 负数归一后透传给 reader。
 func TestQueryNormalizesLimitAndOffset(t *testing.T) {
 	cases := []struct {
@@ -55,5 +60,17 @@ func TestQueryPassesThroughFilters(t *testing.T) {
 	}
 	if len(f.got.Levels) != 1 || f.got.Levels[0] != entity.LogLevelWarn || f.got.TraceID != "group:100" {
 		t.Fatalf("筛选条件未透传：%+v", f.got)
+	}
+}
+
+// TestFingerprintNormalizesLimitAndOffset 验证 Fingerprint 与 Query 共用同一套参数归一规则。
+func TestFingerprintNormalizesLimitAndOffset(t *testing.T) {
+	f := &fakeReader{}
+	fp, err := New(f).Fingerprint(context.Background(), entity.LogQuery{Limit: 9999, Offset: -5})
+	if err != nil || fp != "fp-sample" {
+		t.Fatalf("Fingerprint 返回异常：fp=%q err=%v", fp, err)
+	}
+	if f.got.Limit != maxLimit || f.got.Offset != 0 {
+		t.Fatalf("Fingerprint 归一后 limit/offset = %d/%d，期望 %d/0", f.got.Limit, f.got.Offset, maxLimit)
 	}
 }

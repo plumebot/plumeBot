@@ -3,7 +3,7 @@ package entity
 import "time"
 
 // LogLevel 是日志等级枚举（架构 §17.3）。取值与 zap JSON 的 level 字段一致，
-// 也是前端日志浏览的等级筛选键（fatal 在查询侧并入 error，见 LogQuery）。
+// 也是前端日志浏览的等级筛选键。
 type LogLevel string
 
 const (
@@ -11,11 +11,12 @@ const (
 	LogLevelInfo  LogLevel = "info"
 	LogLevelWarn  LogLevel = "warn"
 	LogLevelError LogLevel = "error"
+	LogLevelFatal LogLevel = "fatal"
 )
 
 // LogQuery 是日志浏览页的查询条件（架构 §17.6）。零值字段表示不过滤。
 type LogQuery struct {
-	Levels  []LogLevel // 空 = 全部级别（LogLevelError 语义含 fatal，映射在 infra 实现内）
+	Levels  []LogLevel // 空 = 全部级别
 	TraceID string     // 空 = 不过滤（管理端=IP，QQ 会话=group:/private: 前缀键）
 	Begin   *time.Time // 空 = 不限起点
 	End     *time.Time // 空 = 不限终点

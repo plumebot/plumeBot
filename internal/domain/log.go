@@ -11,4 +11,6 @@ import (
 // 由 infra 实现；gin.log（文本格式）不在其语义范围内。
 type LogReader interface {
 	Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, error)
+	// Fingerprint 基于查询条件与匹配日志文件元数据计算轻量内容指纹，供 HTTP ETag 协商缓存。
+	Fingerprint(ctx context.Context, q entity.LogQuery) (string, error)
 }

@@ -46,12 +46,14 @@
   .lv-chip.on[data-lv="info"] { background: #4b6eaf; border-color: #4b6eaf; }
   .lv-chip.on[data-lv="warn"] { background: #d68a1e; border-color: #d68a1e; }
   .lv-chip.on[data-lv="error"] { background: #c25050; border-color: #c25050; }
+  .lv-chip.on[data-lv="fatal"] { background: #8c1d40; border-color: #8c1d40; }
   .lv-chip.on[data-lv="debug"] { background: #7d8694; border-color: #7d8694; }
   #log-list { margin-top: 10px; font-size: 12px; }
   .log-row { padding: 6px 8px; border-bottom: 1px solid #eceef1; border-left: 3px solid transparent; cursor: pointer; }
   .log-row.lv-info { border-left-color: #4b6eaf; }
   .log-row.lv-warn { border-left-color: #d68a1e; }
-  .log-row.lv-error, .log-row.lv-fatal { border-left-color: #c25050; }
+  .log-row.lv-error { border-left-color: #c25050; }
+  .log-row.lv-fatal { border-left-color: #8c1d40; }
   .log-row.lv-debug { border-left-color: #7d8694; }
   .log-row:hover { background: #f7f8fa; }
   .log-ts { color: #9aa3ad; font-family: Consolas, monospace; margin-right: 8px; }
@@ -59,7 +61,8 @@
                margin-right: 8px; font-size: 11px; padding: 1px 0; }
   .log-badge.lv-info { background: #4b6eaf; }
   .log-badge.lv-warn { background: #d68a1e; }
-  .log-badge.lv-error, .log-badge.lv-fatal { background: #c25050; }
+  .log-badge.lv-error { background: #c25050; }
+  .log-badge.lv-fatal { background: #8c1d40; }
   .log-badge.lv-debug { background: #7d8694; }
   .log-fields { display: none; margin: 6px 0 2px 62px; color: #667; font-family: Consolas, monospace; word-break: break-all; }
   .log-row.open .log-fields { display: block; }
@@ -307,6 +310,7 @@
         <span class="lv-chip" data-lv="info" onclick="toggleLogLevel('info')">info</span>
         <span class="lv-chip" data-lv="warn" onclick="toggleLogLevel('warn')">warn</span>
         <span class="lv-chip" data-lv="error" onclick="toggleLogLevel('error')">error</span>
+        <span class="lv-chip" data-lv="fatal" onclick="toggleLogLevel('fatal')">fatal</span>
         <span class="lv-chip" data-lv="debug" onclick="toggleLogLevel('debug')">debug</span>
       </div>
       <div class="row">
@@ -367,14 +371,17 @@ function busy(delta) {
 }
 
 async function api(path, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase();
   const headers = { 'Content-Type': 'application/json' };
   const token = localStorage.getItem('plumebot_admin_token');
   if (token) headers['Authorization'] = 'Bearer ' + token;
   busy(1);
   try {
     const res = await fetch('/api/v1' + path, {
-      method: opts.method || 'GET',
+      method,
       headers,
+      cache: opts.cache || (method === 'GET' ? 'no-cache' : 'no-store'),
+      signal: opts.signal,
       body: opts.body != null ? JSON.stringify(opts.body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
@@ -389,6 +396,7 @@ async function api(path, opts = {}) {
 // ── 认证 ──
 function showAuth() {
   localStorage.removeItem('plumebot_admin_token');
+  resetLogState();
   $('app-bar').classList.add('hidden'); $('app-view').classList.add('hidden');
   $('auth-view').classList.remove('hidden');
   flashAuth(''); checkAuthStatus();
@@ -678,9 +686,31 @@ async function loadState() {
 // 打爆后端；trace_id/时间范围为「待应用条件」，点「刷新」才按当前开启等级统一重查。
 // 展示分页（每页 LOG_PAGE_SIZE 条）：翻页只是在缓存上切片重渲染，**不发请求**；
 // 需要更早历史时点「加载更早」按 offset 追加一页数据（后端分页见 §17.6 接口契约）。
-const LOG_LEVELS = ['info', 'warn', 'error', 'debug']; // 展示顺序 = 默认开启顺序
-const LOG_PAGE_SIZE = 50;                              // 单页条数
-const logState = { on: new Set(['info', 'warn', 'error']), cache: {}, more: {}, page: 1 };
+const LOG_LEVELS = ['info', 'warn', 'error', 'fatal', 'debug']; // 展示顺序 = 默认开启顺序
+const LOG_PAGE_SIZE = 50;                                       // 单页条数
+const LOG_HINT_DEFAULT = '开关只切换显示，点「刷新」才重新查询';
+const logState = {
+  on: new Set(['info', 'warn', 'error', 'fatal']),
+  cache: {},
+  more: {},
+  page: 1,
+  query: { range: {}, trace: '' },
+  loadingMore: false,
+};
+let logReqSeq = 0;
+let logAbort = null;
+let logMoreAbort = null;
+
+function resetLogState() {
+  logReqSeq++;
+  if (logAbort) { logAbort.abort(); logAbort = null; }
+  if (logMoreAbort) { logMoreAbort.abort(); logMoreAbort = null; }
+  logState.cache = {};
+  logState.more = {};
+  logState.page = 1;
+  logState.query = { range: {}, trace: '' };
+  logState.loadingMore = false;
+}
 
 function toggleLogLevel(lv) {
   if (logState.on.has(lv)) logState.on.delete(lv); else logState.on.add(lv);
@@ -696,40 +726,91 @@ function logRange() {
   return { begin: new Date(now.getTime() - (v === '15m' ? 15 : 60) * 60000).toISOString() };
 }
 async function refreshLogs() {
+  const seq = ++logReqSeq;
+  if (logAbort) { logAbort.abort(); logAbort = null; }
+  if (logMoreAbort) { logMoreAbort.abort(); logMoreAbort = null; }
+  logState.loadingMore = false;
+
+  const ctrl = new AbortController();
+  logAbort = ctrl;
+
   const levels = LOG_LEVELS.filter(l => logState.on.has(l));
-  logState.cache = {}; logState.more = {}; logState.page = 1;
-  if (!levels.length) { renderLogs(); return; }
-  const range = logRange(), trace = $('log-trace').value.trim();
+  const query = { range: logRange(), trace: $('log-trace').value.trim() };
+  if (!levels.length) {
+    logState.cache = {}; logState.more = {}; logState.page = 1; logState.query = query;
+    $('log-hint').textContent = LOG_HINT_DEFAULT;
+    renderLogs();
+    return;
+  }
+  const nextCache = {}, nextMore = {};
   try {
     await Promise.all(levels.map(async lv => {
-      const d = await fetchLogs(lv, range, trace, 0);
-      logState.cache[lv] = d.items || [];
-      logState.more[lv] = !!d.has_more;
+      const d = await fetchLogs(lv, query.range, query.trace, 0, ctrl.signal);
+      nextCache[lv] = d.items || [];
+      nextMore[lv] = !!d.has_more;
     }));
+    if (seq !== logReqSeq) return;
+    logState.cache = nextCache;
+    logState.more = nextMore;
+    logState.query = query;
+    logState.page = 1;
+    $('log-hint').textContent = LOG_HINT_DEFAULT;
     renderLogs();
     flash('日志已刷新：' + levels.join('/'), true);
-  } catch (e) { flash(e.message); }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== logReqSeq) return;
+    $('log-hint').textContent = '刷新失败：' + e.message + '（当前仍显示上次缓存）';
+    flash('日志刷新失败：' + e.message);
+  } finally {
+    if (logAbort === ctrl) logAbort = null;
+  }
 }
-// loadMoreLogs 为每个仍有更多历史的等级追加一页（offset = 已缓存条数）。
+// loadMoreLogs 为每个仍有更多历史的等级追加一页（offset = 已缓存条数），复用上次刷新快照并防重入。
 async function loadMoreLogs() {
+  if (logState.loadingMore) return;
+  const seq = logReqSeq;
   const levels = LOG_LEVELS.filter(l => logState.on.has(l) && logState.more[l]);
   if (!levels.length) return flash('没有更早的日志了');
-  const range = logRange(), trace = $('log-trace').value.trim();
+
+  const ctrl = new AbortController();
+  logMoreAbort = ctrl;
+  logState.loadingMore = true;
+  renderLogs();
+
+  const { range, trace } = logState.query;
+  const appended = {}, nextMore = {};
   try {
+    await Promise.all(levels.map(async lv => {
+      const d = await fetchLogs(lv, range, trace, (logState.cache[lv] || []).length, ctrl.signal);
+      appended[lv] = d.items || [];
+      nextMore[lv] = !!d.has_more;
+    }));
+    if (seq !== logReqSeq) return;
     for (const lv of levels) {
-      const d = await fetchLogs(lv, range, trace, (logState.cache[lv] || []).length);
-      logState.cache[lv] = (logState.cache[lv] || []).concat(d.items || []);
-      logState.more[lv] = !!d.has_more;
+      logState.cache[lv] = (logState.cache[lv] || []).concat(appended[lv]);
+      logState.more[lv] = nextMore[lv];
     }
-    renderLogs();
+    $('log-hint').textContent = LOG_HINT_DEFAULT;
     flash('已加载更早的日志', true);
-  } catch (e) { flash(e.message); }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== logReqSeq) return;
+    $('log-hint').textContent = '加载更早失败：' + e.message;
+    flash(e.message);
+  } finally {
+    if (logMoreAbort === ctrl) {
+      logMoreAbort = null;
+      logState.loadingMore = false;
+      renderLogs();
+    }
+  }
 }
-function fetchLogs(lv, range, trace, offset) {
+function fetchLogs(lv, range, trace, offset, signal) {
   const p = new URLSearchParams({ levels: lv, limit: '200', offset: String(offset) });
   if (range.begin) p.set('begin', range.begin);
   if (trace) p.set('trace_id', trace);
-  return api('/logs?' + p.toString());
+  return api('/logs?' + p.toString(), { signal });
 }
 function clearLogFilters() {
   $('log-trace').value = ''; $('log-range').value = 'all';
@@ -770,8 +851,8 @@ function renderLogs() {
   const lastPage = logState.page >= pages;
   const more = LOG_LEVELS.some(l => logState.on.has(l) && logState.more[l]);
   $('log-more').style.display = lastPage ? 'inline-block' : 'none';
-  $('log-more').disabled = !more;
-  $('log-more').textContent = more ? '加载更早' : '已到最早';
+  $('log-more').disabled = logState.loadingMore || !more;
+  $('log-more').textContent = logState.loadingMore ? '加载中...' : (more ? '加载更早' : '已到最早');
 }
 function logPage(delta) {
   logState.page += delta;

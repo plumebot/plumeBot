@@ -772,20 +772,24 @@ Ctrl+C 直接终止进程（防卡死）。
 
 - 目录经构造函数注入（`logfile.New(dir)`，main 传 `logger.Dir()`）；只匹配 `<level>.log` 与
   lumberjack 备份名 `<level>-<时间戳>.log`，**`gin.log`（文本格式）不纳入浏览**。
-- 策略：按文件 mtime 降序扫描 → 文件内从末行向前 → 行 `ts < begin` 停止读该文件 → 收集
-  `offset+limit+1` 条即止 → 按 ts 稳定排序切页（不依赖文件系统时间戳精度）。单文件 ≤10MB。
+- 策略：按文件 `(mtime 降序, 活跃文件优先, 文件名降序)` 扫描 → 文件内尾部逆向分块读取（64KB/块）
+  → 行 `ts < begin` 停止读该文件 → 收集 `offset+limit+1` 条即止 → 按 ts 稳定排序切页
+  （不依赖文件系统时间戳精度）。单文件 ≤10MB，单行超 1MB 仅跳过该行本身而不跳过整文件。
 - 损坏/非 JSON 行静默跳过；目录不存在返回空页（首次运行不报错）。
 
 **接口契约**（`GET /api/v1/logs`，已鉴权 + 每 IP 限流）：
 
 | 参数 | 说明 |
 |---|---|
-| `levels` | csv：`info,warn,error,debug`；缺省 = 全部；**`error` 语义含 `fatal.log`**（fatal 并入错误展示） |
+| `levels` | csv：`info,warn,error,fatal,debug`；缺省 = 全部；`error` 与 `fatal` 各自独立检索 |
 | `trace_id` | 精确匹配 |
 | `begin` / `end` | RFC3339，可缺省 |
 | `limit` / `offset` | 缺省 200 / 上限 1000，offset ≥ 0 |
 
 - 返回：`{code:0, data:{items:[{ts,level,message,trace_id,fields}], has_more}}`（items 最新在前）。
+- 缓存策略：`GET /api/v1/logs` 基于匹配文件元数据与规范化查询参数生成轻量 `ETag`（不读文件内容），
+  返回 `Cache-Control: private, no-cache`、`Vary: Authorization`，命中 `If-None-Match` 返回 `304 Not Modified`；
+  其余 `/api/v1/*` 接口默认 `Cache-Control: no-store`。
 - 参数非法一律 400（不静默忽略，避免前端以为筛选生效却看到全量）。
 - 分层：`domain.LogReader`（接口，domain 层只放接口）← `infra/logfile`（实现）；查询条件与结果类型
   `entity.LogQuery`/`LogEntry`/`LogPage` 归 entity（**纯结构不带 json tag**，json 出参形态在
@@ -794,6 +798,6 @@ Ctrl+C 直接终止进程（防卡死）。
 - 全接口限流：`verifyAuth` 之后统一挂 `apiLimiter`（10/s、burst 30），注册/登录沿用更紧的
   `authLimiter`（2/s、burst 10）。
 
-**前端交互**（`static/index.html` 日志 tab）：四个等级开关**只切换渲染**（各等级结果前端缓存，
+**前端交互**（`static/index.html` 日志 tab）：五个等级开关**只切换渲染**（各等级结果前端缓存，
 不发请求），trace_id/时间范围为「待应用条件」，「刷新」才按当前开启等级统一重查，逐等级「加载更多」
 按 offset 追加——避免开关抖动打爆后端（日志读取为多文件扫描，代价高于普通配置读写）。

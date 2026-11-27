@@ -75,6 +75,15 @@ const (
 	apiBurst     = 30 // 突发容量 30
 )
 
+// noStoreCache 为动态管理接口设置默认禁止缓存头，避免浏览器或代理复用过期响应；
+// 支持条件缓存的端点（如 GET /logs）可在 handler 内覆盖为 private, no-cache + ETag。
+func noStoreCache() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Next()
+	}
+}
+
 // ipLimiter 按客户端 IP 维度的令牌桶（golang.org/x/time/rate）。
 type ipLimiter struct {
 	mu       sync.Mutex

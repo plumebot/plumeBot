@@ -130,7 +130,7 @@ Validation: `user_id`, `fact` non-empty; `fact` length cap (≤ 500).
 |--------|------|-------|
 | GET | `/api/v1/logs` | paged search `{items:[{ts,level,message,trace_id,fields}], has_more}` |
 
-Params: `levels` (csv: info,warn,error,debug; all by default; `error` also includes fatal), `trace_id` (exact match), `begin`/`end` (RFC3339), `limit`/`offset` (default 200/0, cap 1000). Invalid params always return 400.
+Params: `levels` (csv: info,warn,error,fatal,debug; all by default; `error` and `fatal` are queried independently), `trace_id` (exact match), `begin`/`end` (RFC3339), `limit`/`offset` (default 200/0, cap 1000). Invalid params always return 400.
 
 ## 5. How changes take effect (please read)
 

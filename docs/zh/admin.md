@@ -130,7 +130,7 @@ POST / DELETE / confirm 的请求体均为 `{"jargon": "..."}`。
 |------|------|------|
 | GET | `/api/v1/logs` | 分页检索 `{items:[{ts,level,message,trace_id,fields}], has_more}` |
 
-参数：`levels`（csv：info,warn,error,debug；缺省全部；`error` 语义含 fatal）、`trace_id`（精确匹配）、`begin`/`end`（RFC3339）、`limit`/`offset`（缺省 200/0，上限 1000）。参数非法一律 400。
+参数：`levels`（csv：info,warn,error,fatal,debug；缺省全部；`error` 与 `fatal` 独立筛选）、`trace_id`（精确匹配）、`begin`/`end`（RFC3339）、`limit`/`offset`（缺省 200/0，上限 1000）。参数非法一律 400。
 
 ## 5. 数据生效语义（务必理解）
 

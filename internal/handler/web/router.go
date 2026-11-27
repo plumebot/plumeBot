@@ -48,6 +48,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, mgr *jwt.Manager) *gin.
 	homeHTML, err := staticFS.ReadFile("static/index.html")
 	if err == nil {
 		r.GET("/", func(c *gin.Context) {
+			c.Header("Cache-Control", "no-cache")
 			c.Data(http.StatusOK, "text/html; charset=utf-8", homeHTML)
 		})
 	}
@@ -58,7 +59,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, mgr *jwt.Manager) *gin.
 	// API：各职责域 handler 挂载自己的路由。
 	// 每 IP 限流挂在**整个 /api/v1 组**（含 auth 域自建的已鉴权子组，避免漏挂）：
 	// register/login 另叠加更紧的 authLimiter（2/s、burst 10），有效速率取两者中更紧者。
-	api := r.Group("/api/v1", newAPILimiter().middleware())
+	api := r.Group("/api/v1", noStoreCache(), newAPILimiter().middleware())
 	newAuthHandler(svc).RegisterRoutes(api, mgr)
 
 	authed := api.Group("", verifyAuth(mgr))

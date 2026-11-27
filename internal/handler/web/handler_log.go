@@ -32,12 +32,13 @@ func (h *LogHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/logs", h.list)
 }
 
-// logLevelParams 是 levels 参数允许的取值（error 语义含 fatal，映射在 infra 实现内）。
+// logLevelParams 是 levels 参数允许的取值。
 var logLevelParams = map[string]entity.LogLevel{
 	string(entity.LogLevelDebug): entity.LogLevelDebug,
 	string(entity.LogLevelInfo):  entity.LogLevelInfo,
 	string(entity.LogLevelWarn):  entity.LogLevelWarn,
 	string(entity.LogLevelError): entity.LogLevelError,
+	string(entity.LogLevelFatal): entity.LogLevelFatal,
 }
 
 // list 查询日志：levels（csv，缺省=全部）、trace_id、begin/end（RFC3339）、limit、offset。
@@ -48,12 +49,48 @@ func (h *LogHandler) list(c *gin.Context) {
 		fail(c, http.StatusBadRequest, response.CodeBadRequest, err.Error())
 		return
 	}
+	fp, err := h.svc.Fingerprint(c.Request.Context(), q)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+	etag := `W/"` + fp + `"`
+	if etagMatches(c.Request.Header.Values("If-None-Match"), etag) {
+		setLogCacheHeaders(c, etag)
+		c.Status(http.StatusNotModified)
+		return
+	}
+
 	page, err := h.svc.Query(c.Request.Context(), q)
 	if err != nil {
 		handleError(c, err)
 		return
 	}
+	setLogCacheHeaders(c, etag)
 	ok(c, response.LogPage{Items: toLogEntryDTOs(page.Items), HasMore: page.HasMore})
+}
+
+func setLogCacheHeaders(c *gin.Context, etag string) {
+	c.Header("Cache-Control", "private, no-cache")
+	c.Header("Vary", "Authorization")
+	c.Header("ETag", etag)
+}
+
+// etagMatches 按 RFC 9110 §13.1.2 弱比较判断多行 If-None-Match 是否命中目标 ETag。
+func etagMatches(headers []string, target string) bool {
+	targetOpaque := strings.TrimPrefix(target, "W/")
+	for _, header := range headers {
+		for _, part := range strings.Split(header, ",") {
+			tag := strings.TrimSpace(part)
+			if tag == "" {
+				continue
+			}
+			if tag == "*" || strings.TrimPrefix(tag, "W/") == targetOpaque {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // toLogEntryDTOs 把 entity.LogEntry 映射为出参 dto（json 形态归 dto 层，见 response.LogEntry）。
@@ -79,7 +116,7 @@ func parseLogQuery(c *gin.Context) (entity.LogQuery, error) {
 			}
 			lv, ok := logLevelParams[s]
 			if !ok {
-				return q, &paramError{"levels 取值非法（可选 debug/info/warn/error）：" + s}
+				return q, &paramError{"levels 取值非法（可选 debug/info/warn/error/fatal）：" + s}
 			}
 			q.Levels = append(q.Levels, lv)
 		}

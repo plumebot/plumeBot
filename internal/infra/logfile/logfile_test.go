@@ -3,8 +3,10 @@ package logfile
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,7 +73,9 @@ func newReader(t *testing.T) *Reader {
 
 func query(t *testing.T, r *Reader, q entity.LogQuery) entity.LogPage {
 	t.Helper()
-	q.Limit = 100
+	if q.Limit == 0 {
+		q.Limit = 100
+	}
 	page, err := r.Query(context.Background(), q)
 	if err != nil {
 		t.Fatalf("Query 失败: %v", err)
@@ -102,15 +106,18 @@ func TestQueryAllLevelsNewestFirst(t *testing.T) {
 	}
 }
 
-// TestQueryErrorIncludesFatal 验证 error 语义覆盖 fatal.log。
-func TestQueryErrorIncludesFatal(t *testing.T) {
-	page := query(t, newReader(t), entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelError}})
+// TestQueryErrorAndFatalSeparate 验证 error 与 fatal 各自独立检索，互不混入。
+func TestQueryErrorAndFatalSeparate(t *testing.T) {
+	r := newReader(t)
 
-	if len(page.Items) != 2 {
-		t.Fatalf("error 语义应含 error+fatal 共 2 条，实际 %d", len(page.Items))
+	errPage := query(t, r, entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelError}})
+	if len(errPage.Items) != 1 || errPage.Items[0].Level != "error" || errPage.Items[0].Message != "故障" {
+		t.Fatalf("levels=error 应仅返回 error.log 1 条，实际 %+v", errPage.Items)
 	}
-	if page.Items[0].Level != "fatal" || page.Items[1].Level != "error" {
-		t.Fatalf("error+fatal 排序不符：%+v", page.Items)
+
+	fatalPage := query(t, r, entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelFatal}})
+	if len(fatalPage.Items) != 1 || fatalPage.Items[0].Level != "fatal" || fatalPage.Items[0].Message != "启动失败" {
+		t.Fatalf("levels=fatal 应仅返回 fatal.log 1 条，实际 %+v", fatalPage.Items)
 	}
 }
 
@@ -218,5 +225,132 @@ func TestHasLevelPrefix(t *testing.T) {
 		if got := hasLevelPrefix(name, prefixes); got != want {
 			t.Fatalf("hasLevelPrefix(%q) = %v，期望 %v", name, got, want)
 		}
+	}
+}
+
+// TestQuerySkipsOversizedLineWithoutSkippingFile 验证单行超 1MB（含位于文件首行与中间行）仅跳过该行本身，其余正常日志仍可读。
+func TestQuerySkipsOversizedLineWithoutSkippingFile(t *testing.T) {
+	dir := t.TempDir()
+	oversized := func(ts time.Time) string {
+		return fmt.Sprintf(`{"ts":%v,"level":"info","msg":"%s"}`,
+			float64(ts.UnixNano())/1e9, strings.Repeat("a", maxLineBytes+1024))
+	}
+	writeRaw(t, dir, "info.log", oversized(base)) // 位于文件首行（无前导 \n）
+	writeLog(t, dir, "info.log", base.Add(1*time.Minute), "info", "超长行之前", nil)
+	writeRaw(t, dir, "info.log", oversized(base.Add(2*time.Minute))) // 位于文件中间
+	writeLog(t, dir, "info.log", base.Add(3*time.Minute), "info", "超长行之后", nil)
+
+	page := query(t, New(dir), entity.LogQuery{})
+	if len(page.Items) != 2 {
+		t.Fatalf("期望 2 条正常日志，实际 %d: %+v", len(page.Items), page.Items)
+	}
+	if page.Items[0].Message != "超长行之后" || page.Items[1].Message != "超长行之前" {
+		t.Fatalf("顺序或内容不符：%+v", page.Items)
+	}
+}
+
+// TestQueryReverseChunkAcrossBoundaries 验证跨多个 64KB 块的尾部逆向读取、分页与 Begin 提前截断。
+func TestQueryReverseChunkAcrossBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	pad := strings.Repeat("x", 1024)
+	const total = 160 // ~165KB，跨 3 个 64KB 块
+	for i := 0; i < total; i++ {
+		writeLog(t, dir, "info.log", base.Add(time.Duration(i)*time.Second), "info",
+			fmt.Sprintf("msg-%03d", i), map[string]any{"pad": pad})
+	}
+
+	r := New(dir)
+	p1, err := r.Query(context.Background(), entity.LogQuery{Limit: 30, Offset: 0})
+	if err != nil {
+		t.Fatalf("Query 失败: %v", err)
+	}
+	if len(p1.Items) != 30 || !p1.HasMore || p1.Items[0].Message != "msg-159" || p1.Items[29].Message != "msg-130" {
+		t.Fatalf("首页分页不符：len=%d hasMore=%v first=%v last=%v",
+			len(p1.Items), p1.HasMore, p1.Items[0].Message, p1.Items[len(p1.Items)-1].Message)
+	}
+
+	begin := base.Add(140 * time.Second)
+	p2 := query(t, r, entity.LogQuery{Begin: &begin})
+	if len(p2.Items) != 20 || p2.Items[0].Message != "msg-159" || p2.Items[19].Message != "msg-140" {
+		t.Fatalf("Begin 截断结果不符：len=%d first=%v", len(p2.Items), p2.Items[0].Message)
+	}
+}
+
+// TestQueryPrioritizesActiveFileOnSameModTime 验证活跃文件与备份同 mtime 时，优先读取活跃文件。
+func TestQueryPrioritizesActiveFileOnSameModTime(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 205; i++ {
+		writeLog(t, dir, "info-2026-09-21T10-00-00.000.log", base.Add(time.Duration(i)*time.Second),
+			"info", fmt.Sprintf("backup-%03d", i), nil)
+	}
+	writeLog(t, dir, "info.log", base.Add(300*time.Second), "info", "active-latest", nil)
+
+	same := base.Add(500 * time.Second)
+	for _, name := range []string{"info-2026-09-21T10-00-00.000.log", "info.log"} {
+		if err := os.Chtimes(filepath.Join(dir, name), same, same); err != nil {
+			t.Fatalf("Chtimes 失败: %v", err)
+		}
+	}
+
+	page := query(t, New(dir), entity.LogQuery{Limit: 10})
+	if len(page.Items) == 0 || page.Items[0].Message != "active-latest" {
+		t.Fatalf("同 mtime 下首条应来自活跃文件，实际 %+v", page.Items)
+	}
+}
+
+// TestFingerprintChangesOnAppendAndQuery 验证指纹幂等、追加写后变化、无关文件不变及缺失目录稳定返回。
+func TestFingerprintChangesOnAppendAndQuery(t *testing.T) {
+	missing := New(filepath.Join(t.TempDir(), "missing"))
+	fpMissing1, err := missing.Fingerprint(context.Background(), entity.LogQuery{})
+	if err != nil || fpMissing1 == "" {
+		t.Fatalf("缺失目录应返回稳定非空指纹，实际 %q err=%v", fpMissing1, err)
+	}
+	fpMissing2, err := missing.Fingerprint(context.Background(), entity.LogQuery{})
+	if err != nil || fpMissing1 != fpMissing2 {
+		t.Fatalf("缺失目录两次指纹应一致：%q vs %q", fpMissing1, fpMissing2)
+	}
+
+	dir := t.TempDir()
+	writeLog(t, dir, "info.log", base, "info", "初始", nil)
+	r := New(dir)
+
+	fp1, err := r.Fingerprint(context.Background(), entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelInfo}})
+	if err != nil {
+		t.Fatalf("Fingerprint 失败: %v", err)
+	}
+	fp1Dup, err := r.Fingerprint(context.Background(), entity.LogQuery{
+		Levels: []entity.LogLevel{entity.LogLevelInfo, entity.LogLevelInfo},
+		Limit:  defaultLimit,
+	})
+	if err != nil || fp1 != fp1Dup {
+		t.Fatalf("规范化等价查询应命中同一指纹：%q vs %q (err=%v)", fp1, fp1Dup, err)
+	}
+
+	// 写入无关文件（gin.log）不影响日志指纹。
+	writeRaw(t, dir, "gin.log", "[GIN] 200")
+	fpAfterGin, _ := r.Fingerprint(context.Background(), entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelInfo}})
+	if fpAfterGin != fp1 {
+		t.Fatalf("gin.log 不应影响指纹：%q vs %q", fpAfterGin, fp1)
+	}
+
+	// 追加目标级别新日志，指纹必须变化。
+	writeLog(t, dir, "info.log", base.Add(time.Minute), "info", "新增", nil)
+	fpAfterAppend, _ := r.Fingerprint(context.Background(), entity.LogQuery{Levels: []entity.LogLevel{entity.LogLevelInfo}})
+	if fpAfterAppend == fp1 {
+		t.Fatalf("追加日志后指纹应变化，仍为 %q", fpAfterAppend)
+	}
+}
+
+// TestQueryAndFingerprintRespectContextCancel 验证已取消的 ctx 会立即中止 Query 与 Fingerprint。
+func TestQueryAndFingerprintRespectContextCancel(t *testing.T) {
+	r := newReader(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := r.Query(ctx, entity.LogQuery{}); err != context.Canceled {
+		t.Fatalf("Query 应返回 context.Canceled，实际 %v", err)
+	}
+	if _, err := r.Fingerprint(ctx, entity.LogQuery{}); err != context.Canceled {
+		t.Fatalf("Fingerprint 应返回 context.Canceled，实际 %v", err)
 	}
 }

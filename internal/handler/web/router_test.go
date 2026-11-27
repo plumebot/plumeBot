@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +42,21 @@ func newTestRouter(t *testing.T) (*gin.Engine, *jwt.Manager) {
 // 故预置即在 /window 的 summaries 中可见（顺带覆盖回灌路径）。
 func newTestRouterWithWindow(t *testing.T, win *memory.Window, seedSummaries ...entity.Summary) (*gin.Engine, *jwt.Manager) {
 	t.Helper()
+	logDir := t.TempDir()
+	writeTestLogs(t, logDir)
+	return newTestRouterWithWindowAndLogDir(t, win, logDir, seedSummaries...)
+}
+
+func newTestRouterWithLogDir(t *testing.T) (*gin.Engine, *jwt.Manager, string) {
+	t.Helper()
+	logDir := t.TempDir()
+	writeTestLogs(t, logDir)
+	r, mgr := newTestRouterWithWindowAndLogDir(t, memory.NewWindow(), logDir)
+	return r, mgr, logDir
+}
+
+func newTestRouterWithWindowAndLogDir(t *testing.T, win *memory.Window, logDir string, seedSummaries ...entity.Summary) (*gin.Engine, *jwt.Manager) {
+	t.Helper()
 	store, err := sqlite.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
@@ -56,8 +72,6 @@ func newTestRouterWithWindow(t *testing.T, win *memory.Window, seedSummaries ...
 	memSvc := memory.NewMemoryService(win, store, nil, memory.BuilderConfig{})
 	svc := admin.NewService(store, memSvc, mgr)
 
-	logDir := t.TempDir()
-	writeTestLogs(t, logDir)
 	return NewRouter(svc, logsvc.New(logfile.New(logDir)), mgr), mgr
 }
 
@@ -508,11 +522,15 @@ func TestLogEndpoint(t *testing.T) {
 		t.Fatalf("最新一条应为 error「启动失败」, 实际 %v", first)
 	}
 
-	// 按 level 过滤（error 语义含 fatal，infra 侧映射）。
+	// 按 level 过滤：info 与 fatal 各自独立。
 	_, env = doJSON(t, r, http.MethodGet, "/api/v1/logs?levels=info", token, nil)
 	items = env["data"].(map[string]any)["items"].([]any)
 	if len(items) != 2 {
 		t.Fatalf("levels=info 应 2 条, 实际 %d", len(items))
+	}
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/logs?levels=fatal", token, nil)
+	if status != http.StatusOK || len(env["data"].(map[string]any)["items"].([]any)) != 0 {
+		t.Fatalf("无 fatal.log 时 levels=fatal 应 200 空列表, 实际 %d %v", status, env)
 	}
 
 	// 按 trace_id 过滤：命中同会话的两条（入口行 + 结局行）。
@@ -533,12 +551,179 @@ func TestLogEndpoint(t *testing.T) {
 	}
 
 	// 非法参数 → 400（不静默忽略，避免筛选未生效却看到全量）。
-	for _, q := range []string{"levels=fatal", "begin=2026-09-21", "limit=-1", "offset=abc",
+	for _, q := range []string{"levels=unknown", "begin=2026-09-21", "limit=-1", "offset=abc",
 		"begin=2026-09-22T00:00:00Z&end=2026-09-21T00:00:00Z"} {
 		status, env := doJSON(t, r, http.MethodGet, "/api/v1/logs?"+q, token, nil)
 		if status != http.StatusBadRequest || env["code"] != float64(response.CodeBadRequest) {
 			t.Fatalf("非法参数 %q 应 400/4000, 实际 %d %v", q, status, env)
 		}
+	}
+}
+
+// TestLogEndpointErrorAndFatalSeparate 验证 HTTP 接口中 error 与 fatal 严格隔离。
+func TestLogEndpointErrorAndFatalSeparate(t *testing.T) {
+	r, _, logDir := newTestRouterWithLogDir(t)
+	token := registerAndLogin(t, r)
+
+	line, _ := json.Marshal(map[string]any{"ts": testLogTS + 5, "level": "fatal", "msg": "致命崩溃"})
+	if err := os.WriteFile(filepath.Join(logDir, "fatal.log"), append(line, '\n'), 0o600); err != nil {
+		t.Fatalf("写入 fatal.log 失败: %v", err)
+	}
+
+	_, env := doJSON(t, r, http.MethodGet, "/api/v1/logs?levels=error", token, nil)
+	items := env["data"].(map[string]any)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["level"] != "error" {
+		t.Fatalf("levels=error 应仅返回 error，实际 %v", items)
+	}
+
+	_, env = doJSON(t, r, http.MethodGet, "/api/v1/logs?levels=fatal", token, nil)
+	items = env["data"].(map[string]any)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["level"] != "fatal" {
+		t.Fatalf("levels=fatal 应仅返回 fatal，实际 %v", items)
+	}
+}
+
+type errQueryReader struct{}
+
+func (errQueryReader) Query(context.Context, entity.LogQuery) (entity.LogPage, error) {
+	return entity.LogPage{}, errors.New("boom")
+}
+
+func (errQueryReader) Fingerprint(context.Context, entity.LogQuery) (string, error) {
+	return "fp-err-case", nil
+}
+
+// TestLogEndpointETagAndCacheHeaders 验证日志接口 ETag/304 协商缓存及全局 API / 首页缓存响应头。
+func TestLogEndpointETagAndCacheHeaders(t *testing.T) {
+	r, _, logDir := newTestRouterWithLogDir(t)
+	token := registerAndLogin(t, r)
+
+	// 首页返回 no-cache。
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeW := httptest.NewRecorder()
+	r.ServeHTTP(homeW, homeReq)
+	if cc := homeW.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("首页 Cache-Control 应为 no-cache，实际 %q", cc)
+	}
+
+	// 普通 API 返回 no-store。
+	apiReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
+	apiReq.Header.Set("Authorization", "Bearer "+token)
+	apiW := httptest.NewRecorder()
+	r.ServeHTTP(apiW, apiReq)
+	if cc := apiW.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("普通 API Cache-Control 应为 no-store，实际 %q", cc)
+	}
+
+	// 首次请求 /logs：200 + private, no-cache + Vary + ETag。
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/logs?levels=info", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("首次请求应 200，实际 %d", w.Code)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("/logs Cache-Control 应为 private, no-cache，实际 %q", cc)
+	}
+	if vary := w.Header().Get("Vary"); vary != "Authorization" {
+		t.Fatalf("/logs Vary 应为 Authorization，实际 %q", vary)
+	}
+	etag := w.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) || !strings.HasSuffix(etag, `"`) {
+		t.Fatalf("ETag 格式非法: %q", etag)
+	}
+
+	// If-None-Match 命中（弱、强、多值）返回 304 且无 body。
+	strongETag := strings.TrimPrefix(etag, "W/")
+	for _, inm := range []string{etag, strongETag, `"other", ` + etag} {
+		condReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs?levels=info", nil)
+		condReq.Header.Set("Authorization", "Bearer "+token)
+		condReq.Header.Set("If-None-Match", inm)
+		condW := httptest.NewRecorder()
+		r.ServeHTTP(condW, condReq)
+		if condW.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%q 应返回 304，实际 %d", inm, condW.Code)
+		}
+		if condW.Body.Len() != 0 {
+			t.Fatalf("304 响应体应为空，实际 %q", condW.Body.String())
+		}
+		if condW.Header().Get("ETag") != etag {
+			t.Fatalf("304 仍需返回相同 ETag=%q，实际 %q", etag, condW.Header().Get("ETag"))
+		}
+		if cc := condW.Header().Get("Cache-Control"); cc != "private, no-cache" {
+			t.Fatalf("304 Cache-Control 应为 private, no-cache，实际 %q", cc)
+		}
+		if vary := condW.Header().Get("Vary"); vary != "Authorization" {
+			t.Fatalf("304 Vary 应为 Authorization，实际 %q", vary)
+		}
+	}
+
+	// 多行同名 If-None-Match 请求头同样应命中 304。
+	multiReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs?levels=info", nil)
+	multiReq.Header.Set("Authorization", "Bearer "+token)
+	multiReq.Header.Add("If-None-Match", `"other"`)
+	multiReq.Header.Add("If-None-Match", etag)
+	multiW := httptest.NewRecorder()
+	r.ServeHTTP(multiW, multiReq)
+	if multiW.Code != http.StatusNotModified {
+		t.Fatalf("多行 If-None-Match 应返回 304，实际 %d", multiW.Code)
+	}
+
+	// Query 失败（500）时不应带 ETag，且保留中间件默认的 Cache-Control: no-store。
+	errStore, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { errStore.Close() })
+	errMgr := jwt.NewManager("test-secret", time.Hour)
+	errMem := memory.NewMemoryService(memory.NewWindow(), errStore, nil, memory.BuilderConfig{})
+	errR := NewRouter(admin.NewService(errStore, errMem, errMgr), logsvc.New(errQueryReader{}), errMgr)
+	errToken := registerAndLogin(t, errR)
+	errReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
+	errReq.Header.Set("Authorization", "Bearer "+errToken)
+	errW := httptest.NewRecorder()
+	errR.ServeHTTP(errW, errReq)
+	if errW.Code != http.StatusInternalServerError {
+		t.Fatalf("Query 失败应 500，实际 %d", errW.Code)
+	}
+	if gotETag := errW.Header().Get("ETag"); gotETag != "" {
+		t.Fatalf("500 响应不应携带 ETag，实际 %q", gotETag)
+	}
+	if cc := errW.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("500 响应应保持 Cache-Control: no-store，实际 %q", cc)
+	}
+
+	// 追加新日志后携带旧 ETag 应返回 200、新 ETag 及最新日志条目。
+	f, err := os.OpenFile(filepath.Join(logDir, "info.log"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("打开 info.log 失败: %v", err)
+	}
+	line, _ := json.Marshal(map[string]any{"ts": testLogTS + 10, "level": "info", "msg": "最新追加日志"})
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		f.Close()
+		t.Fatalf("写入 info.log 失败: %v", err)
+	}
+	f.Close()
+
+	refreshReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs?levels=info", nil)
+	refreshReq.Header.Set("Authorization", "Bearer "+token)
+	refreshReq.Header.Set("If-None-Match", etag)
+	refreshW := httptest.NewRecorder()
+	r.ServeHTTP(refreshW, refreshReq)
+	if refreshW.Code != http.StatusOK {
+		t.Fatalf("追加日志后应返回 200，实际 %d", refreshW.Code)
+	}
+	if newETag := refreshW.Header().Get("ETag"); newETag == "" || newETag == etag {
+		t.Fatalf("追加日志后 ETag 应变化，old=%q new=%q", etag, newETag)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(refreshW.Body.Bytes(), &env); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	items := env["data"].(map[string]any)["items"].([]any)
+	if items[0].(map[string]any)["message"] != "最新追加日志" {
+		t.Fatalf("未返回最新追加日志，实际首条 %v", items[0])
 	}
 }
 
