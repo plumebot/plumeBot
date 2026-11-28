@@ -1,6 +1,6 @@
 # PlumeBot 多平台连接器扩展与 QQ 官方机器人接入计划书
 
-> 状态：**计划书（已评审定案；P9-001～P9-002 已落地，P9-003～P9-005 待实现）**
+> 状态：**计划书（已评审定案；P9-001～P9-003 已落地，P9-004～P9-005 待实现）**
 > 日期：2026-11-28
 > 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[admin-web-api-plan.md](admin-web-api-plan.md)、[auto-update-plan.md](auto-update-plan.md)、[CLAUDE.md](../CLAUDE.md)
 > 本文档只做**架构、协议转换、数据模型与接口设计**，不含业务代码实现。

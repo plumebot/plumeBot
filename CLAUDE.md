@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Go 版本 | 1.26.4 (go.mod: `go 1.26.4`) |
 | 模块名 | `plumebot` |
 | 入口 | `cmd/bot/main.go` |
-| 当前阶段 | 第九阶段：多平台连接器与 QQ 官方机器人（P9-001～P9-002 已完结，P9-003～P9-005 待实现；第七阶段管理后端、第八阶段自动更新均已完结；第六阶段 P6-005 已完结，P6-003 端到端压测待实现） |
+| 当前阶段 | 第九阶段：多平台连接器与 QQ 官方机器人（P9-001～P9-003 已完结，P9-004～P9-005 待实现；第七阶段管理后端、第八阶段自动更新均已完结；第六阶段 P6-005 已完结，P6-003 端到端压测待实现） |
 | 任务台账 | `docs/roadmap.md`（阶段任务表 + 「待办与遗留事项」B 台账，完成即删行） |
 
 ```bash
@@ -24,7 +24,7 @@ go build ./...
 # 静态分析
 go vet ./...
 
-# 测试（已有多包单测：service/event、service/memory、service/agent、service/control、service/plugin、service/admin、service/log、infra/onebot、infra/ai、infra/ai/tools、infra/imagecache、infra/sqlite、infra/logfile、handler/web、pkg/config、pkg/jwt、pkg/logger、pkg/ahocorasick、pkg/base64util；插件 SDK 为远程 module（github.com/plumebot/plumebot-sdk，其单测在 SDK 仓库））
+# 测试（已有多包单测：service/event、service/memory、service/agent、service/control、service/plugin、service/admin、service/log、infra/onebot、infra/qqbot、infra/ai、infra/ai/tools、infra/imagecache、infra/sqlite、infra/logfile、handler/web、pkg/config、pkg/jwt、pkg/logger、pkg/ahocorasick、pkg/base64util；插件 SDK 为远程 module（github.com/plumebot/plumebot-sdk，其单测在 SDK 仓库））
 go test ./...
 
 # 运行（连接 NapCat，需先配置 config.yaml 的 onebot.ws_url；缺失配置会自动写入默认模板）

@@ -1,0 +1,745 @@
+package qqbot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/RomiChan/websocket"
+
+	"plumebot/internal/domain/entity"
+	"plumebot/pkg/logger"
+)
+
+const (
+	// IntentGroupAndC2C 是腾讯 QQ 官方机器人群聊与 C2C 单聊事件订阅位（1 << 25）。
+	IntentGroupAndC2C = 1 << 25
+
+	// WebSocket Gateway 协议 OpCode 定义（docs/qqbot-plan.md §7.4）。
+	opDispatch       = 0
+	opHeartbeat      = 1
+	opIdentify       = 2
+	opResume         = 6
+	opReconnect      = 7
+	opInvalidSession = 9
+	opHello          = 10
+	opHeartbeatACK   = 11
+
+	defaultWorkerCount       = 32
+	defaultDispatchQueueSize = 256
+	defaultDrainTimeout      = 15 * time.Second
+	defaultInitialBackoff    = 1 * time.Second
+	defaultMaxBackoff        = 30 * time.Second
+	defaultReconnectDelay    = 200 * time.Millisecond
+	defaultHelloTimeout      = 10 * time.Second
+	defaultWSWriteTimeout    = 5 * time.Second
+	defaultHeartbeatFallback = 41250 * time.Millisecond
+)
+
+// DispatchEvent 表示网关 op=0 下发的单条业务事件载荷。
+type DispatchEvent struct {
+	Type      string
+	Seq       int64
+	Data      json.RawMessage
+	SessionID string
+	BotUserID string
+}
+
+// DispatchHandler 处理异步投递的网关业务事件。
+type DispatchHandler func(ctx context.Context, event DispatchEvent)
+
+// GatewayOptions 配置 WebSocket Gateway 状态机的运行与测试参数。
+type GatewayOptions struct {
+	Intents           int
+	Shard             [2]int
+	Dialer            *websocket.Dialer
+	WorkerCount       int
+	DispatchQueueSize int
+	DrainTimeout      time.Duration
+	InitialBackoff    time.Duration
+	MaxBackoff        time.Duration
+	ReconnectDelay    time.Duration
+	HelloTimeout      time.Duration
+}
+
+type wsPayload struct {
+	Op int             `json:"op"`
+	D  json.RawMessage `json:"d,omitempty"`
+	S  *int64          `json:"s,omitempty"`
+	T  string          `json:"t,omitempty"`
+}
+
+type wsOutPayload struct {
+	Op int `json:"op"`
+	D  any `json:"d"`
+}
+
+type helloPayload struct {
+	HeartbeatInterval int64 `json:"heartbeat_interval"`
+}
+
+type identifyPayload struct {
+	Token      string            `json:"token"`
+	Intents    int               `json:"intents"`
+	Shard      [2]int            `json:"shard"`
+	Properties map[string]string `json:"properties"`
+}
+
+type resumePayload struct {
+	Token     string `json:"token"`
+	SessionID string `json:"session_id"`
+	Seq       int64  `json:"seq"`
+}
+
+type readyPayload struct {
+	Version   int    `json:"version"`
+	SessionID string `json:"session_id"`
+	User      struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+		Bot      bool   `json:"bot"`
+	} `json:"user"`
+}
+
+type connAction int
+
+const (
+	connActionBackoff connAction = iota
+	connActionReconnectImmediate
+)
+
+// Gateway 实现腾讯 QQ 官方机器人 WebSocket 长连接状态机（Hello/Identify/Heartbeat/Resume/InvalidSession/异步派发/优雅排空）。
+type Gateway struct {
+	api         *OpenAPIClient
+	tokenSource *TokenSource
+	opts        GatewayOptions
+
+	mu              sync.RWMutex
+	handler         DispatchHandler
+	sessionID       string
+	botUserID       string
+	lastSeq         int64
+	hasSeq          bool
+	started         bool
+	closed          bool
+	closeOnce       sync.Once
+	closeCh         chan struct{}
+	lastACKUnixNano atomic.Int64
+}
+
+// NewGateway 创建 WebSocket Gateway 状态机实例。
+func NewGateway(api *OpenAPIClient, tokenSource *TokenSource, handler DispatchHandler, opts ...GatewayOptions) (*Gateway, error) {
+	if api == nil {
+		return nil, errors.New("qqbot ws: api 客户端不能为空")
+	}
+	if tokenSource == nil {
+		return nil, errors.New("qqbot ws: tokenSource 不能为空")
+	}
+
+	var opt GatewayOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.Intents == 0 {
+		opt.Intents = IntentGroupAndC2C
+	}
+	if opt.Shard == [2]int{0, 0} {
+		opt.Shard = [2]int{0, 1}
+	}
+	if opt.Dialer == nil {
+		dialerCopy := *websocket.DefaultDialer
+		opt.Dialer = &dialerCopy
+	}
+	if opt.WorkerCount <= 0 {
+		opt.WorkerCount = defaultWorkerCount
+	}
+	if opt.DispatchQueueSize <= 0 {
+		opt.DispatchQueueSize = defaultDispatchQueueSize
+	}
+	if opt.DrainTimeout <= 0 {
+		opt.DrainTimeout = defaultDrainTimeout
+	}
+	if opt.InitialBackoff <= 0 {
+		opt.InitialBackoff = defaultInitialBackoff
+	}
+	if opt.MaxBackoff <= 0 {
+		opt.MaxBackoff = defaultMaxBackoff
+	}
+	if opt.MaxBackoff < opt.InitialBackoff {
+		opt.MaxBackoff = opt.InitialBackoff
+	}
+	if opt.ReconnectDelay <= 0 {
+		opt.ReconnectDelay = defaultReconnectDelay
+	}
+	if opt.HelloTimeout <= 0 {
+		opt.HelloTimeout = defaultHelloTimeout
+	}
+
+	return &Gateway{
+		api:         api,
+		tokenSource: tokenSource,
+		opts:        opt,
+		handler:     handler,
+		closeCh:     make(chan struct{}),
+	}, nil
+}
+
+// SetDispatchHandler 动态更新业务事件异步派发回调（供两阶段 BindHandlers 使用）。
+func (g *Gateway) SetDispatchHandler(h DispatchHandler) {
+	g.mu.Lock()
+	g.handler = h
+	g.mu.Unlock()
+}
+
+// SessionID 返回当前网关会话 ID（READY 事件同步写入，InvalidSession 时清空）。
+func (g *Gateway) SessionID() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.sessionID
+}
+
+// BotUserID 返回 READY 事件下发的机器人网关侧 user.id（用于入站 @bot 双标识自识别）。
+func (g *Gateway) BotUserID() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.botUserID
+}
+
+// LastSeq 返回最近一次收到的下行序列号及是否已收到过序列号。
+func (g *Gateway) LastSeq() (int64, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.lastSeq, g.hasSeq
+}
+
+// LastHeartbeatACK 返回最近一次收到网关 op=11 Heartbeat ACK（或握手建立）的时间。
+func (g *Gateway) LastHeartbeatACK() time.Time {
+	ns := g.lastACKUnixNano.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// Close 幂等标记网关关闭并通知运行循环收敛。
+func (g *Gateway) Close() error {
+	g.closeOnce.Do(func() {
+		g.mu.Lock()
+		g.closed = true
+		g.mu.Unlock()
+		close(g.closeCh)
+	})
+	return nil
+}
+
+// Run 启动 WebSocket 长连接主循环并阻塞直至 ctx 取消或 Close 被调用；
+// 退出前主动向网关发送 1000 NormalClosure 帧并等待在途 Dispatch Worker 受控排空。
+func (g *Gateway) Run(ctx context.Context) error {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return entity.ErrClosed
+	}
+	if g.started {
+		g.mu.Unlock()
+		return errors.New("qqbot ws: Gateway 已在运行中")
+	}
+	if ctx.Err() != nil {
+		g.mu.Unlock()
+		return nil
+	}
+	g.started = true
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		g.started = false
+		g.mu.Unlock()
+	}()
+
+	dispatchCh := make(chan DispatchEvent, g.opts.DispatchQueueSize)
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+
+	var workerWG sync.WaitGroup
+	for i := 0; i < g.opts.WorkerCount; i++ {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			for ev := range dispatchCh {
+				g.invokeDispatchHandler(workerCtx, ev)
+			}
+		}()
+	}
+
+	backoff := g.opts.InitialBackoff
+
+	for !g.shouldStop(ctx) {
+		gwURL, err := g.api.GatewayURL(ctx)
+		if err != nil {
+			if g.shouldStop(ctx) {
+				break
+			}
+			logger.Warn("QQBot 获取 Gateway 接入点失败，准备退避重试", logger.Err(err), logger.Any("backoff", backoff))
+			if !g.sleep(ctx, backoff) {
+				break
+			}
+			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
+			continue
+		}
+
+		tok, err := g.tokenSource.Token(ctx)
+		if err != nil {
+			if g.shouldStop(ctx) {
+				break
+			}
+			logger.Warn("QQBot 连接前获取凭证失败，准备退避重试", logger.Err(err), logger.Any("backoff", backoff))
+			if !g.sleep(ctx, backoff) {
+				break
+			}
+			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
+			continue
+		}
+
+		conn, resp, err := g.opts.Dialer.DialContext(ctx, gwURL, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			if g.shouldStop(ctx) {
+				break
+			}
+			logger.Warn("QQBot WebSocket 握手失败，准备退避重试",
+				logger.S("gateway_url", gwURL),
+				logger.Err(err),
+				logger.Any("backoff", backoff))
+			if !g.sleep(ctx, backoff) {
+				break
+			}
+			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
+			continue
+		}
+
+		action, sessionHealthy := g.serveConn(ctx, conn, tok, dispatchCh)
+		if sessionHealthy {
+			backoff = g.opts.InitialBackoff
+		}
+		if g.shouldStop(ctx) {
+			break
+		}
+
+		switch action {
+		case connActionReconnectImmediate:
+			if !g.sleep(ctx, g.opts.ReconnectDelay) {
+				break
+			}
+		default:
+			if !g.sleep(ctx, backoff) {
+				break
+			}
+			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
+		}
+	}
+
+	// 连接读循环已彻底退出，安全关闭投递通道并等待在途任务排空。
+	close(dispatchCh)
+
+	workersDone := make(chan struct{})
+	go func() {
+		workerWG.Wait()
+		close(workersDone)
+	}()
+
+	timer := time.NewTimer(g.opts.DrainTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-workersDone:
+		workerCancel()
+	case <-timer.C:
+		logger.Warn("QQBot Gateway 在途 Worker 排空超时，取消剩余上下文",
+			logger.Any("drain_timeout", g.opts.DrainTimeout))
+		workerCancel()
+		graceTimer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-workersDone:
+		case <-graceTimer.C:
+		}
+		graceTimer.Stop()
+	}
+
+	return nil
+}
+
+func (g *Gateway) serveConn(
+	ctx context.Context,
+	rawConn *websocket.Conn,
+	accessToken string,
+	dispatchCh chan<- DispatchEvent,
+) (action connAction, sessionHealthy bool) {
+	sc := newSafeWSConn(rawConn)
+	connDone := make(chan struct{})
+	defer func() {
+		close(connDone)
+		sc.closeRaw()
+	}()
+
+	// 监听外部停止信号：发送 1000 NormalClosure 控制帧并关闭底层连接以唤醒阻塞的 ReadMessage。
+	go func() {
+		select {
+		case <-ctx.Done():
+			sc.gracefulClose()
+		case <-g.closeCh:
+			sc.gracefulClose()
+		case <-connDone:
+		}
+	}()
+
+	_ = rawConn.SetReadDeadline(time.Now().Add(g.opts.HelloTimeout))
+	helloFrame, err := readWSFrame(rawConn)
+	if err != nil {
+		if !g.shouldStop(ctx) {
+			logger.Warn("QQBot Gateway 读取 Hello 帧失败", logger.Err(err))
+		}
+		return connActionBackoff, false
+	}
+	_ = rawConn.SetReadDeadline(time.Time{})
+
+	if helloFrame.Op != opHello {
+		logger.Warn("QQBot Gateway 首帧非 Hello (op=10)", logger.I("op", helloFrame.Op))
+		return connActionBackoff, false
+	}
+
+	var hello helloPayload
+	if err := json.Unmarshal(helloFrame.D, &hello); err != nil {
+		logger.Warn("QQBot Gateway 解析 Hello 载荷失败", logger.Err(err))
+		return connActionBackoff, false
+	}
+	hbInterval := time.Duration(hello.HeartbeatInterval) * time.Millisecond
+	if hbInterval <= 0 {
+		hbInterval = defaultHeartbeatFallback
+	}
+
+	if err := g.sendAuthFrame(sc, accessToken); err != nil {
+		if !g.shouldStop(ctx) {
+			logger.Warn("QQBot Gateway 发送鉴权/恢复帧失败", logger.Err(err))
+		}
+		return connActionBackoff, false
+	}
+
+	var unackedHeartbeats atomic.Int32
+	g.lastACKUnixNano.Store(time.Now().UnixNano())
+
+	hbStop := make(chan struct{})
+	defer close(hbStop)
+
+	go g.heartbeatLoop(sc, hbInterval, &unackedHeartbeats, hbStop, connDone)
+
+	for {
+		frame, err := readWSFrame(rawConn)
+		if err != nil {
+			if !g.shouldStop(ctx) {
+				logger.Warn("QQBot Gateway 连接断开", logger.Err(err))
+			}
+			return connActionBackoff, sessionHealthy
+		}
+
+		switch frame.Op {
+		case opDispatch:
+			var seq int64
+			if frame.S != nil {
+				seq = *frame.S
+				g.setLastSeq(seq)
+			} else {
+				seq, _ = g.LastSeq()
+			}
+
+			switch frame.T {
+			case "READY":
+				var ready readyPayload
+				if err := json.Unmarshal(frame.D, &ready); err != nil {
+					logger.Warn("QQBot Gateway 解析 READY 事件失败", logger.Err(err))
+				} else {
+					g.setReadyState(ready.SessionID, ready.User.ID)
+					sessionHealthy = true
+					logger.Info("QQBot Gateway 会话已建立 (READY)",
+						logger.S("session_id", ready.SessionID),
+						logger.S("bot_user_id", ready.User.ID))
+				}
+			case "RESUMED":
+				sessionHealthy = true
+				logger.Info("QQBot Gateway 会话已恢复 (RESUMED)",
+					logger.S("session_id", g.SessionID()))
+			}
+
+			sessID, botUID := g.snapshotIdentity()
+			ev := DispatchEvent{
+				Type:      frame.T,
+				Seq:       seq,
+				Data:      append(json.RawMessage(nil), frame.D...),
+				SessionID: sessID,
+				BotUserID: botUID,
+			}
+			select {
+			case dispatchCh <- ev:
+			default:
+				logger.Warn("QQBot Gateway 异步派发队列已满，丢弃事件以保护心跳读循环",
+					logger.S("event_type", frame.T),
+					logger.I64("seq", seq))
+			}
+
+		case opHeartbeat:
+			if err := g.sendHeartbeat(sc); err != nil && !g.shouldStop(ctx) {
+				logger.Warn("QQBot Gateway 响应服务端心跳失败", logger.Err(err))
+				return connActionBackoff, sessionHealthy
+			}
+
+		case opHeartbeatACK:
+			unackedHeartbeats.Store(0)
+			g.lastACKUnixNano.Store(time.Now().UnixNano())
+
+		case opReconnect:
+			logger.Info("QQBot Gateway 收到服务端 Reconnect (op=7)，即将使用 Resume 重连",
+				logger.S("session_id", g.SessionID()))
+			return connActionReconnectImmediate, sessionHealthy
+
+		case opInvalidSession:
+			logger.Warn("QQBot Gateway 收到 Invalid Session (op=9)，清空会话并退避重连")
+			g.clearSession()
+			return connActionBackoff, sessionHealthy
+		}
+	}
+}
+
+func (g *Gateway) sendAuthFrame(sc *safeWSConn, accessToken string) error {
+	sessID, seq, _ := g.snapshotSession()
+	bearer := "QQBot " + accessToken
+
+	if sessID != "" {
+		logger.Info("QQBot Gateway 发送 Resume (op=6)",
+			logger.S("session_id", sessID),
+			logger.I64("seq", seq))
+		return sc.writeJSON(wsOutPayload{
+			Op: opResume,
+			D: resumePayload{
+				Token:     bearer,
+				SessionID: sessID,
+				Seq:       seq,
+			},
+		})
+	}
+
+	logger.Info("QQBot Gateway 发送 Identify (op=2)",
+		logger.I("intents", g.opts.Intents))
+	return sc.writeJSON(wsOutPayload{
+		Op: opIdentify,
+		D: identifyPayload{
+			Token:   bearer,
+			Intents: g.opts.Intents,
+			Shard:   g.opts.Shard,
+			Properties: map[string]string{
+				"$os":      runtime.GOOS,
+				"$browser": "plumebot",
+				"$device":  "plumebot",
+			},
+		},
+	})
+}
+
+func (g *Gateway) heartbeatLoop(
+	sc *safeWSConn,
+	interval time.Duration,
+	unacked *atomic.Int32,
+	hbStop <-chan struct{},
+	connDone <-chan struct{},
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-hbStop:
+			return
+		case <-connDone:
+			return
+		case <-ticker.C:
+			if unacked.Load() >= 2 {
+				logger.Warn("QQBot Gateway 连续两个心跳周期未收到 ACK，主动断开触发重连")
+				sc.closeRaw()
+				return
+			}
+			unacked.Add(1)
+			if err := g.sendHeartbeat(sc); err != nil {
+				sc.closeRaw()
+				return
+			}
+		}
+	}
+}
+
+func (g *Gateway) sendHeartbeat(sc *safeWSConn) error {
+	seq, hasSeq := g.LastSeq()
+	var d any
+	if hasSeq {
+		d = seq
+	}
+	return sc.writeJSON(wsOutPayload{
+		Op: opHeartbeat,
+		D:  d,
+	})
+}
+
+func (g *Gateway) invokeDispatchHandler(ctx context.Context, ev DispatchEvent) {
+	g.mu.RLock()
+	h := g.handler
+	g.mu.RUnlock()
+	if h == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("QQBot Dispatch 处理器发生 panic",
+				logger.S("event_type", ev.Type),
+				logger.I64("seq", ev.Seq),
+				logger.Any("panic", r))
+		}
+	}()
+	h(ctx, ev)
+}
+
+func (g *Gateway) setLastSeq(seq int64) {
+	g.mu.Lock()
+	g.lastSeq = seq
+	g.hasSeq = true
+	g.mu.Unlock()
+}
+
+func (g *Gateway) setReadyState(sessionID, botUserID string) {
+	g.mu.Lock()
+	g.sessionID = strings.TrimSpace(sessionID)
+	if trimmedUID := strings.TrimSpace(botUserID); trimmedUID != "" {
+		g.botUserID = trimmedUID
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateway) clearSession() {
+	g.mu.Lock()
+	g.sessionID = ""
+	g.lastSeq = 0
+	g.hasSeq = false
+	g.mu.Unlock()
+}
+
+func (g *Gateway) snapshotIdentity() (sessionID, botUserID string) {
+	g.mu.RLock()
+	sessionID = g.sessionID
+	botUserID = g.botUserID
+	g.mu.RUnlock()
+	return sessionID, botUserID
+}
+
+func (g *Gateway) snapshotSession() (sessionID string, seq int64, hasSeq bool) {
+	g.mu.RLock()
+	sessionID = g.sessionID
+	seq = g.lastSeq
+	hasSeq = g.hasSeq
+	g.mu.RUnlock()
+	return sessionID, seq, hasSeq
+}
+
+func (g *Gateway) shouldStop(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	g.mu.RLock()
+	closed := g.closed
+	g.mu.RUnlock()
+	return closed
+}
+
+func (g *Gateway) sleep(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return !g.shouldStop(ctx)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-g.closeCh:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextBackoff(cur, maxDur time.Duration) time.Duration {
+	next := cur * 2
+	if next <= 0 || next > maxDur {
+		return maxDur
+	}
+	return next
+}
+
+func readWSFrame(conn *websocket.Conn) (wsPayload, error) {
+	_, data, err := conn.ReadMessage()
+	if err != nil {
+		return wsPayload{}, err
+	}
+	var frame wsPayload
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return wsPayload{}, fmt.Errorf("解析网关 JSON 帧失败: %w", err)
+	}
+	return frame, nil
+}
+
+// safeWSConn 串行化单个 *websocket.Conn 的全部并发写操作（Identify/Heartbeat/Close 帧）。
+type safeWSConn struct {
+	conn      *websocket.Conn
+	writeMu   sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+}
+
+func newSafeWSConn(conn *websocket.Conn) *safeWSConn {
+	return &safeWSConn{conn: conn}
+}
+
+func (s *safeWSConn) writeJSON(v any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return entity.ErrClosed
+	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(defaultWSWriteTimeout))
+	return s.conn.WriteJSON(v)
+}
+
+func (s *safeWSConn) gracefulClose() {
+	s.writeMu.Lock()
+	if !s.closed {
+		s.closed = true
+		_ = s.conn.SetWriteDeadline(time.Now().Add(defaultWSWriteTimeout))
+		_ = s.conn.WriteMessage(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		)
+	}
+	s.writeMu.Unlock()
+	s.closeRaw()
+}
+
+func (s *safeWSConn) closeRaw() {
+	s.closeOnce.Do(func() {
+		s.writeMu.Lock()
+		s.closed = true
+		s.writeMu.Unlock()
+		_ = s.conn.Close()
+	})
+}
