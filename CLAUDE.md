@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Go 版本 | 1.26.4 (go.mod: `go 1.26.4`) |
 | 模块名 | `plumebot` |
 | 入口 | `cmd/bot/main.go` |
-| 当前阶段 | 第七阶段：管理后端（P7-001 管理配置 API、P7-002 网页日志浏览、P7-003 对话历史只读浏览已完结；第六阶段 P6-005 历史记忆召回已完结，P6-003 端到端压测待实现） |
+| 当前阶段 | 第九阶段：多平台连接器与 QQ 官方机器人（P9-001～P9-002 已完结，P9-003～P9-005 待实现；第七阶段管理后端、第八阶段自动更新均已完结；第六阶段 P6-005 已完结，P6-003 端到端压测待实现） |
 | 任务台账 | `docs/roadmap.md`（阶段任务表 + 「待办与遗留事项」B 台账，完成即删行） |
 
 ```bash
@@ -75,7 +75,7 @@ PlumeBot
 当前阶段：
 
 ```text
-第七阶段：管理后端
+第九阶段：多平台连接器与 QQ 官方机器人接入
 ```
 
 本阶段目标：
@@ -424,7 +424,7 @@ domain 零依赖
 - 配置文件加载与解析；
 - `//go:embed config.default.yaml` 嵌入默认模板：`Load()` 时配置文件不存在则写入模板再加载；
 - **空值兜底由消费方负责**（如限流 rate≤0→2、burst≤0→20、max_wait≤0→10s；WsURL 空→`ws://127.0.0.1:3001`；Bot.Name 空→`PlumeBot`）；config 层不改写字段；
-- **仅敏感/机器相关字段支持环境变量覆盖**（非通用 env 读取）：每个模型条目的 `api_key` 支持 `PLUMEBOT_APIKEY_<模型名大写>` 覆盖（如 `PLUMEBOT_APIKEY_CHAT`，非空时优先于文件值，敏感密钥不入配置文件；`name` 空的条目不参与）；`bot.self_id` 支持 `PLUMEBOT_SELFID` 覆盖（与 NapCat 登录 QQ 号一致时，docker-compose 的 ACCOUNT 可与 self_id 共用同一来源）；
+- **仅敏感/机器相关字段支持环境变量覆盖**（非通用 env 读取）：每个模型条目的 `api_key` 支持 `PLUMEBOT_APIKEY_<模型名大写>` 覆盖（如 `PLUMEBOT_APIKEY_CHAT`，非空时优先于文件值，敏感密钥不入配置文件；`name` 空的条目不参与）；`bot.self_id` 支持 `PLUMEBOT_SELFID` 覆盖（与 NapCat 登录 QQ 号一致时，docker-compose 的 ACCOUNT 可与 self_id 共用同一来源）；`qqbot.app_id` 与 `qqbot.client_secret` 分别支持 `PLUMEBOT_QQBOT_APPID` 与 `PLUMEBOT_QQBOT_SECRET` 覆盖；
 - 新增配置字段必须**双处同步**：`pkg/config/config.default.yaml` + 根 `config.yaml`（config.go 注释已标明）。根 `config.yaml` 已被 `.gitignore`（本地文件，含用户真实密钥，不入库）；配置双处同步靠人工维护，不再有守卫测试强制（原 `TestRootConfigYAMLSyncedWithDefault` 已移除）。
 
 ## 7. 代码规则

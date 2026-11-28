@@ -4,11 +4,17 @@
 
 bot:
   name: PlumeBot
-  self_id: ""              # bot 自身 QQ 号；可用环境变量 PLUMEBOT_SELFID 覆盖
+  self_id: ""              # OneBot 模式下 bot 自身 QQ 号；可用环境变量 PLUMEBOT_SELFID 覆盖
+  platform: ""             # 首次无 DB 记录时的默认绑定平台（onebot | qqbot）；空 → onebot（已有 DB 记录时以 DB agent_platform 表为准）
 
 onebot:
   ws_url: ws://127.0.0.1:3001   # NapCat「WebSocket 服务器」地址（正向 WS）
   access_token: ""              # NapCat 若设置了访问令牌则填写
+
+qqbot:
+  app_id: ""               # QQ 开放平台机器人 AppID；可用环境变量 PLUMEBOT_QQBOT_APPID 覆盖
+  client_secret: ""        # QQ 开放平台机器人 AppSecret；可用环境变量 PLUMEBOT_QQBOT_SECRET 覆盖
+  sandbox: false           # 是否接入官方沙箱环境（sandbox.api.sgroup.qq.com）
 
 log:
   level: info              # debug | info | warn | error

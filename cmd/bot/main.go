@@ -23,13 +23,11 @@ import (
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
-	"plumebot/internal/handler"
 	"plumebot/internal/handler/web"
 	"plumebot/internal/infra/ai"
 	"plumebot/internal/infra/ai/tools"
 	"plumebot/internal/infra/imagecache"
 	"plumebot/internal/infra/logfile"
-	"plumebot/internal/infra/onebot"
 	"plumebot/internal/infra/sqlite"
 	"plumebot/internal/infra/updater"
 	"plumebot/internal/service/admin"
@@ -174,7 +172,7 @@ func run() (bool, string) {
 	//（改 persona 表即时生效，无需重启）。此处仅启动 seed（默认 agent 无模板则固化当前生效人设）
 	// 与计算 defaultPersona（组装兜底）；cfg.Agent.SystemPrompt 置空使 Instruction 为空，
 	// 人格不再经 infra 注入（见 provider 工厂注释）。
-	agentName := cfg.Agent.Name
+	agentName := strings.TrimSpace(cfg.Agent.Name)
 	if agentName == "" {
 		agentName = config.DefaultAgentName
 	}
@@ -244,7 +242,12 @@ func run() (bool, string) {
 	}
 	defer pluginSvc.Close()
 
-	// 3. 注入 service
+	// 3. 注入 service 与两阶段装配平台连接器
+	connectorRegistry, err := newDefaultConnectorRegistry()
+	if err != nil {
+		logger.Fatal("初始化连接器注册表失败", logger.Err(err))
+	}
+
 	agentSvc := agent.NewAgentService(agentInfra)
 	// P6-001：组装器注入（builder 携带组装预算 llm.prompt + persona 查询键 + 兜底人设）。
 	memorySvc := memory.NewMemoryService(
@@ -258,42 +261,81 @@ func run() (bool, string) {
 	)
 	// P5-001 触发控制：注入全局 cfg.Control.Mode（空 → mention 兜底）与存储（读 per-group group_config）。
 	controlSvc := control.NewControlService(cfg.Control, storageInfra)
-	// P6-002：注入 bot 自身 QQ 号（BuildMessages 的 assistant 角色映射 + bot 回复 UserID）
-	// 与展示名（bot 自身回复的 SenderName，空由 EventService 兜底 DefaultBotName）。
-	eventSvc := event.NewEventService(agentSvc, memorySvc, pluginSvc, controlSvc, cfg.Middleware, cfg.Bot.SelfID, cfg.Bot.Name)
-	if cfg.Bot.SelfID == "" {
-		logger.Warn("bot.self_id 未配置：窗口内 bot 消息将渲染为 user 角色，assistant 角色映射失效")
+
+	if cfg.Bot.Name == "" {
+		cfg.Bot.Name = config.DefaultBotName // 展示用兜底
+	}
+	if cfg.Onebot.WsURL == "" {
+		cfg.Onebot.WsURL = config.DefaultWsURL // 与 onebot 内部兜底保持一致，保证日志显示真实连接地址
 	}
 
-	// 4. 注入 handler
-	msgHandler := handler.NewMessageHandler(eventSvc)
-	noticeHandler := handler.NewNoticeHandler(eventSvc)
-
-	// 5. 创建 onebot 连接（ZeroBot 底层自动重连；实际启动见 5.2——goroutine 方式，
-	// 主流程让位信号等待以实现优雅关闭）。
-	client := onebot.New(cfg.Onebot, cfg.Log.Level, msgHandler, noticeHandler, imgCache, storageInfra, cfg.Bot.SelfID)
-	pluginScheduler := event.NewPluginScheduler(storageInfra, pluginSvc, client, eventSvc, event.SchedulerOptions{})
-	eventSvc.SetScheduler(pluginScheduler)
+	// 4. 先只读解析目标平台并完成连接器第一阶段构造与两阶段挂载，成功后再单事务落库激活并清理跨平台遗留定时计划，
+	//    确保连接器未注册或构造失败时不误删存量定时计划、不将失败平台锁死在数据库中。
+	connector, _, pluginScheduler, err := resolveAndWireConnector(
+		ctx,
+		connectorRegistry,
+		agentName,
+		ConnectorDeps{
+			Config:   *cfg,
+			DataDir:  dataDir,
+			Storage:  storageInfra,
+			ImgCache: imgCache,
+		},
+		storageInfra,
+		agentSvc,
+		memorySvc,
+		pluginSvc,
+		controlSvc,
+		event.SchedulerOptions{},
+	)
+	if err != nil {
+		logger.Fatal("初始化平台连接器失败", logger.Err(err))
+	}
+	defer func() {
+		if err := connector.Close(); err != nil {
+			logger.Warn("关闭平台连接器失败", logger.Err(err))
+		}
+	}()
 	defer func() {
 		if err := pluginScheduler.Close(); err != nil {
 			logger.Warn("关闭插件定时调度器失败", logger.Err(err))
 		}
 	}()
-	if cfg.Bot.Name == "" {
-		cfg.Bot.Name = config.DefaultBotName // 展示用兜底
+
+	switch connector.Platform() {
+	case entity.PlatformOneBot:
+		logger.Info("PlumeBot 启动，正在连接 OneBot (NapCat)",
+			logger.S("name", cfg.Bot.Name),
+			logger.S("platform", connector.Platform()),
+			logger.S("ws_url", cfg.Onebot.WsURL),
+			logger.S("llm_provider", entryProvider(chat)),
+			logger.S("llm_model", chat.Model),
+			logger.S("llm_base_url", entryBaseURL(chat)),
+			logger.S("llm_api_key_set", strconv.FormatBool(chat.APIKey != "")), // 只标记是否配置，绝不打印密钥本身
+			logger.S("vision_model", cfg.LLM.VisionModel),
+		)
+	case entity.PlatformQQBot:
+		logger.Info("PlumeBot 启动，正在连接 QQ 官方机器人平台",
+			logger.S("name", cfg.Bot.Name),
+			logger.S("platform", connector.Platform()),
+			logger.B("qqbot_sandbox", cfg.QQBot.Sandbox),
+			logger.S("llm_provider", entryProvider(chat)),
+			logger.S("llm_model", chat.Model),
+			logger.S("llm_base_url", entryBaseURL(chat)),
+			logger.S("llm_api_key_set", strconv.FormatBool(chat.APIKey != "")),
+			logger.S("vision_model", cfg.LLM.VisionModel),
+		)
+	default:
+		logger.Info("PlumeBot 启动，正在运行平台连接器",
+			logger.S("name", cfg.Bot.Name),
+			logger.S("platform", connector.Platform()),
+			logger.S("llm_provider", entryProvider(chat)),
+			logger.S("llm_model", chat.Model),
+			logger.S("llm_base_url", entryBaseURL(chat)),
+			logger.S("llm_api_key_set", strconv.FormatBool(chat.APIKey != "")),
+			logger.S("vision_model", cfg.LLM.VisionModel),
+		)
 	}
-	if cfg.Onebot.WsURL == "" {
-		cfg.Onebot.WsURL = config.DefaultWsURL // 与 onebot.New 内部兜底保持一致，保证日志显示真实连接地址
-	}
-	logger.Info("PlumeBot 启动，正在连接 NapCat",
-		logger.S("name", cfg.Bot.Name),
-		logger.S("ws_url", cfg.Onebot.WsURL),
-		logger.S("llm_provider", entryProvider(chat)),
-		logger.S("llm_model", chat.Model),
-		logger.S("llm_base_url", entryBaseURL(chat)),
-		logger.S("llm_api_key_set", strconv.FormatBool(chat.APIKey != "")), // 只标记是否配置，绝不打印密钥本身
-		logger.S("vision_model", cfg.LLM.VisionModel),
-	)
 	// 5.1 在线更新服务（P8-003；P8-004 将注入管理后端路由）：
 	restartCh := make(chan struct{}, 1)
 	updaterInfra, updaterErr := updater.New(updater.Config{
@@ -339,36 +381,41 @@ func run() (bool, string) {
 		web = startPingWeb(cfg.Admin.Port)
 	}
 
-	// 5.3 启动 onebot 连接与插件定时调度器（goroutine）：ZeroBot 无官方优雅停止 API
-	//（RunAndBlock 阻塞在无限重连循环），停止由 5.4 信号路径 return run() 后
-	// 进程退出终止其内部 goroutine，本进程资源经 defer 链清理。
-	go client.Run()
+	// 5.3 启动平台连接器（独立 goroutine + runDone 通道汇合）与插件定时调度器。
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- connector.Run(runCtx)
+	}()
 	pluginScheduler.Start(ctx)
 
-	// 5.4 阻塞等待退出信号（Ctrl+C / SIGTERM）或自更新重启信号，收到后优雅关闭：
-	// 先 http.Server.Shutdown 释放端口并排空在途请求，再 return run() 触发既有 defer 链
-	//（pluginSvc.Close → recallIndexer.Close → storageInfra.Close，LIFO 顺序正确）。
+	// 5.4 阻塞等待退出信号（Ctrl+C / SIGTERM）、自更新重启信号或连接器不可恢复退出，
+	// 收到后按严格逆序收敛（web.Shutdown → pluginScheduler.Close → cancel(runCtx)+<-runDone → connector.Close），
+	// 再由 return run() 触发既有 defer 链（pluginSvc.Close → recallIndexer.Close → storageInfra.Close → logger.Sync）。
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(quit)
 
 	shouldRestart := false
+	runAlreadyExited := false
 	select {
 	case sig := <-quit:
 		logger.Info("收到退出信号，开始优雅关闭", logger.S("signal", sig.String()))
 	case <-restartCh:
 		shouldRestart = true
 		logger.Info("收到自更新重启信号，开始优雅关闭并拉起新版本")
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), webShutdownTimeout)
-	defer cancel()
-	if web != nil { // 全端口占用时 startAdminWeb 返回 nil，无可关闭的 web
-		if err := web.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("web 服务优雅关闭超时/失败", logger.Err(err))
+	case runErr := <-runDone:
+		runAlreadyExited = true
+		if runErr != nil {
+			logger.Error("平台连接器异常退出，开始关闭", logger.S("platform", connector.Platform()), logger.Err(runErr))
+		} else {
+			logger.Info("平台连接器已退出，开始关闭", logger.S("platform", connector.Platform()))
 		}
 	}
-	logger.Info("web 服务已关闭，清理剩余资源（定时调度 → 插件 → 召回索引 → 存储 → 日志）")
+
+	drainRuntime(web, pluginScheduler, runCancel, runDone, runAlreadyExited, connector)
+	logger.Info("运行态入口与连接器已关闭，清理剩余资源（插件 → 召回索引 → 存储 → 日志）")
 
 	return shouldRestart, exePath
 }

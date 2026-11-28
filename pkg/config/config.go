@@ -24,6 +24,13 @@ var defaultConfigYAML []byte
 // 与 NapCat 登录的 QQ 号一致时，可经 docker-compose 的 ACCOUNT 共用同一来源（见 .env.example）。
 const EnvSelfID = "PLUMEBOT_SELFID"
 
+// EnvQQBotAppID 与 EnvQQBotSecret 是 QQ 官方机器人凭证的环境变量名：
+// 非空时分别覆盖 config.yaml 的 qqbot.app_id 与 qqbot.client_secret。
+const (
+	EnvQQBotAppID  = "PLUMEBOT_QQBOT_APPID"
+	EnvQQBotSecret = "PLUMEBOT_QQBOT_SECRET"
+)
+
 // EnvModelAPIKeyPrefix 是模型条目 api_key 的环境变量名前缀。
 // 完整变量名 = EnvModelAPIKeyPrefix + 模型 name 大写，如 name=chat → PLUMEBOT_APIKEY_CHAT。
 // 非空时覆盖该模型条目在 config.yaml 的 api_key（敏感密钥不入配置文件）；每个模型条目
@@ -38,8 +45,9 @@ func ModelAPIKeyEnvVar(name string) string {
 
 // 默认值常量：供各消费包在字段为空时兜底，避免默认值字符串在多处漂移。
 const (
-	DefaultBotName = "PlumeBot"
-	DefaultWsURL   = "ws://127.0.0.1:3001"
+	DefaultBotName     = "PlumeBot"
+	DefaultBotPlatform = "onebot"
+	DefaultWsURL       = "ws://127.0.0.1:3001"
 
 	// Agent 默认值（消费方兜底，P2-004 阶段 5 起由 infra/ai 消费）。
 	DefaultAgentName        = "PlumeBot"                      // agent.name 空 → 默认标识
@@ -93,6 +101,7 @@ const (
 type Config struct {
 	Bot        BotConfig        `mapstructure:"bot"`
 	Onebot     OnebotConfig     `mapstructure:"onebot"`
+	QQBot      QQBotConfig      `mapstructure:"qqbot"`
 	Log        LogConfig        `mapstructure:"log"`
 	Control    ControlConfig    `mapstructure:"control"`
 	Middleware MiddlewareConfig `mapstructure:"middleware"`
@@ -105,14 +114,22 @@ type Config struct {
 
 // BotConfig 包含 bot 基础信息。
 type BotConfig struct {
-	Name   string `mapstructure:"name"`
-	SelfID string `mapstructure:"self_id"`
+	Name     string `mapstructure:"name"`
+	SelfID   string `mapstructure:"self_id"`
+	Platform string `mapstructure:"platform"` // 首次无 DB 记录时的默认绑定平台（onebot | qqbot）；空 → DefaultBotPlatform
 }
 
 // OnebotConfig 包含 OneBot 连接配置（正向 WebSocket）。
 type OnebotConfig struct {
 	WsURL       string `mapstructure:"ws_url"`       // NapCat WebSocket 服务器地址
 	AccessToken string `mapstructure:"access_token"` // 访问令牌，NapCat 未设置时为空
+}
+
+// QQBotConfig 包含腾讯 QQ 官方机器人连接配置（OpenAPI v2 + WebSocket 长连接）。
+type QQBotConfig struct {
+	AppID        string `mapstructure:"app_id"`        // QQ 开放平台机器人 AppID；可用 PLUMEBOT_QQBOT_APPID 覆盖
+	ClientSecret string `mapstructure:"client_secret"` // QQ 开放平台机器人 AppSecret；可用 PLUMEBOT_QQBOT_SECRET 覆盖
+	Sandbox      bool   `mapstructure:"sandbox"`       // 是否接入官方沙箱环境（sandbox.api.sgroup.qq.com）
 }
 
 // LogConfig 包含日志配置。
@@ -353,6 +370,18 @@ func applyEnvOverrides(cfg *Config, logChanges bool) {
 		cfg.Bot.SelfID = selfID
 		if logChanges {
 			logger.Info("bot.self_id 已被环境变量覆盖", logger.S("env", EnvSelfID))
+		}
+	}
+	if appID := os.Getenv(EnvQQBotAppID); appID != "" {
+		cfg.QQBot.AppID = appID
+		if logChanges {
+			logger.Info("qqbot.app_id 已被环境变量覆盖", logger.S("env", EnvQQBotAppID))
+		}
+	}
+	if secret := os.Getenv(EnvQQBotSecret); secret != "" {
+		cfg.QQBot.ClientSecret = secret
+		if logChanges {
+			logger.Info("qqbot.client_secret 已被环境变量覆盖", logger.S("env", EnvQQBotSecret))
 		}
 	}
 }

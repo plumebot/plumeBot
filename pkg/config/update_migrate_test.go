@@ -66,6 +66,8 @@ func TestLoadWithUpdateCheckAddsMissingUpdateSectionLosslessly(t *testing.T) {
 
 	t.Setenv(ModelAPIKeyEnvVar("chat"), "sk-super-secret-env")
 	t.Setenv(EnvSelfID, "99887766")
+	t.Setenv(EnvQQBotAppID, "qq-app-env-only")
+	t.Setenv(EnvQQBotSecret, "qq-secret-env-only")
 
 	cfg, err := LoadWithUpdateCheck(cfgPath, dataDir)
 	if err != nil {
@@ -78,6 +80,9 @@ func TestLoadWithUpdateCheckAddsMissingUpdateSectionLosslessly(t *testing.T) {
 	}
 	if cfg.Bot.SelfID != "99887766" {
 		t.Fatalf("内存配置应生效环境变量 self_id，实际 %q", cfg.Bot.SelfID)
+	}
+	if cfg.QQBot.AppID != "qq-app-env-only" || cfg.QQBot.ClientSecret != "qq-secret-env-only" {
+		t.Fatalf("内存配置应生效环境变量 qqbot 凭证，实际 %+v", cfg.QQBot)
 	}
 	if !cfg.Update.IsEnabled() || cfg.Update.Repo != DefaultUpdateRepo {
 		t.Fatalf("补全后的 update 段解析异常: %+v", cfg.Update)
@@ -97,6 +102,9 @@ func TestLoadWithUpdateCheckAddsMissingUpdateSectionLosslessly(t *testing.T) {
 		"# 行内自定义注释",
 		"# - name: vision",
 		"enabled: []",
+		"platform: \"\"",
+		"qqbot:",
+		"sandbox: false",
 		"update:",
 		"repo: plumebot/plumeBot",
 		"allow_prerelease: false",
@@ -105,7 +113,7 @@ func TestLoadWithUpdateCheckAddsMissingUpdateSectionLosslessly(t *testing.T) {
 			t.Errorf("补全后的文件缺少预期内容 %q:\n%s", mustKeep, after)
 		}
 	}
-	for _, secret := range []string{"sk-super-secret-env", "99887766"} {
+	for _, secret := range []string{"sk-super-secret-env", "99887766", "qq-app-env-only", "qq-secret-env-only"} {
 		if strings.Contains(after, secret) {
 			t.Errorf("严禁把环境变量值 %q 回写进配置文件:\n%s", secret, after)
 		}
@@ -131,6 +139,8 @@ func TestLoadWithUpdateCheckAddsOnlyMissingSubKeys(t *testing.T) {
   models:
     - name: chat
       model: deepseek-chat
+qqbot:
+  sandbox: true
 update:
   enabled: false
   mirrors:
@@ -146,6 +156,9 @@ update:
 	cfg, err := LoadWithUpdateCheck(cfgPath, dataDir)
 	if err != nil {
 		t.Fatalf("局部 update 段补全失败: %v", err)
+	}
+	if !cfg.QQBot.Sandbox {
+		t.Fatal("已有 qqbot.sandbox=true 不应被覆盖为 false")
 	}
 	if cfg.Update.IsEnabled() {
 		t.Fatal("已有 update.enabled=false 不应被覆盖为 true")
@@ -194,6 +207,8 @@ func TestLoadWithUpdateCheckBrokenConfigPreservesFileAndMarker(t *testing.T) {
 	}{
 		{"语法损坏", "llm:\n  models: [unclosed\n"},
 		{"update类型错误", "llm:\n  models:\n    - name: chat\n      model: m1\nupdate: not-a-map\n"},
+		{"qqbot类型错误", "llm:\n  models:\n    - name: chat\n      model: m1\nqqbot: not-a-map\n"},
+		{"bot类型错误", "bot: not-a-map\nllm:\n  models:\n    - name: chat\n      model: m1\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -279,6 +294,10 @@ func TestValidateAndCheckFile(t *testing.T) {
 		{"model为空", func(c *Config) { c.LLM.Models[0].Model = "  " }},
 		{"非法ws_url协议", func(c *Config) { c.Onebot.WsURL = "http://127.0.0.1:3001" }},
 		{"非法ws_url无host", func(c *Config) { c.Onebot.WsURL = "ws://" }},
+		{"非法bot.platform枚举", func(c *Config) { c.Bot.Platform = "wechat" }},
+		{"非法bot.platform纯空白", func(c *Config) { c.Bot.Platform = "   " }},
+		{"qqbot缺少app_id", func(c *Config) { c.Bot.Platform = "qqbot"; c.QQBot.ClientSecret = "sec" }},
+		{"qqbot缺少client_secret", func(c *Config) { c.Bot.Platform = "qqbot"; c.QQBot.AppID = "1020" }},
 		{"非法log.level", func(c *Config) { c.Log.Level = "trace" }},
 		{"非法control.mode", func(c *Config) { c.Control.Mode = "always" }},
 		{"非法quiet_hours_start", func(c *Config) { c.Control.State.QuietHoursStart = "25:00" }},
@@ -316,6 +335,35 @@ func TestValidateAndCheckFile(t *testing.T) {
 		cfg.Admin.WebDir = "custom-web"
 		if err := Validate(cfg); err != nil {
 			t.Fatalf("合法 admin.web_dir 应通过 Validate: %v", err)
+		}
+	})
+
+	t.Run("两阶段Validate允许onebot留空qqbot但qqbot必填密钥", func(t *testing.T) {
+		cfgOneBot := baseValid()
+		cfgOneBot.Bot.Platform = "onebot"
+		if err := Validate(cfgOneBot); err != nil {
+			t.Fatalf("onebot 模式应允许 qqbot 段留空: %v", err)
+		}
+
+		cfgQQBot := baseValid()
+		cfgQQBot.Bot.Platform = "qqbot"
+		cfgQQBot.QQBot = QQBotConfig{AppID: "102030", ClientSecret: "sec-xyz", Sandbox: true}
+		if err := Validate(cfgQQBot); err != nil {
+			t.Fatalf("填齐凭证的 qqbot 模式应通过 Validate: %v", err)
+		}
+
+		// CheckFile 支持经环境变量注入 qqbot 凭证通过校验
+		qqYAML := "bot:\n  platform: qqbot\nllm:\n  models:\n    - name: chat\n      model: deepseek-chat\n  chat_model: chat\n"
+		qqPath := writeTempConfig(t, qqYAML)
+		t.Setenv(EnvQQBotAppID, "")
+		t.Setenv(EnvQQBotSecret, "")
+		if err := CheckFile(qqPath); err == nil {
+			t.Fatal("bot.platform=qqbot 且无凭证时 CheckFile 应报错")
+		}
+		t.Setenv(EnvQQBotAppID, "env-id")
+		t.Setenv(EnvQQBotSecret, "env-sec")
+		if err := CheckFile(qqPath); err != nil {
+			t.Fatalf("环境变量提供凭证后 CheckFile 应通过: %v", err)
 		}
 	})
 

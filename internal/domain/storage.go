@@ -6,7 +6,7 @@ import (
 	"plumebot/internal/domain/entity"
 )
 
-// Storage 持久化接口，覆盖全部 8 张业务表。
+// Storage 持久化接口，覆盖主库核心业务与管理配置表（召回索引与插件定时计划另有独立消费侧接口）。
 type Storage interface {
 	// ── messages ──
 	// SaveMessage 按显式会话键保存消息；私聊 bot 回复需使用触发用户的会话键。
@@ -88,6 +88,20 @@ type Storage interface {
 	ListAdminUsers(ctx context.Context) ([]entity.AdminUser, error)
 	// UpdateAdminUserPassword 更新指定用户的密码散列；用户名不存在时返回 entity.ErrNotFound。
 	UpdateAdminUserPassword(ctx context.Context, username, hash string) error
+
+	// ── agent_platform ──
+	// GetAgentPlatform 按绑定的 agent 名查询平台绑定关系（首尾空白自动裁剪）；不存在时返回 entity.ErrNotFound。
+	GetAgentPlatform(ctx context.Context, agent string) (*entity.AgentPlatform, error)
+	// UpsertAgentPlatform 按 agent 幂等写入或更新平台绑定关系（Agent 与 Platform 须非空；UpdatedAt <= 0 时自动填充当前 Unix 秒）。
+	UpsertAgentPlatform(ctx context.Context, binding entity.AgentPlatform) error
+	// SwitchAgentPlatform 在单事务内读取原绑定、跨平台变更时清空未执行定时计划并更新目标绑定平台（保留原 active_platform 待重启核销）。
+	SwitchAgentPlatform(ctx context.Context, agent, platform string) (entity.AgentPlatformSwitch, error)
+	// ActivateAgentPlatform 在连接器构造成功后单事务完成首次 seed 或跨平台重启后的定时计划兜底清理，并记录当前生效的 active_platform。
+	ActivateAgentPlatform(ctx context.Context, agent, platform string) (seeded bool, clearedSchedules int64, err error)
+	// ListAgentPlatforms 列出全部 Agent 平台绑定关系（按 agent 升序）。
+	ListAgentPlatforms(ctx context.Context) ([]entity.AgentPlatform, error)
+	// DeleteAllPluginSchedules 清空全部未执行的插件定时计划并返回清理条数（供平台绑定切换时消除跨平台残留计划）。
+	DeleteAllPluginSchedules(ctx context.Context) (int64, error)
 
 	// Close 关闭数据库连接。
 	Close() error

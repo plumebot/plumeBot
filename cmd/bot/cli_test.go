@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"plumebot/internal/domain/entity"
+	"plumebot/internal/infra/sqlite"
 )
 
 const validMinimalConfig = `bot:
@@ -173,4 +177,194 @@ func TestCLILDFlagsBuild(t *testing.T) {
 	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
 		t.Fatalf("只读检查不应创建缺失文件: %v", err)
 	}
+
+	bindCmd := exec.Command(binPath, "--bind-platform", "qqbot")
+	bindCmd.Dir = tmpDir
+	bindOut, err := bindCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("--bind-platform 执行失败: %v\n%s", err, string(bindOut))
+	}
+	if !strings.Contains(string(bindOut), "onebot -> qqbot") {
+		t.Fatalf("--bind-platform 输出异常: %q", string(bindOut))
+	}
+}
+
+func TestHandleCLIBindPlatform(t *testing.T) {
+	t.Run("无记录切onebot保留既有定时计划_跨平台切换自动清理_同平台重复不清理", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		dataDir := filepath.Join(dir, "data")
+		if err := os.WriteFile(cfgPath, []byte("agent:\n  name: AlphaBot\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		seedSchedule := func(id string) {
+			t.Helper()
+			s, err := sqlite.Open(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.UpsertPluginSchedule(context.Background(), entity.PluginSchedule{
+				Plugin: "remind", ID: id, FireAt: 2500, GroupID: "123456", UserID: "10001", CreatedAt: 1000,
+			}, 10, 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		countSchedules := func() int {
+			t.Helper()
+			s, err := sqlite.Open(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			list, err := s.ListPluginSchedules(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(list)
+		}
+		readBoundPlatform := func(agent string) string {
+			t.Helper()
+			s, err := sqlite.Open(dataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ap, err := s.GetAgentPlatform(context.Background(), agent)
+			if err != nil {
+				t.Fatalf("读取 %s 平台绑定失败: %v", agent, err)
+			}
+			return ap.Platform
+		}
+
+		// 1. 预置存量 onebot 定时计划，无 agent_platform 记录时执行 --bind-platform onebot：不清理计划。
+		seedSchedule("legacy-1")
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--bind-platform", "onebot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("期望成功，实际 handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if got := readBoundPlatform("AlphaBot"); got != entity.PlatformOneBot {
+			t.Fatalf("绑定平台 = %q，期望 onebot", got)
+		}
+		if n := countSchedules(); n != 1 {
+			t.Fatalf("绑定为默认同平台 onebot 不应清理既有计划，剩余=%d", n)
+		}
+
+		// 2. onebot -> qqbot：跨平台切换，清理存量计划并在输出中报告条数与重启提示。
+		out.Reset()
+		errBuf.Reset()
+		handled, code = handleCLIWithPaths([]string{"--bind-platform", "qqbot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("切换 qqbot 失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if got := readBoundPlatform("AlphaBot"); got != entity.PlatformQQBot {
+			t.Fatalf("绑定平台 = %q，期望 qqbot", got)
+		}
+		if n := countSchedules(); n != 0 {
+			t.Fatalf("跨平台切换后 plugin_schedules 应清空，剩余=%d", n)
+		}
+		if !strings.Contains(out.String(), "onebot -> qqbot") || !strings.Contains(out.String(), "1 条") || !strings.Contains(out.String(), "重启") {
+			t.Fatalf("stdout 提示信息不完整: %q", out.String())
+		}
+
+		// 3. qqbot -> qqbot：同平台重复绑定，不应误清 qqbot 新建的定时计划。
+		seedSchedule("qqbot-1")
+		out.Reset()
+		errBuf.Reset()
+		handled, code = handleCLIWithPaths([]string{"--bind-platform", "qqbot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("重复绑定 qqbot 失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if n := countSchedules(); n != 1 {
+			t.Fatalf("同平台重复绑定不应清理计划，剩余=%d", n)
+		}
+
+		// 4. qqbot -> onebot：切回 onebot，清理 qqbot 期间的定时计划。
+		out.Reset()
+		errBuf.Reset()
+		handled, code = handleCLIWithPaths([]string{"--bind-platform", "onebot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("切回 onebot 失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if got := readBoundPlatform("AlphaBot"); got != entity.PlatformOneBot {
+			t.Fatalf("绑定平台 = %q，期望 onebot", got)
+		}
+		if n := countSchedules(); n != 0 {
+			t.Fatalf("qqbot -> onebot 应清理计划，剩余=%d", n)
+		}
+	})
+
+	t.Run("缺失config.yaml时兜底默认AgentName且不创建配置文件", func(t *testing.T) {
+		dir := t.TempDir()
+		missingCfg := filepath.Join(dir, "config.yaml")
+		dataDir := filepath.Join(dir, "data")
+
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--bind-platform", "qqbot"}, &out, &errBuf, missingCfg, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("缺失 config.yaml 时应兜底 PlumeBot 成功绑定: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if _, err := os.Stat(missingCfg); !os.IsNotExist(err) {
+			t.Fatalf("--bind-platform 不应创建缺失的 config.yaml: %v", err)
+		}
+
+		s, err := sqlite.Open(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ap, err := s.GetAgentPlatform(context.Background(), "PlumeBot")
+		if err != nil || ap.Platform != entity.PlatformQQBot {
+			t.Fatalf("默认 Agent 绑定结果不符: %+v err=%v", ap, err)
+		}
+	})
+
+	t.Run("配置残留bot.platform=qqbot时切回onebot输出预检提醒", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		dataDir := filepath.Join(dir, "data")
+		if err := os.WriteFile(cfgPath, []byte("bot:\n  platform: qqbot\nagent:\n  name: AlphaBot\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--bind-platform", "onebot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("期望成功，实际 handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "bot.platform=qqbot") {
+			t.Fatalf("切回 onebot 时应提示检查残留 bot.platform=qqbot 配置，实际输出: %q", out.String())
+		}
+	})
+
+	t.Run("非法枚举与参数冲突返回对应错误码", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		dataDir := filepath.Join(dir, "data")
+
+		// 非法枚举 -> exitCode 1
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--bind-platform", "wechat"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 1 {
+			t.Fatalf("非法枚举期望 handled=true code=1，实际 %v/%d stderr=%q", handled, code, errBuf.String())
+		}
+
+		// 空值、缺失值、多标志冲突 -> exitCode 2
+		for _, badArgs := range [][]string{
+			{"--bind-platform="},
+			{"--bind-platform", "   "},
+			{"--bind-platform"},
+			{"--version", "--bind-platform", "onebot"},
+			{"--check-config", cfgPath, "--bind-platform", "onebot"},
+		} {
+			out.Reset()
+			errBuf.Reset()
+			handled, code = handleCLIWithPaths(badArgs, &out, &errBuf, cfgPath, dataDir)
+			if !handled || code != 2 {
+				t.Errorf("args=%v 期望 handled=true code=2，实际 %v/%d stderr=%q", badArgs, handled, code, errBuf.String())
+			}
+		}
+	})
 }

@@ -353,11 +353,67 @@ func TestLoadAdminSection(t *testing.T) {
 // 嵌入的默认配置应包含全部配置节（与 Config 结构对应）。
 func TestDefaultYAMLHasAllSections(t *testing.T) {
 	content := string(defaultConfigYAML)
-	for _, section := range []string{"bot:", "onebot:", "log:", "control:", "middleware:", "rate_limit:", "llm:", "models:", "chat_model:", "vision_model:", "prompt:", "native_multimodal:", "tools:", "agent:", "admin:", "update:"} {
+	for _, section := range []string{"bot:", "platform:", "onebot:", "qqbot:", "app_id:", "client_secret:", "sandbox:", "log:", "control:", "middleware:", "rate_limit:", "llm:", "models:", "chat_model:", "vision_model:", "prompt:", "native_multimodal:", "tools:", "agent:", "admin:", "update:"} {
 		if !strings.Contains(content, section) {
 			t.Errorf("默认配置缺少 %q 节", section)
 		}
 	}
+}
+
+// bot.platform 与 qqbot 段（P9-002）解析、空值保留及 PLUMEBOT_QQBOT_* 环境变量覆盖。
+func TestLoadQQBotAndPlatformConfig(t *testing.T) {
+	t.Run("解析文件值且空platform不做Go侧兜底", func(t *testing.T) {
+		t.Setenv(EnvQQBotAppID, "")
+		t.Setenv(EnvQQBotSecret, "")
+
+		path := writeTempConfig(t,
+			"bot:\n  name: BotA\n  platform: \"\"\n"+
+				"qqbot:\n  app_id: \"10203040\"\n  client_secret: \"sec-file\"\n  sandbox: true\n")
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("加载配置失败: %v", err)
+		}
+		if cfg.Bot.Platform != "" {
+			t.Fatalf("空 bot.platform 不应被 Go 侧改写，实际 %q", cfg.Bot.Platform)
+		}
+		if cfg.QQBot.AppID != "10203040" || cfg.QQBot.ClientSecret != "sec-file" || !cfg.QQBot.Sandbox {
+			t.Fatalf("qqbot 段解析不符: %+v", cfg.QQBot)
+		}
+	})
+
+	t.Run("PLUMEBOT_QQBOT_APPID与SECRET非空覆盖文件值", func(t *testing.T) {
+		path := writeTempConfig(t,
+			"bot:\n  platform: qqbot\n"+
+				"qqbot:\n  app_id: \"file-id\"\n  client_secret: \"file-secret\"\n  sandbox: false\n")
+		t.Setenv(EnvQQBotAppID, "env-app-id")
+		t.Setenv(EnvQQBotSecret, "env-client-secret")
+
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("加载配置失败: %v", err)
+		}
+		if cfg.Bot.Platform != "qqbot" {
+			t.Fatalf("Bot.Platform = %q，期望 qqbot", cfg.Bot.Platform)
+		}
+		if cfg.QQBot.AppID != "env-app-id" || cfg.QQBot.ClientSecret != "env-client-secret" {
+			t.Fatalf("环境变量应覆盖 qqbot 凭证，实际 %+v", cfg.QQBot)
+		}
+	})
+
+	t.Run("环境变量为空时保留文件值", func(t *testing.T) {
+		path := writeTempConfig(t,
+			"qqbot:\n  app_id: \"keep-id\"\n  client_secret: \"keep-secret\"\n")
+		t.Setenv(EnvQQBotAppID, "")
+		t.Setenv(EnvQQBotSecret, "")
+
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("加载配置失败: %v", err)
+		}
+		if cfg.QQBot.AppID != "keep-id" || cfg.QQBot.ClientSecret != "keep-secret" {
+			t.Fatalf("空环境变量不应清空文件值，实际 %+v", cfg.QQBot)
+		}
+	})
 }
 
 // update 段（P8-002）解析与 IsEnabled 消费侧兜底。

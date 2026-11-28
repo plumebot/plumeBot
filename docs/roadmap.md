@@ -16,6 +16,7 @@
 | 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 待实现，P6-005 ✅） |
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
 | 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | ✅（P8-001～P8-004 已完成） |
+| 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定表 + QQ 官方机器人 WebSocket 轻量接入 | 🔄（P9-001～P9-002 ✅，P9-003～P9-005 待实现） |
 
 ---
 
@@ -141,6 +142,21 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 | P8-002 | 配置校验与更新后首启按需补全 | `pkg/config` 新增 `update` 段（`enabled`/`repo`/`proxy_url`/`mirrors`/`allow_prerelease`，遵守 B-006 双处同步）+ `data/.update_pending` 标记门控 + 基于 `gopkg.in/yaml.v3` `yaml.Node` 的 AST 格式校验与缺失必要字段无损补全（保留注释、严禁回写 env 覆盖值、`.bak` 备份原子写盘）+ 硬必填校验 + 单测 | P0 | pkg/config | P8-001 完成 | 普通启动不改 `config.yaml`；带更新标记时仅补缺失必要字段并保留注释且不泄露密钥；损坏 YAML 报错不覆写；单测全绿 | ✅ |
 | P8-003 | 自更新引擎与跨平台优雅重启 | `domain.UpdateProvider`/`UpdateService` 与纯实体 + `infra/updater`（直连/代理/镜像两阶段回退、SHA256 校验、防 Zip Slip 解压、子进程预检、Windows `.old` 重命名回滚与 `CREATE_NEW_CONSOLE` 拉起 / Linux 原子覆盖与 `syscall.Exec`）+ `service/update`（5 分钟缓存、仅升不降过滤、异步状态机、并发互斥锁）+ `cmd/bot/main.go` 优雅关闭重启链路与起始端口短重试 + 单测 | P0 | domain + infra/updater + service/update + cmd/bot | P8-001、P8-002 完成 | 单测覆盖 SemVer 仅升不降、API 失败切镜像、`dev` 禁更新、SHA256 校验、Zip Slip 防护、Windows 两步替换回滚；优雅重启不孤儿进程且端口不漂移 | ✅ |
 | P8-004 | 管理后端更新 API 与前端系统更新页 | `handler/web/handler_system.go` + `dto/request` & `dto/response` 挂载 `/api/v1/system/{version,releases,update,update/status}`（JWT 鉴权 + 审计 + 代理凭证脱敏）+ `static/index.html`「系统更新」页（版本展示、检查与选择新版本、进度条轮询、`/ping` 重启探测与自动刷新）+ `httptest` 单测 | P0 | handler/web + service/update | P8-003 完成 | 未鉴权 4011；并发/禁用/非法版本错误码正确；前端可查版本、选新版本、看进度并在重启后自动重连刷新；全量 `go build/vet/test` 全绿 | ✅ |
+
+---
+
+## 第九阶段｜多平台连接器与 QQ 官方机器人接入
+
+目标：引入可插拔 `domain.Connector` 连接器抽象与 `agent_platform` 绑定表，在零改动核心业务/AI 工具/存储架构的前提下，轻量自封装接入腾讯 QQ 官方机器人（OpenAPI v2 + WebSocket 长连接），并预留微信连接器同构演进路径。
+完整设计见 **`docs/qqbot-plan.md`**（已评审定案）。
+
+| 任务编号 | 任务名 | 内容 | 优先级 | 涉及模块 | 启动条件 | 验收标准 | 状态 |
+|---|---------|------|:---:|------|------|------|:--:|
+| P9-001 | 连接器接口与 `agent_platform` 绑定存储 | 定义 `domain.Connector`（内嵌 `SessionContextProvider`）与纯实体 `entity.AgentPlatform`；扩展 `domain.Storage` 绑定读写与 `DeleteAllPluginSchedules` 方法；新增 `007_agent_platform.sql` 迁移（含非空 `CHECK`）与 `sqlite/agent_platform.go`（非空校验 + SQL 常量入 `queries.go`）及单测 | P0 | domain + infra/sqlite | 第八阶段完成 | `007` 迁移幂等且拦截空白键值；`Get/Upsert/ListAgentPlatform` 与 `DeleteAllPluginSchedules` 单测全覆盖；`domain` 零外部依赖；`go build/vet/test` 通过 | ✅ |
+| P9-002 | 配置扩展、CLI 绑定切换与 `onebot` 可插拔接线 | `pkg/config` 新增 `bot.platform` 与 `qqbot` 段（`PLUMEBOT_QQBOT_*` 环境变量覆盖、两阶段 `Validate`、更新后 AST 补全，B-006 双处同步）；新增 `infra/onebot/connector.go` 薄包装（`BindHandlers` 两阶段解耦 `SelfID` 注入顺序，零数值范围拦截，既有文件 0 修改）；`cmd/bot` 实现连接器注册表、按 `cfg.Agent.Name` 查/seed `agent_platform`、有序排空优雅关闭与 `--bind-platform` CLI 标志（切换绑定平台时自动清理未执行 `plugin_schedules`）及单测 | P0 | pkg/config + infra/onebot + cmd/bot | P9-001 完成 | 存量配置无感 seed 为 `onebot` 并保留既有定时计划；切换平台自动清空未执行 `plugin_schedules`（同平台重复绑定不误清）；两阶段装配无循环依赖；`--check-config` 与 `--bind-platform` 正常；`onebot` 既有代码与单测零改动全绿 | ✅ |
+| P9-003 | `infra/qqbot` 通信底座与 11 位数字持久化映射 | 新增 `internal/infra/qqbot`：`migrations/001_id_map.sql` + `idmap.go`（`80000000001` 起点、并发缓存、双向查询）；`token.go`（`getAppAccessToken` 提前 60s 续期与 `401` 重刷）；`openapi.go`（正式/沙箱 REST v2 客户端）；`ws.go`（Gateway `op=10/2/0/1/11/6/7/9`、`READY` 同步记录 `session_id` 与 `d.user.id`、`IntentGroupAndC2C 1<<25`、异步派发、`ctx` 取消排空在途 Worker 退出）及本地 mock 单测 | P0 | infra/qqbot | P9-001 完成 | 零新增第三方依赖；`idmap` 并发去重与重启不回退序列号；`httptest` 与本地 WS 服务端覆盖鉴权、心跳、`READY`、`Resume`、`InvalidSession` 与 Worker 排空后关闭 |  |
+| P9-004 | `infra/qqbot` 业务收发适配闭合与主程序注册启用 | 实现 `convert.go`（`GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE` / `C2C_MESSAGE_CREATE`、昵称优先提取、前导空格剥离、`app_id`+`READY.user.id` 双标识 `@bot` 自识别与图片附件提取）、`sender.go`（被动 `msg_id`+`msg_seq`、限流/敏感词固定文案回复、主动发送护栏、两步传图、`未备案外链` 点号转义重试）、`group_manager.go`、`group_member.go` 与 `qqbot.go`；`cmd/bot` 注册 `"qqbot"` 与 `--lookup-qqbot-id` 及端到端单测 | P0 | infra/qqbot + cmd/bot | P9-002、P9-003 完成 | 消息进出对核心层零前缀穿透；双标识 `@bot` 自识别、被动/主动/发图/外链重试/权限降级单测全绿；`go build/vet/test -race` 全绿 |  |
+| P9-005 | 管理后端 Agent 平台绑定 API | `domain.Admin` / `service/admin` / `handler/web` 增加 `GET /api/v1/agent-platforms`、`GET /api/v1/agent-platforms/:agent` 与 `PUT /api/v1/agent-platforms/:agent`（JWT 鉴权 + 参数校验 + 平台变更自动清理未执行 `plugin_schedules` + 审计日志 + `dto` 映射）；前端页面保持 0 改动 | P1 | domain + service/admin + handler/web | P9-001 完成 | 未鉴权 4011；非法平台 4001；平台变更自动清理待执行计划并返回 `cleared_schedules`、同平台更新不误清；`httptest` 单测与全量检查通过 |  |
 
 ---
 

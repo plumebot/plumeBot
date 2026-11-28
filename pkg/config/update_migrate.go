@@ -25,6 +25,10 @@ type UpdatePendingInfo struct {
 // requiredAfterUpdateKeys 定义更新后首次启动需要确保存在于 config.yaml 中的必要键路径。
 // 未列入此表的可选字段不强行写入磁盘，继续由消费方使用默认常量兜底。
 var requiredAfterUpdateKeys = [][]string{
+	{"bot", "platform"},
+	{"qqbot", "app_id"},
+	{"qqbot", "client_secret"},
+	{"qqbot", "sandbox"},
 	{"update", "enabled"},
 	{"update", "repo"},
 	{"update", "proxy_url"},

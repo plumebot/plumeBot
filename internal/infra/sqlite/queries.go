@@ -317,4 +317,19 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlListPluginSchedules           = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules ORDER BY fire_at, plugin, id`
 	sqlListDuePluginSchedules        = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules WHERE fire_at <= ? ORDER BY fire_at, plugin, id`
 	sqlDeletePluginSchedulesByPlugin = `DELETE FROM plugin_schedules WHERE plugin = ?`
+	sqlDeleteAllPluginSchedules      = `DELETE FROM plugin_schedules`
+
+	// ── agent_platform ──
+
+	sqlGetAgentPlatform = `SELECT agent, platform, active_platform, updated_at FROM agent_platform WHERE agent = ?`
+
+	sqlUpsertAgentPlatform = `INSERT INTO agent_platform (agent, platform, active_platform, updated_at) VALUES (?, ?, ?, ?)
+	 ON CONFLICT(agent) DO UPDATE SET
+	 platform=excluded.platform,
+	 active_platform=CASE WHEN excluded.active_platform <> '' THEN excluded.active_platform ELSE agent_platform.active_platform END,
+	 updated_at=excluded.updated_at`
+
+	sqlSetActiveAgentPlatform = `UPDATE agent_platform SET platform = ?, active_platform = ?, updated_at = ? WHERE agent = ?`
+
+	sqlListAgentPlatforms = `SELECT agent, platform, active_platform, updated_at FROM agent_platform ORDER BY agent`
 )
