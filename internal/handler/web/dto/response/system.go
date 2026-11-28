@@ -45,3 +45,9 @@ type UpdateStatus struct {
 	StartedAt       string `json:"started_at,omitempty"`
 	UpdatedAt       string `json:"updated_at,omitempty"`
 }
+
+// SystemRestart 优雅重启触发响应（POST /api/v1/system/restart）。
+type SystemRestart struct {
+	Restarting bool   `json:"restarting"`
+	Message    string `json:"message"`
+}

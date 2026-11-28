@@ -37,4 +37,6 @@ type UpdateService interface {
 	StartUpdate(ctx context.Context, by, targetTag string) (entity.UpdateStatus, error)
 	// Status 返回当前异步更新状态机的最新快照。
 	Status() entity.UpdateStatus
+	// RequestRestart 发起一键优雅重启（与在线更新任务互斥，更新进行中返回 entity.ErrUpdateInProgress）。
+	RequestRestart(ctx context.Context, by string) error
 }

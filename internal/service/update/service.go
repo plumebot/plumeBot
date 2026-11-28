@@ -198,6 +198,40 @@ func (s *Service) Status() entity.UpdateStatus {
 	return s.status
 }
 
+// RequestRestart 发起一键优雅重启（与在线更新任务互斥，更新或重启进行中返回 entity.ErrUpdateInProgress）。
+// 不受 update.enabled 或 dev 版本限制，供管理面在跨平台切换或修改平台连接凭证后触发重启。
+func (s *Service) RequestRestart(ctx context.Context, by string) error {
+	if s.onRestart == nil {
+		return fmt.Errorf("%w: 当前实例未配置自动重启句柄", entity.ErrUpdateDisabled)
+	}
+
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return entity.ErrUpdateInProgress
+	}
+	now := s.now()
+	s.running = true
+	s.status = entity.UpdateStatus{
+		Stage:     entity.UpdateStageRestarting,
+		Message:   "服务正在优雅重启…",
+		StartedAt: now,
+		UpdatedAt: now,
+	}
+	s.mu.Unlock()
+
+	logger.From(ctx).Info("发起系统优雅重启",
+		logger.S("admin_identity", by),
+		logger.S("by", by),
+		logger.S("version", s.current.Version))
+
+	go func(delay time.Duration, fn func()) {
+		time.Sleep(delay)
+		fn()
+	}(s.restartDelay, s.onRestart)
+	return nil
+}
+
 func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
 	bgCtx, cancel := context.WithTimeout(context.Background(), s.updateTimeout)
 	defer cancel()

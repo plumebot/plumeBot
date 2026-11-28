@@ -324,6 +324,7 @@ func TestResourceAuthRequired(t *testing.T) {
 		"/api/v1/groups/configs", "/api/v1/personas", "/api/v1/groups/g1/profile",
 		"/api/v1/groups/g1/jargons", "/api/v1/member-facts", "/api/v1/sessions/g1/state",
 		"/api/v1/sessions", "/api/v1/sessions/g1/window",
+		"/api/v1/platforms/configs", "/api/v1/agent-platforms",
 		"/api/v1/system/version", "/api/v1/system/releases", "/api/v1/system/update/status",
 	} {
 		if status, _ := doJSON(t, r, http.MethodGet, path, "", nil); status != http.StatusUnauthorized {

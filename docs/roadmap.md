@@ -16,7 +16,8 @@
 | 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 待实现，P6-005 ✅） |
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
 | 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | ✅（P8-001～P8-004 已完成） |
-| 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定表 + QQ 官方机器人 WebSocket 轻量接入 | 🔄（P9-001～P9-004 ✅，P9-005 待实现） |
+| 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定与配置入库 + QQ 官方机器人 WebSocket 轻量接入 + 管理 API 与优雅重启 | ✅（P9-001～P9-005 已完成） |
+| 第十阶段 | 多 Agent 管理、LLM 配置入库与管理控制台 | LLM 模型池与多 Agent 入库 + 同平台热重载 + Angel White 一体化前端控制台 | 📝（P10-001～P10-003 待实现） |
 
 ---
 
@@ -156,7 +157,20 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 | P9-002 | 配置扩展、CLI 绑定切换与 `onebot` 可插拔接线 | `pkg/config` 新增 `bot.platform` 与 `qqbot` 段（`PLUMEBOT_QQBOT_*` 环境变量覆盖、两阶段 `Validate`、更新后 AST 补全，B-006 双处同步）；新增 `infra/onebot/connector.go` 薄包装（`BindHandlers` 两阶段解耦 `SelfID` 注入顺序，零数值范围拦截，既有文件 0 修改）；`cmd/bot` 实现连接器注册表、按 `cfg.Agent.Name` 查/seed `agent_platform`、有序排空优雅关闭与 `--bind-platform` CLI 标志（切换绑定平台时自动清理未执行 `plugin_schedules`）及单测 | P0 | pkg/config + infra/onebot + cmd/bot | P9-001 完成 | 存量配置无感 seed 为 `onebot` 并保留既有定时计划；切换平台自动清空未执行 `plugin_schedules`（同平台重复绑定不误清）；两阶段装配无循环依赖；`--check-config` 与 `--bind-platform` 正常；`onebot` 既有代码与单测零改动全绿 | ✅ |
 | P9-003 | `infra/qqbot` 通信底座与 11 位数字持久化映射 | 新增 `internal/infra/qqbot`：`migrations/001_id_map.sql` + `idmap.go`（`80000000001` 起点、并发缓存、双向查询）；`token.go`（`getAppAccessToken` 提前 60s 续期与 `401` 重刷）；`openapi.go`（正式/沙箱 REST v2 客户端）；`ws.go`（Gateway `op=10/2/0/1/11/6/7/9`、`READY` 同步记录 `session_id` 与 `d.user.id`、`IntentGroupAndC2C 1<<25`、异步派发、`ctx` 取消排空在途 Worker 退出）及本地 mock 单测 | P0 | infra/qqbot | P9-001 完成 | 零新增第三方依赖；`idmap` 并发去重与重启不回退序列号；`httptest` 与本地 WS 服务端覆盖鉴权、心跳、`READY`、`Resume`、`InvalidSession` 与 Worker 排空后关闭 | ✅ |
 | P9-004 | `infra/qqbot` 业务收发适配闭合与主程序注册启用 | 实现 `convert.go`（`GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE` / `C2C_MESSAGE_CREATE`、昵称优先提取、前导空格剥离、`app_id`+`READY.user.id` 双标识 `@bot` 自识别与图片附件提取）、`sender.go`（被动 `msg_id`+`msg_seq`、限流/敏感词固定文案回复、主动发送护栏、两步传图、`未备案外链` 点号转义重试）、`group_manager.go`、`group_member.go` 与 `qqbot.go`；`cmd/bot` 注册 `"qqbot"` 与 `--lookup-qqbot-id` 及端到端单测 | P0 | infra/qqbot + cmd/bot | P9-002、P9-003 完成 | 消息进出对核心层零前缀穿透；双标识 `@bot` 自识别、被动/主动/发图/外链重试/权限降级单测全绿；`go build/vet/test -race` 全绿 | ✅ |
-| P9-005 | 管理后端 Agent 平台绑定 API | `domain.Admin` / `service/admin` / `handler/web` 增加 `GET /api/v1/agent-platforms`、`GET /api/v1/agent-platforms/:agent` 与 `PUT /api/v1/agent-platforms/:agent`（JWT 鉴权 + 参数校验 + 平台变更自动清理未执行 `plugin_schedules` + 审计日志 + `dto` 映射）；前端页面保持 0 改动 | P1 | domain + service/admin + handler/web | P9-001 完成 | 未鉴权 4011；非法平台 4001；平台变更自动清理待执行计划并返回 `cleared_schedules`、同平台更新不误清；`httptest` 单测与全量检查通过 |  |
+| P9-005 | 平台连接配置入库、平台绑定 API 与优雅重启 API | ① `008_platform_configs.sql` 持久化 `onebot`/`qqbot` 连接配置（首启从原始 `config.yaml` 无感 Seed、env 最高优叠加且不落库、`cmd/bot` 启动读取接线）；② `domain.Admin` / `service/admin` / `handler/web` 增加 `/api/v1/platforms/configs`（密钥脱敏、留空保留原值、`clear_*` 清空与就绪校验）与 `/api/v1/agent-platforms`（平台变更同步清理未执行 `plugin_schedules`）；③ `domain.UpdateService.RequestRestart` / `POST /api/v1/system/restart`（与在线更新互斥、审计后延迟触发 `restartCh` 优雅重启）；第九阶段内前端页面保持 0 改动 | P1 | domain + infra/sqlite + pkg/config + cmd/bot + service/admin + service/update + handler/web | P9-001、P9-004 完成 | 未鉴权 4011；密钥掩码零明文泄露且 env 不落库；非法平台/URL 返回 4001；平台变更自动清理待执行计划并返回 `cleared_schedules`、同平台更新不误清；更新中触发重启返回 4091；`httptest` 单测与全量检查通过 | ✅ |
+
+---
+
+## 第十阶段｜多 Agent 管理、LLM 配置入库与管理控制台
+
+目标：将 LLM 模型端点池、全局向量设置与多智能体配置（含模型、温度、预算、启用工具与绑定关系）迁入 SQLite 数据库，实现同平台免重启热重载，并将管理控制台升级为延续 Angel White 视觉语言的一体化「智能体与人格」及「模型与平台」管理界面。
+完整设计见 **`docs/agent-llm-admin-plan.md`**（已评审定案）。
+
+| 任务编号 | 任务名 | 内容 | 优先级 | 涉及模块 | 启动条件 | 验收标准 | 状态 |
+|---|---------|------|:---:|------|------|------|:--:|
+| P10-001 | LLM 模型池与多 Agent 存储底座 + 首启无感迁移 | ① 新增 `009_agents_and_llm.sql`（`llm_models`、`llm_settings` 单行全局表、`agents` 主表及 `idx_agents_single_active` 部分唯一索引）；② 实现单条 `LEFT JOIN` 聚合查询（一次查询取齐 `agents`+`persona`+`agent_platform`，无 N+1 查询）与单事务 CRUD（模型被引用禁删、活跃 Agent 禁删、激活切换跨平台清理 `plugin_schedules`）；③ 启动期从原始未叠加 env 的 `config.yaml` 自动 Seed（`PLUMEBOT_APIKEY_*` 绝不落库）、`cmd/bot` 按 DB 活跃 Agent 与模型池装配、`--bind-platform` 适配活跃 Agent、`pkg/config/validate.go` 兼容纯 DB 托管场景 | P0 | domain + infra/sqlite + pkg/config + cmd/bot | 第九阶段完成 | 迁移幂等且 `idx_agents_single_active` 强约束全局唯一活跃；老配置无感 Seed 且 env 密钥不落库；被引用模型与活跃 Agent 删除返回 `ErrConflict`；`LEFT JOIN` 聚合与 CLI/Validate 单测及全量检查通过 |  |
+| P10-002 | LLM 与多 Agent 管理 API + 同平台运行时热重载 | ① 在 `domain` 定义消费侧接口 `AgentRuntimeReloader`（`ReloadActiveAgent`），在 `cmd/bot` 以并发安全代理包装 `EinoAgent` / `EinoSummarizer` 及 `MemoryService.UpdateAgentRuntime`（视觉模型未变保留描述缓存；先验构建失败不污染线上实例）；② 扩展 `domain.Admin` / `service/admin` / `handler/web` 实现 `/api/v1/llm/models`（掩码脱敏与热重载联动）、`/api/v1/llm/settings`（附带 `available_tools` 清单，改 `timeout_seconds` 热重载、改向量配置返回 `restart_required`）及 `/api/v1/agents`（增删改与 `PUT /:name/activate`：同平台即时热切换免重启、跨平台清定时计划并返回 `restart_required: true`），保留 `/api/v1/personas` 兼容 | P0 | domain + service/admin + service/memory + handler/web + cmd/bot | P10-001 完成 | 密钥零明文泄露；改活跃 Agent 模型/温度/工具及同平台切 Agent 即时生效且构建失败自动回滚保护；跨平台切 Agent 清理定时计划并标 `restart_required: true`；`httptest` + `-race` 全绿 |  |
+| P10-003 | Angel White 前端控制台（智能体与人格 + 模型与平台 + 一键重启） | ① 严格延续 Angel White / Seraph Orrery 视觉风格与响应式规范（零外部 UI 库），在「行为与灵魂 · ANIMA」下将 `PersonaTab.vue` 升级为一体化「智能体与人格」页（Agent 卡片矩阵、当前生效标识、新建/激活/删除及四段式同页编辑：人设 + 模型预算 + 工具开关 + 平台绑定）；② 在「系统 · SYSTEMA」下新增「模型与平台」Tab（模型端点池管理、全局推理/向量设置、`OneBot` & `QQ 官方机器人` 连接凭证脱敏配置）；③ 接入全局需重启提示横幅与「立即优雅重启」闭环（复用 `/ping` 探活自动重连刷新），同步 `SystemTab.vue` 重启按钮、`OraclePalette` 神谕索引及文档台账 | P0 | web + docs | P10-002 完成 | `npm run build` 零错误；移动端 768px 布局与深浅天穹相位正常；前端完整走通新增/激活 Agent、配置模型/工具/平台凭证、热生效与一键重启重连刷新闭环；全量后端与文档校验通过 |  |
 
 ---
 

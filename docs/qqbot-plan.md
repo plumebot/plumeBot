@@ -1,8 +1,8 @@
 # PlumeBot 多平台连接器扩展与 QQ 官方机器人接入计划书
 
-> 状态：**计划书（已评审定案；P9-001～P9-004 已落地，P9-005 待实现）**
+> 状态：**已落地（P9-001～P9-005 全部完成；后续多 Agent 与前端见 [agent-llm-admin-plan.md](agent-llm-admin-plan.md)）**
 > 日期：2026-11-28
-> 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[admin-web-api-plan.md](admin-web-api-plan.md)、[auto-update-plan.md](auto-update-plan.md)、[CLAUDE.md](../CLAUDE.md)
+> 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[agent-llm-admin-plan.md](agent-llm-admin-plan.md)、[admin-web-api-plan.md](admin-web-api-plan.md)、[auto-update-plan.md](auto-update-plan.md)、[CLAUDE.md](../CLAUDE.md)
 > 本文档只做**架构、协议转换、数据模型与接口设计**，不含业务代码实现。
 
 ---
@@ -12,7 +12,7 @@
 PlumeBot 当前通过 `internal/infra/onebot` 封装 ZeroBot v1.8.2，以 OneBot v11 正向 WebSocket 连接 NapCat 运行。为了解除对 NapCat 的强制依赖、原生接入腾讯 **QQ 官方机器人（OpenAPI v2 + WebSocket 长连接）**，并为未来平滑扩展**微信**等 IM 平台打好基础，本期规划遵循以下五个核心设计目标：
 
 1. **解除 NapCat 强绑定**：在不破坏存量 NapCat（OneBot v11）用户任何配置与历史数据的前提下，原生支持 QQ 官方机器人，保持 PlumeBot 单二进制即开即用与在线自更新优势，不引入外部桥接网关进程（如 Satori / OneBot v12 转发服务）。
-2. **一个 Agent 绑定一个平台**：在 SQLite 中建立独立的 `agent_platform` 关系表（按 `agent` 名称 1:1 绑定平台）。本期前端不新增“创建/切换 Agent”页面，但底层绑定模型直接支持未来多 Agent 动态管理。
+2. **一个 Agent 绑定一个平台**：在 SQLite 中建立独立的 `agent_platform` 关系表（按 `agent` 名称 1:1 绑定平台）。第九阶段收官 `P9-005` 扩展引入 `platform_configs` 表完成连接器配置入库与管理 API 闭环；前端「智能体与人格」及「模型与平台」一体化界面及多 Agent 动态管理顺延至紧接其后的第十阶段（见 [agent-llm-admin-plan.md](agent-llm-admin-plan.md)）。
 3. **内部 100% 零感知（数据库 / 业务编排 / Prompt / AI 工具不受影响）**：
    - 不在内部业务与存储中拼接 `qqbot:` 字符串前缀，也不拆分主业务数据库；
    - 通过 `infra/qqbot` 边界的 **11 位纯数字透明映射（`800` 号段）** 与昵称提取，使内部流转的群号、用户 ID、Prompt 说话人标识（`[80000000002(昵称)]: 内容`）与 AI Tool 入参格式保持完全统一；
@@ -41,12 +41,12 @@ PlumeBot 当前通过 `internal/infra/onebot` 封装 ZeroBot v1.8.2，以 OneBot
   - 出站发送适配（仅在发送瞬间还原 `<@openid>`、绑定原事件 `msg_id` + 原子递增 `msg_seq` 被动回复、主动推送、两步法富媒体图片上传、`未备案外链拦截` 点号转义重试）；
   - 群管动作与群成员列表读取（支持开关与角色护栏、显式权限报错与 fail-closed 降级）。
 - **配置与运维工具**：`pkg/config` 扩展 `bot.platform` 与 `qqbot` 段（含环境变量覆盖、两阶段校验、更新后 AST 无损补全）；`cmd/bot/cli.go` 新增 `--bind-platform` 与 `--lookup-qqbot-id`。
-- **管理后端预留接口**：`domain.Admin` / `service/admin` / `handler/web` 增加 `GET/PUT /api/v1/agent-platforms`（仅提供后端 API 与单测，为后续多 Agent 前端设置预留）。
+- **管理后端接口（`P9-005` 扩充收官）**：`008_platform_configs.sql`（`onebot` / `qqbot` 连接配置入库、首启无感 Seed 与环境变量叠加）+ `cmd/bot` 启动读取接线；`domain.Admin` / `service/admin` / `handler/web` 增加 `/api/v1/platforms/configs`（凭证脱敏读写与就绪态检测）与 `/api/v1/agent-platforms`（平台绑定与跨平台清理 `plugin_schedules`）；`domain.UpdateService` / `service/update` / `handler/web` 增加 `POST /api/v1/system/restart` 一键优雅重启端点。
 
 ### 本期不包含（明确排除）
 
 - **QQ 官方 Webhook（HTTPS 回调 + Ed25519 验签）接入**：本期仅支持免公网 IP/域名的 WebSocket 长连接模式。
-- **前端新增/删除多 Agent 管理页面**：`web/` 前端页面保持 0 修改，后续规划多 Agent 界面时直接对接预留 API。
+- **前端界面改造与多 Agent/LLM 配置入库**：第九阶段内 `web/` 前端保持 0 修改；多 Agent 动态新增/激活、LLM 配置入库及 Angel White 前端控制面板（`P10-001`～`P10-003`）已独立规划为第十阶段，详见 [agent-llm-admin-plan.md](agent-llm-admin-plan.md)。
 - **跨 NapCat 真实 QQ 号与官方 `openid` 的历史记忆自动合并**：因腾讯官方出于隐私保护绝不下发真实 QQ 号或群号，新旧平台账号记忆天然隔离、互不自动关联（详见 §5.4）。
 - **QQ 频道（Guild / Channel）子频道接口**：聚焦 QQ 群聊 v2 与单聊 C2C v2，不引入旧版频道事件与接口。
 - **微信连接器具体实现**：本期仅完成连接器抽象与 `810` 号段预留，不编写 `internal/infra/wechat/`。
@@ -86,12 +86,13 @@ flowchart TB
 | `internal/domain/storage.go` | **增量扩展** | 追加 `GetAgentPlatform`、`UpsertAgentPlatform`、`ListAgentPlatforms`、`DeleteAllPluginSchedules` |
 | `internal/domain/admin.go` | **增量扩展** | `domain.Admin` 追加 `ListAgentPlatforms`、`GetAgentPlatform`、`SetAgentPlatform` |
 | `internal/infra/sqlite/migrations/007_agent_platform.sql` | **新增迁移** | 创建 `agent_platform` 表 |
+| `internal/infra/sqlite/migrations/008_platform_configs.sql` | **新增迁移（P9-005）** | 创建 `platform_configs` 表，持久化 `onebot` / `qqbot` 平台连接配置 |
 | `internal/infra/sqlite/agent_platform.go` | **新增** | 实现 `agent_platform` 表 CRUD 与切换期 `plugin_schedules` 全量清理（DML 常量放入 `queries.go`） |
 | `internal/infra/onebot/connector.go` | **新增** | 薄适配器，使 OneBot 满足 `domain.Connector`（支持 `BindHandlers` 两阶段绑定，既有 `onebot` 文件 0 修改） |
 | `internal/infra/qqbot/` | **纯新增包** | 轻量自封装 QQ 官方机器人连接器（含私有 `idmap`、`token`、`openapi`、`ws`、`convert`、`sender`、`group_manager`、`group_member`） |
 | `pkg/config/` | **增量扩展** | 新增 `BotConfig.Platform`、`QQBotConfig`、`PLUMEBOT_QQBOT_*` 环境变量覆盖、校验及 AST 补全键 |
-| `cmd/bot/` | **增量改造** | 引入连接器注册表、按 `cfg.Agent.Name` 查/seed `agent_platform`、启动与退出调用 `Connector.Run`/`Close`、新增 CLI 运维标志 |
-| `internal/service/admin/` & `internal/handler/web/` | **增量扩展** | 增加 `/api/v1/agent-platforms` 只读与绑定更新端点（`dto` 接管 JSON） |
+| `cmd/bot/` | **增量改造** | 引入连接器注册表、按 `cfg.Agent.Name` 查/seed `agent_platform`、启动加载 `platform_configs`（叠加 env）、有序排空优雅关闭与 CLI 运维标志 |
+| `internal/service/admin/` & `internal/service/update/` & `internal/handler/web/` | **增量扩展（P9-005）** | 增加 `/api/v1/platforms/configs`（脱敏读写）、`/api/v1/agent-platforms`（绑定更新）与 `POST /api/v1/system/restart`（更新互斥优雅重启） |
 
 ### 3.3 零改动受保护模块清单
 
@@ -100,7 +101,7 @@ flowchart TB
 - `internal/service/event/`（中间件链、命令分发、出站清洗 `outbound.go`、定时调度 `schedule.go`）
 - `internal/service/memory/`（上下文窗口、Prompt 组装 `builder.go`、三级压缩、混合 RAG 召回 `recall.go`）
 - `internal/service/control/`（`mention` / `auto` 模式与五条状态规则）
-- `internal/service/agent/`、`internal/service/plugin/`、`internal/service/log/`、`internal/service/update/`
+- `internal/service/agent/`、`internal/service/plugin/`、`internal/service/log/`（`service/update` 仅在 `P9-005` 补充 `RequestRestart` 优雅重启入口，自更新下载与替换主逻辑零改动）
 - `internal/infra/ai/` 及 `internal/infra/ai/tools/`（`store_fact` / `learn_jargon` / `forget_fact` / `recall_memory` / `group_*` 全部工具）
 - `internal/infra/onebot/` 既有 6 个业务源码文件（`onebot.go` / `convert.go` / `sender.go` / `session_sender.go` / `group_manager.go` / `group_member.go`）及既有单测
 - `internal/handler/message.go`、`internal/handler/notice.go`
@@ -343,6 +344,8 @@ qqbot:
    - 若 `bot.platform` 为空或 `"onebot"`，允许 `qqbot` 段保持全空（存量 NapCat 用户零改动通过）。
 2. **运行期强校验（`qqbot.New`）**：
    - 当主程序查询 DB `agent_platform` 决定启用 `qqbot`（例如通过 `--bind-platform qqbot` 切换后但尚未填密钥）时，`qqbot.New` 校验 `app_id` 与 `client_secret` 非空，缺失则给出明确中文错误提示引导配置 `qqbot.app_id`/`qqbot.client_secret` 或设置 `PLUMEBOT_QQBOT_APPID`/`PLUMEBOT_QQBOT_SECRET`。
+3. **与 `P9-005` 平台配置入库衔接**：
+   - `P9-005` 落地 `008_platform_configs.sql` 后，`config.yaml` 中的 `onebot`、`qqbot` 与 `bot.self_id` 退化为首次启动无感 Seed 来源（使用未叠加环境变量的原始文件值写入库）；运行期构造连接器时以 DB `platform_configs` 为基础配置再叠加 `PLUMEBOT_SELFID` / `PLUMEBOT_QQBOT_APPID` / `PLUMEBOT_QQBOT_SECRET` 环境变量覆盖（环境变量值绝不写回数据库），详见 [agent-llm-admin-plan.md](agent-llm-admin-plan.md) §4.1。
 
 ---
 
@@ -474,15 +477,19 @@ internal/infra/qqbot/
 | `--bind-platform <onebot\|qqbot>` | 命令行切换当前 Agent 绑定平台 | 读取 `config.yaml` 获取 `agent.name`（空兜底 `PlumeBot`），打开 `data/plumebot.db`；若目标平台与当前生效平台不同（含无记录且目标非 `onebot`），先调用 `DeleteAllPluginSchedules` 清理未执行的跨平台定时计划再更新 `agent_platform`（同平台重复绑定不清理），输出变更与清理条数后 `exit 0`（提示重启生效） |
 | `--lookup-qqbot-id <800...\|openid>` | 双向反查映射记录（排障只读） | 只读打开 `data/qqbot_idmap.db`（库不存在提示无记录），支持输入 `800...` 查 `kind + openid`，或输入 `openid` 查全部匹配 `kind + short_id` |
 
-### 8.2 管理后端预留 API（`handler/web` + `service/admin`）
+### 8.2 管理后端 API 设计（`P9-005` 扩充收官：`handler/web` + `service/admin` + `service/update`）
 
-挂载在现有 JWT 鉴权组 `authed`（`/api/v1`）下，复用 `apiLimiter` 与审计日志，前端 `web/` 本期不做新增页面：
+挂载在现有 JWT 鉴权组 `authed`（`/api/v1`）下，复用 `apiLimiter` 与审计日志，第九阶段内前端 `web/` 保持 0 修改（前端控制台在第十阶段 `P10-003` 统一对接）：
 
 | 方法与路径 | 说明 | 请求 / 响应要点 |
 |---|---|---|
-| `GET /api/v1/agent-platforms` | 列出所有 Agent 平台绑定关系 | 返回 `{ items: [{ agent, platform, updated_at }], supported_platforms: ["onebot", "qqbot"] }` |
+| `GET /api/v1/platforms/configs` | 列出所有支持平台的连接配置视图 | 返回 `{ items: [PlatformConfigView] }`；`onebot.access_token` 与 `qqbot.client_secret` 仅返回 `*_set` 布尔标识与脱敏掩码（绝不明文回显），并附带 `env_overridden`、`ready: bool` 与 `missing_fields` |
+| `GET /api/v1/platforms/configs/:platform` | 查询指定平台连接配置 | 仅支持 `onebot` / `qqbot`（非法返回 400 / `CodeBadRequest(4001)`） |
+| `PUT /api/v1/platforms/configs/:platform` | 更新指定平台连接配置 | 校验格式（如 `onebot.ws_url` 为合法 `ws://` / `wss://`）；密钥字段留空时保留库中已有密钥，`clear_*=true` 时显式清空；落库记审计日志并返回 `{ config: PlatformConfigView, restart_required: bool }` |
+| `GET /api/v1/agent-platforms` | 列出所有 Agent 平台绑定关系 | 返回 `{ items: [{ agent, platform, active_platform, updated_at }], supported_platforms: ["onebot", "qqbot"], platform_readiness: { onebot: bool, qqbot: bool } }` |
 | `GET /api/v1/agent-platforms/:agent` | 查询指定 Agent 的平台绑定 | 不存在返回 HTTP 404 / `CodeNotFound(4041)` |
-| `PUT /api/v1/agent-platforms/:agent` | 更新（或创建）指定 Agent 的平台绑定 | 入参 `{ "platform": "qqbot" }`；校验 `agent` 非空与 `platform` 枚举合法（非法返回 400 / `CodeBadRequest(4001)`）；当目标平台与原绑定平台不同时先调用 `DeleteAllPluginSchedules` 清理未执行定时计划，再写入 DB、记审计日志并返回 `{ agent, platform, updated_at, cleared_schedules, restart_required: true }` |
+| `PUT /api/v1/agent-platforms/:agent` | 更新（或创建）指定 Agent 的平台绑定 | 入参 `{ "platform": "qqbot" }`；校验 `agent` 非空与 `platform` 枚举合法（非法返回 400 / `CodeBadRequest(4001)`）；当目标平台与原绑定平台不同时先调用 `DeleteAllPluginSchedules` 清理未执行定时计划，再写入 DB、记审计日志并返回 `{ agent, platform, active_platform, updated_at, cleared_schedules, restart_required: true }` |
+| `POST /api/v1/system/restart` | 一键优雅重启服务 | 与在线自更新任务互斥（更新中返回 HTTP 409 / `CodeConflict(4091)`）；记审计日志并延迟 ~500ms 触发 `restartCh` 走 `drainRuntime` + `updater.ExecRestart` 优雅重启，返回 `{ restarting: true, message }` |
 
 ---
 
@@ -510,7 +517,7 @@ internal/infra/qqbot/
   - `convert`：`GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE` / `C2C_MESSAGE_CREATE` 转换、`member_nickname` 优先回落 `username`、前导空格剥离、`<@openid>` 双标识（`app_id` 与 `READY.user.id`）识别 bot 自身与普通成员转 `[@800...]`、图片附件 URL 提取；
   - `sender`：被动回复 `msg_id` 携带与 `msg_seq` 原子递增（含限流/敏感词固定文案回复）、`@` 还原 `<@member_openid>`、两步法图片上传（`files` → `msg_type=7`）、外链风控错误自动点号转义重试、非 `qqbot` 映射 ID 主动发送安全拒绝；
   - `group_manager` / `group_member`：开关关闭拒绝、`set_card` 明确拒绝、`11253` 无权限返回错误且不泄露敏感信息、成员分页拉取与映射。
-- **`internal/service/admin` & `internal/handler/web` 单测**：`/api/v1/agent-platforms` JWT 4011 拦截、合法/非法平台枚举校验、平台变更时自动清理未执行 `plugin_schedules`（同平台更新不误清）并返回 `cleared_schedules` 与审计日志验证。
+- **`internal/service/admin` & `internal/service/update` & `internal/handler/web` & `008_platform_configs` 单测**：`008_platform_configs.sql` 迁移、首启从原始 YAML 无感 Seed 且不将环境变量密钥落盘；`/api/v1/platforms/configs` 密钥掩码零明文泄露、留空保留原值、`clear_*` 清空与非法 URL 校验；`/api/v1/agent-platforms` JWT 4011 拦截、合法/非法平台枚举校验、平台变更时自动清理未执行 `plugin_schedules`（同平台更新不误清）并返回 `cleared_schedules` 与审计日志验证；`POST /api/v1/system/restart` 重启触发及在线更新中互斥 `4091` 验证。
 - **全量回归门禁**：每完成一个子任务均执行 `go build ./... && go vet ./... && go test -race ./...`。
 
 ---
@@ -519,7 +526,7 @@ internal/infra/qqbot/
 
 | 项 | 决策主题 | 定案结论 |
 |---|---|---|
-| A | 多平台与 Agent 关系 | **一个 Agent 绑定一个平台**，绑定关系独立存库（`agent_platform` 表），前端暂不做新增 Agent 页面 |
+| A | 多平台与 Agent 关系 | **一个 Agent 绑定一个平台**，绑定关系独立存库（`agent_platform` 表）；第九阶段先行完成后端接口与平台配置入库，多 Agent 动态管理与前端页面承接至第十阶段（[agent-llm-admin-plan.md](agent-llm-admin-plan.md)） |
 | B | 外部协议选择 | **不换外部网关协议**（不迁 Satori / OneBot v12 / Gensokyo），保持单二进制直连与在线自更新优势 |
 | C | ZeroBot 框架处置 | **不替换不全局改写**，圈禁在 `internal/infra/onebot` 内部；新平台完全独立实现 |
 | D | QQ 官方接入方式 | **仅实现 WebSocket 长连接模式**（免公网 IP/域名/HTTPS），本期不含 Webhook |
@@ -528,15 +535,22 @@ internal/infra/qqbot/
 | G | 官方限制拼接时机 | `<@openid>`、`msg_id`/`msg_seq`、`Authorization: QQBot` 等官方限制**仅在 `infra/qqbot` 发送瞬间组装** |
 | H | 用户昵称与历史数据边界 | 入站保留 `member_nickname` / `username` 到 `SenderName`，Prompt 照常渲染 `[800...(昵称)]:`；存量 NapCat 真实 QQ 记忆与官方 `800...` 会话物理隔离、互不串台 |
 | I | 跨平台定时计划处置 | **切换绑定平台时主动清理未执行的 `plugin_schedules`**，`onebot` 不做任何数字号段猜测拦截（零误伤未来真实 QQ 号/靓号） |
+| J | 连接器底层配置全网页化 | `P9-005` 新增 `platform_configs` 表（`008_platform_configs.sql`）托管 `onebot` / `qqbot` 连接参数，API 出参强制掩码脱敏、留空不覆盖、环境变量最高优先级覆盖且不落库 |
+| K | 网页端一键优雅重启与阶段衔接 | 提供 `POST /api/v1/system/restart`（与在线更新互斥）支持跨平台变更一键重启；多 Agent / LLM 入库与 Angel White 前端控制台拆分为第十阶段 `P10-001`～`P10-003` |
 
 ---
 
 ## 12. roadmap 承接拆解
 
-在 [roadmap.md](roadmap.md) 新增「第九阶段｜多平台连接器与 QQ 官方机器人接入」，拆分为 5 个独立可验收任务（严格遵守一次只完成一个任务的执行规范）：
+在 [roadmap.md](roadmap.md) 中，「第九阶段｜多平台连接器与 QQ 官方机器人接入」包含 5 个独立可验收任务（严格遵守一次只完成一个任务的执行规范）：
 
 1. **P9-001**：`domain.Connector` 接口、`entity.AgentPlatform` 实体、`007_agent_platform.sql` 迁移（含非空 `CHECK`）、SQLite `agent_platform` CRUD 与 `DeleteAllPluginSchedules` 实现及单测；
 2. **P9-002**：`pkg/config` 扩展 `bot.platform` 与 `qqbot` 段（含 env 覆盖、校验、AST 补全）、`infra/onebot/connector.go` 薄包装（`BindHandlers` 两阶段绑定）、`cmd/bot` 连接器注册表/启动绑定解析/有序排空退出与 `--bind-platform` CLI 标志（切换平台自动清理未执行 `plugin_schedules`）及单测；
 3. **P9-003**：`internal/infra/qqbot` 通信底座（`800` 号段 `idmap` 持久化双向映射、`token` 自动续期、`openapi` v2 客户端、`ws` Gateway 状态机记录 `session_id`+`READY.user.id` 及在途 Worker 排空退出与本地 mock 单测）；
 4. **P9-004**：`internal/infra/qqbot` 业务适配闭合（`convert` 双标识 `@bot` 自识别、`sender` 被动/主动/限流敏感词兜底/两步发图/外链重试、`group_manager`、`group_member`、`qqbot`）、`cmd/bot` 注册 `"qqbot"` 与 `--lookup-qqbot-id` 及端到端单测；
-5. **P9-005**：`domain.Admin` / `service/admin` / `handler/web` 预留 `GET/PUT /api/v1/agent-platforms` 管理接口（平台变更同步清理未执行 `plugin_schedules`）与 `httptest` 单测（前端页面保持 0 改动）。
+5. **P9-005（扩充收官）**：`008_platform_configs.sql` 平台连接配置入库（首启无感 Seed + env 叠加不落库 + `cmd/bot` 启动接线）、`domain.Admin` / `service/admin` / `handler/web` 的 `/api/v1/platforms/configs` 与 `/api/v1/agent-platforms` 管理接口，以及 `domain.UpdateService.RequestRestart` / `POST /api/v1/system/restart` 优雅重启端点与全套单测（第九阶段内 `web/` 前端页面保持 0 改动）。
+
+后续紧接 **「第十阶段｜多 Agent 管理、LLM 配置入库与管理控制台」**（详见 [agent-llm-admin-plan.md](agent-llm-admin-plan.md)）：
+- **P10-001**：`009_agents_and_llm.sql`（`llm_models`、`llm_settings`、`agents` 与部分唯一索引）、单条 `LEFT JOIN` 聚合查询、首启从原始 YAML 无损 Seed、`--bind-platform` 适配活跃 Agent 与 `config.Validate` 兼容；
+- **P10-002**：`/api/v1/llm/*` 与 `/api/v1/agents/*` 管理接口及 `domain.AgentRuntimeReloader` 同平台免重启热重载引擎；
+- **P10-003**：Angel White Vue 3 前端控制台升级（「智能体与人格」一体化页 + 「模型与平台」页 + 需重启提示横幅与一键优雅重启重连闭环）。

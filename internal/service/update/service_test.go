@@ -387,3 +387,80 @@ func TestStartUpdateMirrorFallbackByTag(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestRestartAndUpdateMutex(t *testing.T) {
+	t.Run("dev版本且禁用更新时仍支持一键优雅重启并阻止并发", func(t *testing.T) {
+		restarted := make(chan struct{}, 2)
+		svc := NewService(Options{
+			Enabled:      false,
+			CurrentInfo:  version.BuildInfo{Version: "dev", OS: "linux", Arch: "amd64"},
+			RestartDelay: 5 * time.Millisecond,
+		}, nil, func() {
+			restarted <- struct{}{}
+		})
+
+		if err := svc.RequestRestart(context.Background(), "admin"); err != nil {
+			t.Fatalf("RequestRestart 应允许 dev/禁用更新环境触发重启, 实际: %v", err)
+		}
+		if st := svc.Status(); st.Stage != entity.UpdateStageRestarting {
+			t.Fatalf("触发重启后状态应为 restarting, 实际: %+v", st)
+		}
+
+		// 重启进行中禁止重复触发重启或并发发起在线更新。
+		if err := svc.RequestRestart(context.Background(), "admin"); !errors.Is(err, entity.ErrUpdateInProgress) {
+			t.Fatalf("重启进行中重复触发应返回 ErrUpdateInProgress, 实际: %v", err)
+		}
+
+		select {
+		case <-restarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("超时未调用 onRestart 回调")
+		}
+	})
+
+	t.Run("未配置onRestart句柄时返回ErrUpdateDisabled", func(t *testing.T) {
+		svc := NewService(Options{
+			Enabled:     true,
+			CurrentInfo: version.BuildInfo{Version: "v0.1.0", OS: "linux", Arch: "amd64"},
+		}, nil, nil)
+		if err := svc.RequestRestart(context.Background(), "admin"); !errors.Is(err, entity.ErrUpdateDisabled) {
+			t.Fatalf("未配置回调应返回 ErrUpdateDisabled, 实际: %v", err)
+		}
+	})
+
+	t.Run("在线更新进行中拒绝RequestRestart并阻止重启期间StartUpdate", func(t *testing.T) {
+		releaseFetch := make(chan struct{})
+		prov := &fakeProvider{
+			fetchFn: func(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
+				<-releaseFetch
+				return nil, "", errors.New("aborted")
+			},
+		}
+		svc := NewService(Options{
+			Enabled:      true,
+			CurrentInfo:  version.BuildInfo{Version: "v0.1.0", OS: "linux", Arch: "amd64"},
+			RestartDelay: 5 * time.Millisecond,
+		}, prov, func() {})
+
+		if _, err := svc.StartUpdate(context.Background(), "admin", "v0.2.0"); err != nil {
+			t.Fatalf("StartUpdate 失败: %v", err)
+		}
+		if err := svc.RequestRestart(context.Background(), "admin"); !errors.Is(err, entity.ErrUpdateInProgress) {
+			t.Fatalf("更新进行中触发重启应返回 ErrUpdateInProgress, 实际: %v", err)
+		}
+		close(releaseFetch)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for svc.Status().Stage != entity.UpdateStageFailed && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// 更新失败后恢复空闲，此时允许触发重启；进入重启中后禁止 StartUpdate。
+		if err := svc.RequestRestart(context.Background(), "admin"); err != nil {
+			t.Fatalf("更新失败恢复后应允许触发重启, 实际: %v", err)
+		}
+		if _, err := svc.StartUpdate(context.Background(), "admin", "v0.2.0"); !errors.Is(err, entity.ErrUpdateInProgress) {
+			t.Fatalf("重启进行中触发 StartUpdate 应返回 ErrUpdateInProgress, 实际: %v", err)
+		}
+	})
+}

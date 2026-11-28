@@ -332,4 +332,17 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlSetActiveAgentPlatform = `UPDATE agent_platform SET platform = ?, active_platform = ?, updated_at = ? WHERE agent = ?`
 
 	sqlListAgentPlatforms = `SELECT agent, platform, active_platform, updated_at FROM agent_platform ORDER BY agent`
+
+	// ── platform_configs ──
+
+	sqlGetPlatformConfig = `SELECT platform, config_json, updated_at FROM platform_configs WHERE platform = ?`
+
+	sqlUpsertPlatformConfig = `INSERT INTO platform_configs (platform, config_json, updated_at) VALUES (?, ?, ?)
+	 ON CONFLICT(platform) DO UPDATE SET
+	 config_json=excluded.config_json,
+	 updated_at=excluded.updated_at`
+
+	sqlSeedPlatformConfig = `INSERT OR IGNORE INTO platform_configs (platform, config_json, updated_at) VALUES (?, ?, ?)`
+
+	sqlListPlatformConfigs = `SELECT platform, config_json, updated_at FROM platform_configs ORDER BY platform`
 )

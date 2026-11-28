@@ -97,6 +97,13 @@ func run() (bool, string) {
 		logger.Fatal("打开 SQLite 失败", logger.Err(err))
 	}
 	defer storageInfra.Close()
+
+	// P9-005 平台连接配置入库：使用未叠加环境变量的原始 YAML 无感 Seed，
+	// 再以 DB 为基础配置并叠加环境变量（环境变量值绝不写回数据库）。
+	rawSeedCfg := cfg.RawWithoutEnv()
+	if err := seedAndLoadPlatformConfigs(ctx, storageInfra, cfg); err != nil {
+		logger.Fatal("初始化平台连接配置失败", logger.Err(err))
+	}
 	// base64:// 入链图片缓存：内容级去重落盘，URL 存路径闭合（base64 不入库原则）。
 	imgCache := imagecache.New(dataDir)
 
@@ -376,7 +383,7 @@ func run() (bool, string) {
 	// ListenAndServe/Serve 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, dataDir, exePath, storageInfra, memorySvc, updateSvc)
+		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, updateSvc)
 	} else {
 		web = startPingWeb(cfg.Admin.Port)
 	}
@@ -404,7 +411,7 @@ func run() (bool, string) {
 		logger.Info("收到退出信号，开始优雅关闭", logger.S("signal", sig.String()))
 	case <-restartCh:
 		shouldRestart = true
-		logger.Info("收到自更新重启信号，开始优雅关闭并拉起新版本")
+		logger.Info("收到服务重启信号，开始优雅关闭并重新拉起进程")
 	case runErr := <-runDone:
 		runAlreadyExited = true
 		if runErr != nil {
@@ -432,7 +439,7 @@ const (
 // JWT secret 解析 → admin service → 日志查询 service（infra/logfile 读 zap JSON 日志文件，
 // 架构 §17.6）→ handler/web.NewRouter → 端口扫描监听。
 // 返回的 *http.Server 供优雅关闭；全端口占用时返回 nil（打破 shutdown 判空）。
-func startAdminWeb(cfg config.Config, dataDir, exePath string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
+func startAdminWeb(cfg config.Config, rawSeedCfg config.Config, runtimePlatform, dataDir, exePath string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
 		logger.Fatal("解析 admin JWT 密钥失败", logger.Err(err))
@@ -443,7 +450,20 @@ func startAdminWeb(cfg config.Config, dataDir, exePath string, store domain.Stor
 	}
 	port := adminEffectivePort(cfg.Admin.Port)
 	mgr := jwt.NewManager(secret, ttl)
-	adminSvc := admin.NewService(store, memSvc, mgr)
+	seedOneBot := entity.OneBotPlatformConfig{
+		SelfID:      strings.TrimSpace(rawSeedCfg.Bot.SelfID),
+		WsURL:       strings.TrimSpace(rawSeedCfg.Onebot.WsURL),
+		AccessToken: strings.TrimSpace(rawSeedCfg.Onebot.AccessToken),
+	}
+	if seedOneBot.WsURL == "" {
+		seedOneBot.WsURL = config.DefaultWsURL
+	}
+	seedQQBot := entity.QQBotPlatformConfig{
+		AppID:        strings.TrimSpace(rawSeedCfg.QQBot.AppID),
+		ClientSecret: strings.TrimSpace(rawSeedCfg.QQBot.ClientSecret),
+		Sandbox:      rawSeedCfg.QQBot.Sandbox,
+	}
+	adminSvc := admin.NewService(store, memSvc, mgr, admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform))
 	// 日志浏览依赖：读取 pkg/logger 实际生效目录（~/.plumebot/logs）下的 JSON 日志文件。
 	logDir := logger.Dir()
 	logSvc := logsvc.New(logfile.New(logDir))

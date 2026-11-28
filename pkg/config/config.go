@@ -110,6 +110,8 @@ type Config struct {
 	Agent      AgentConfig      `mapstructure:"agent"`
 	Admin      AdminConfig      `mapstructure:"admin"`
 	Update     UpdateConfig     `mapstructure:"update"`
+
+	raw *Config `mapstructure:"-"`
 }
 
 // BotConfig 包含 bot 基础信息。
@@ -344,10 +346,55 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
+	rawSnap := cloneConfig(cfg)
+	cfg.raw = &rawSnap
 	applyEnvOverrides(&cfg, true)
 
 	logger.Info("配置加载完成", logger.S("path", path))
 	return &cfg, nil
+}
+
+// RawWithoutEnv 返回未叠加环境变量的原始文件配置快照，专供首启数据库 Seed 使用，
+// 确保环境变量覆盖的敏感密钥绝不会被持久化进 SQLite。
+// 若 Config 由测试代码直接构造而非 Load 加载，则回退返回当前值的深拷贝。
+func (c Config) RawWithoutEnv() Config {
+	if c.raw != nil {
+		return cloneConfig(*c.raw)
+	}
+	return cloneConfig(c)
+}
+
+func cloneConfig(c Config) Config {
+	cp := c
+	cp.raw = nil
+	if c.Middleware.SensitiveWords != nil {
+		cp.Middleware.SensitiveWords = append([]string(nil), c.Middleware.SensitiveWords...)
+	}
+	if c.LLM.RecallMinSimilarity != nil {
+		v := *c.LLM.RecallMinSimilarity
+		cp.LLM.RecallMinSimilarity = &v
+	}
+	if c.LLM.Models != nil {
+		cp.LLM.Models = make([]LLMModelConfig, len(c.LLM.Models))
+		for i, m := range c.LLM.Models {
+			if m.Temperature != nil {
+				t := *m.Temperature
+				m.Temperature = &t
+			}
+			cp.LLM.Models[i] = m
+		}
+	}
+	if c.Tools.Enabled != nil {
+		cp.Tools.Enabled = append([]string(nil), c.Tools.Enabled...)
+	}
+	if c.Update.Enabled != nil {
+		v := *c.Update.Enabled
+		cp.Update.Enabled = &v
+	}
+	if c.Update.Mirrors != nil {
+		cp.Update.Mirrors = append([]string(nil), c.Update.Mirrors...)
+	}
+	return cp
 }
 
 // applyEnvOverrides 应用敏感/机器相关字段的环境变量覆盖。

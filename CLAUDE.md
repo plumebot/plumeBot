@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Go 版本 | 1.26.4 (go.mod: `go 1.26.4`) |
 | 模块名 | `plumebot` |
 | 入口 | `cmd/bot/main.go` |
-| 当前阶段 | 第九阶段：多平台连接器与 QQ 官方机器人（P9-001～P9-004 已完结，P9-005 待实现；第七阶段管理后端、第八阶段自动更新均已完结；第六阶段 P6-005 已完结，P6-003 端到端压测待实现） |
+| 当前阶段 | 第九阶段：多平台连接器与 QQ 官方机器人（P9-001～P9-005 已完结）；第十阶段：多 Agent 管理、LLM 配置入库与管理控制台（P10-001～P10-003 已评审定案，见 `docs/agent-llm-admin-plan.md`）；第七/八阶段已完结；第六阶段 P6-003 端到端压测待实现 |
 | 任务台账 | `docs/roadmap.md`（阶段任务表 + 「待办与遗留事项」B 台账，完成即删行） |
 
 ```bash

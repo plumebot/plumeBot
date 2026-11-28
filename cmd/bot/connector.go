@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -118,6 +119,85 @@ func newDefaultConnectorRegistry() (*ConnectorRegistry, error) {
 		return nil, err
 	}
 	return reg, nil
+}
+
+// seedAndLoadPlatformConfigs 在启动期从原始未叠加环境变量的 config.yaml 无感 Seed platform_configs，
+// 再从 DB 读取持久化配置并叠加当前环境变量（环境变量值绝不写回数据库），写回 cfg 供后续连接器装配使用。
+func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *config.Config) error {
+	if store == nil || cfg == nil {
+		return nil
+	}
+
+	raw := cfg.RawWithoutEnv()
+	onebotWsURL := strings.TrimSpace(raw.Onebot.WsURL)
+	if onebotWsURL == "" {
+		onebotWsURL = config.DefaultWsURL
+	}
+	seeds := []entity.PlatformConfig{
+		{
+			Platform: entity.PlatformOneBot,
+			OneBot: entity.OneBotPlatformConfig{
+				SelfID:      strings.TrimSpace(raw.Bot.SelfID),
+				WsURL:       onebotWsURL,
+				AccessToken: strings.TrimSpace(raw.Onebot.AccessToken),
+			},
+		},
+		{
+			Platform: entity.PlatformQQBot,
+			QQBot: entity.QQBotPlatformConfig{
+				AppID:        strings.TrimSpace(raw.QQBot.AppID),
+				ClientSecret: strings.TrimSpace(raw.QQBot.ClientSecret),
+				Sandbox:      raw.QQBot.Sandbox,
+			},
+		},
+	}
+
+	for _, item := range seeds {
+		seeded, err := store.SeedPlatformConfigIfNotExists(ctx, item)
+		if err != nil {
+			return fmt.Errorf("seed %s 平台配置失败: %w", item.Platform, err)
+		}
+		if seeded {
+			logger.Info("已从配置文件无感导入平台连接配置", logger.S("platform", item.Platform))
+		}
+	}
+
+	obCfg, err := store.GetPlatformConfig(ctx, entity.PlatformOneBot)
+	if err != nil {
+		return fmt.Errorf("读取 onebot 平台配置失败: %w", err)
+	}
+	qbCfg, err := store.GetPlatformConfig(ctx, entity.PlatformQQBot)
+	if err != nil {
+		return fmt.Errorf("读取 qqbot 平台配置失败: %w", err)
+	}
+
+	ob := obCfg.OneBot
+	if strings.TrimSpace(ob.WsURL) == "" {
+		ob.WsURL = config.DefaultWsURL
+	}
+	if envSelfID := strings.TrimSpace(os.Getenv(config.EnvSelfID)); envSelfID != "" {
+		ob.SelfID = envSelfID
+	}
+
+	qb := qbCfg.QQBot
+	if envAppID := strings.TrimSpace(os.Getenv(config.EnvQQBotAppID)); envAppID != "" {
+		qb.AppID = envAppID
+	}
+	if envSecret := strings.TrimSpace(os.Getenv(config.EnvQQBotSecret)); envSecret != "" {
+		qb.ClientSecret = envSecret
+	}
+
+	cfg.Bot.SelfID = ob.SelfID
+	cfg.Onebot = config.OnebotConfig{
+		WsURL:       ob.WsURL,
+		AccessToken: ob.AccessToken,
+	}
+	cfg.QQBot = config.QQBotConfig{
+		AppID:        qb.AppID,
+		ClientSecret: qb.ClientSecret,
+		Sandbox:      qb.Sandbox,
+	}
+	return nil
 }
 
 // peekAgentPlatform 以纯只读方式解析启动期当前 Agent 应当使用的目标绑定平台（不写库、不清理定时计划）：

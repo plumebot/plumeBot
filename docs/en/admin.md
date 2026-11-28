@@ -133,7 +133,7 @@ Validation: `user_id`, `fact` non-empty; `fact` length cap (≤ 500).
 
 Params: `levels` (csv: info,warn,error,fatal,debug; all by default; `error` and `fatal` are queried independently), `trace_id` (exact match), `begin`/`end` (RFC3339), `limit`/`offset` (default 200/0, cap 1000). Invalid params always return 400.
 
-### System update
+### System update & restart
 
 | Method | Path | Notes |
 |--------|------|-------|
@@ -141,6 +141,18 @@ Params: `levels` (csv: info,warn,error,fatal,debug; all by default; `error` and 
 | GET | `/api/v1/system/releases?refresh=false` | check available upgrades (5-minute cache by default, `refresh=true` bypasses; only strictly newer same-platform releases) |
 | POST | `/api/v1/system/update` | body `{"tag":"v0.2.0"}`, starts async update & restart (disabled/`dev` → 4031, invalid/non-upgrade → 4001, concurrent conflict → 4091) |
 | GET | `/api/v1/system/update/status` | poll current update stage, downloaded/total bytes and progress percent |
+| POST | `/api/v1/system/restart` | trigger graceful restart (empty body or `{}`; mutually exclusive with in-progress updates → 4091; logs audit and restarts after ~500ms) |
+
+### Platform configs & bindings
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/api/v1/platforms/configs` | list connection config views for supported platforms (`onebot` / `qqbot`); secrets return `*_set` + masked value only, with `env_overridden`, `ready`, `missing_fields` |
+| GET | `/api/v1/platforms/configs/:platform` | get single platform connection config (invalid platform → 4001) |
+| PUT | `/api/v1/platforms/configs/:platform` | update platform connection config; blank secret preserves existing DB secret, `clear_*=true` clears it; returns `{ config, restart_required }` |
+| GET | `/api/v1/agent-platforms` | list all agent-platform bindings, supported platforms, and `platform_readiness` |
+| GET | `/api/v1/agent-platforms/:agent` | get single agent platform binding; missing → 4041 |
+| PUT | `/api/v1/agent-platforms/:agent` | update/create agent platform binding; cross-platform change clears pending `plugin_schedules` and returns `{ ..., cleared_schedules, restart_required }` |
 
 ## 5. How changes take effect (please read)
 

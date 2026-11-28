@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"os"
+	"strings"
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
@@ -28,20 +30,58 @@ func ClientIPFrom(ctx context.Context) string {
 	return ip
 }
 
+var _ domain.Admin = (*Service)(nil)
+
+// Option 配置 admin.Service 的可选运行参数（如平台默认 Seed 与当前运行平台）。
+type Option func(*Service)
+
+// WithPlatformDefaults 注入从原始 config.yaml 解析的平台连接默认 Seed 与当前进程生效平台。
+func WithPlatformDefaults(onebot entity.OneBotPlatformConfig, qqbot entity.QQBotPlatformConfig, runtimePlatform string) Option {
+	return func(s *Service) {
+		s.seedOneBot = onebot
+		s.seedQQBot = qqbot
+		s.runtimePlatform = strings.TrimSpace(runtimePlatform)
+	}
+}
+
+// WithEnvLookup 注入环境变量读取函数（仅用于测试隔离，默认使用 os.Getenv）。
+func WithEnvLookup(fn func(string) string) Option {
+	return func(s *Service) {
+		s.envLookup = fn
+	}
+}
+
 // Service 实现 domain.Admin 管理后端配置读写（P7-001，单 service 按配置域分组方法，见 docs/admin-web-api-plan.md §4.3）。
 // 依赖注入：domain.Storage（配置读写）+ 群画像缓存失效器（*memory.MemoryService）+
 // 窗口只读（*memory.MemoryService）+ 摘要热链只读（*memory.MemoryService）+ *jwt.Manager（签发）。
 type Service struct {
-	store domain.Storage
-	mem   domain.GroupProfileInvalidator
-	win   domain.SessionWindowReader
-	sum   domain.SessionSummaryReader
-	mgr   *jwt.Manager
+	store           domain.Storage
+	mem             domain.GroupProfileInvalidator
+	win             domain.SessionWindowReader
+	sum             domain.SessionSummaryReader
+	mgr             *jwt.Manager
+	seedOneBot      entity.OneBotPlatformConfig
+	seedQQBot       entity.QQBotPlatformConfig
+	runtimePlatform string
+	envLookup       func(string) string
 }
 
 // NewService 创建管理后端 Service。
-func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manager) *Service {
-	return &Service{store: store, mem: mem, win: mem, sum: mem, mgr: mgr}
+func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manager, opts ...Option) *Service {
+	svc := &Service{
+		store:     store,
+		mem:       mem,
+		win:       mem,
+		sum:       mem,
+		mgr:       mgr,
+		envLookup: os.Getenv,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
 }
 
 // audit 记录管理面写操作（谁/何时/改了哪个配置目标/来源 IP，见计划书 §11 安全考虑 6）。

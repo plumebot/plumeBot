@@ -503,3 +503,60 @@ func TestLLMEntryHelpers(t *testing.T) {
 		}
 	})
 }
+
+// RawWithoutEnv 应保留未叠加环境变量的原始 YAML 文件值，且与内存态互不污染。
+func TestRawWithoutEnvPreservesFileValues(t *testing.T) {
+	path := writeTempConfig(t,
+		"bot:\n"+
+			"  name: PlumeBot\n"+
+			"  self_id: \"111222333\"\n"+
+			"onebot:\n"+
+			"  ws_url: ws://127.0.0.1:3001\n"+
+			"  access_token: ob-file-token\n"+
+			"qqbot:\n"+
+			"  app_id: \"file-app-id\"\n"+
+			"  client_secret: \"file-qq-secret\"\n"+
+			"  sandbox: true\n"+
+			"llm:\n"+
+			"  models:\n"+
+			"    - name: chat\n"+
+			"      api_key: file-llm-key\n"+
+			"      model: deepseek-chat\n"+
+			"  chat_model: chat\n")
+
+	t.Setenv(EnvSelfID, "999888777")
+	t.Setenv(EnvQQBotAppID, "env-app-id")
+	t.Setenv(EnvQQBotSecret, "env-qq-secret")
+	t.Setenv(ModelAPIKeyEnvVar("chat"), "env-llm-key")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("加载配置失败: %v", err)
+	}
+	if cfg.Bot.SelfID != "999888777" || cfg.QQBot.AppID != "env-app-id" || cfg.QQBot.ClientSecret != "env-qq-secret" {
+		t.Fatalf("内存态应应用环境变量覆盖, 实际: bot.self_id=%q qqbot=%+v", cfg.Bot.SelfID, cfg.QQBot)
+	}
+	if cfg.LLM.Models[0].APIKey != "env-llm-key" {
+		t.Fatalf("内存态模型 api_key 应被覆盖, 实际: %q", cfg.LLM.Models[0].APIKey)
+	}
+
+	raw := cfg.RawWithoutEnv()
+	if raw.Bot.SelfID != "111222333" || raw.Onebot.AccessToken != "ob-file-token" {
+		t.Fatalf("RawWithoutEnv 应保留 onebot/self_id 文件原始值, 实际: bot=%+v onebot=%+v", raw.Bot, raw.Onebot)
+	}
+	if raw.QQBot.AppID != "file-app-id" || raw.QQBot.ClientSecret != "file-qq-secret" || !raw.QQBot.Sandbox {
+		t.Fatalf("RawWithoutEnv 应保留 qqbot 文件原始值, 实际: %+v", raw.QQBot)
+	}
+	if raw.LLM.Models[0].APIKey != "file-llm-key" {
+		t.Fatalf("RawWithoutEnv 应保留模型 api_key 文件原始值, 实际: %q", raw.LLM.Models[0].APIKey)
+	}
+
+	// 修改 raw 切片/字段不应反向污染 cfg 或后续 RawWithoutEnv 调用。
+	raw.LLM.Models[0].APIKey = "mutated"
+	if cfg.LLM.Models[0].APIKey != "env-llm-key" {
+		t.Fatalf("修改 RawWithoutEnv 返回值不应污染 cfg: %q", cfg.LLM.Models[0].APIKey)
+	}
+	if again := cfg.RawWithoutEnv(); again.LLM.Models[0].APIKey != "file-llm-key" {
+		t.Fatalf("再次调用 RawWithoutEnv 仍应返回原始文件值, 实际: %q", again.LLM.Models[0].APIKey)
+	}
+}

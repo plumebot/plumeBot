@@ -4,6 +4,9 @@ package web
 // 全部接口挂载于已鉴权路由组 /api/v1/system。
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,6 +36,7 @@ func (h *SystemHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/system/releases", h.releases)
 	g.POST("/system/update", h.startUpdate)
 	g.GET("/system/update/status", h.status)
+	g.POST("/system/restart", h.restart)
 }
 
 func (h *SystemHandler) version(c *gin.Context) {
@@ -128,6 +132,35 @@ func (h *SystemHandler) status(c *gin.Context) {
 		return
 	}
 	ok(c, toUpdateStatusDTO(h.svc.Status()))
+}
+
+func (h *SystemHandler) restart(c *gin.Context) {
+	if c.Request.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+		if err != nil {
+			fail(c, http.StatusBadRequest, response.CodeBadRequest, "读取请求体失败")
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			var body map[string]any
+			if err := json.Unmarshal(raw, &body); err != nil {
+				fail(c, http.StatusBadRequest, response.CodeBadRequest, "请求体格式错误")
+				return
+			}
+		}
+	}
+	if h.svc == nil {
+		handleError(c, entity.ErrUpdateDisabled)
+		return
+	}
+	if err := h.svc.RequestRestart(c.Request.Context(), c.GetString(ctxKeyUsername)); err != nil {
+		handleError(c, err)
+		return
+	}
+	ok(c, response.SystemRestart{
+		Restarting: true,
+		Message:    "服务正在优雅重启...",
+	})
 }
 
 func toUpdateStatusDTO(st entity.UpdateStatus) response.UpdateStatus {

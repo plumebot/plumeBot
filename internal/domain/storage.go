@@ -103,6 +103,16 @@ type Storage interface {
 	// DeleteAllPluginSchedules 清空全部未执行的插件定时计划并返回清理条数（供平台绑定切换时消除跨平台残留计划）。
 	DeleteAllPluginSchedules(ctx context.Context) (int64, error)
 
+	// ── platform_configs ──
+	// GetPlatformConfig 按平台标识查询连接配置；不存在时返回 entity.ErrNotFound。
+	GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfig, error)
+	// UpsertPlatformConfig 按平台标识幂等写入或更新连接配置。
+	UpsertPlatformConfig(ctx context.Context, cfg entity.PlatformConfig) error
+	// SeedPlatformConfigIfNotExists 当指定平台尚无持久化记录时写入初始配置（已有记录时跳过，返回 seeded=false）。
+	SeedPlatformConfigIfNotExists(ctx context.Context, cfg entity.PlatformConfig) (seeded bool, err error)
+	// ListPlatformConfigs 列出全部已持久化的平台连接配置（按 platform 升序）。
+	ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfig, error)
+
 	// Close 关闭数据库连接。
 	Close() error
 }

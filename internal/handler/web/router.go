@@ -92,6 +92,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 	newSessionHandler(svc).RegisterRoutes(authed)
 	newLogHandler(logSvc).RegisterRoutes(authed)
 	newSystemHandler(updateSvc).RegisterRoutes(authed)
+	newPlatformHandler(svc).RegisterRoutes(authed)
 
 	return r
 }

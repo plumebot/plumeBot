@@ -24,10 +24,11 @@ import (
 )
 
 type fakeUpdateService struct {
-	versionInfo entity.VersionInfo
-	checkFn     func(ctx context.Context, refresh bool) (*entity.ReleaseCheckResult, error)
-	startFn     func(ctx context.Context, by, targetTag string) (entity.UpdateStatus, error)
-	status      entity.UpdateStatus
+	versionInfo    entity.VersionInfo
+	checkFn        func(ctx context.Context, refresh bool) (*entity.ReleaseCheckResult, error)
+	startFn        func(ctx context.Context, by, targetTag string) (entity.UpdateStatus, error)
+	requestRestart func(ctx context.Context, by string) error
+	status         entity.UpdateStatus
 }
 
 func (f *fakeUpdateService) VersionInfo() entity.VersionInfo {
@@ -44,6 +45,13 @@ func (f *fakeUpdateService) StartUpdate(ctx context.Context, by, targetTag strin
 
 func (f *fakeUpdateService) Status() entity.UpdateStatus {
 	return f.status
+}
+
+func (f *fakeUpdateService) RequestRestart(ctx context.Context, by string) error {
+	if f.requestRestart != nil {
+		return f.requestRestart(ctx, by)
+	}
+	return nil
 }
 
 func newTestRouterWithUpdate(t *testing.T, upd domain.UpdateService) *gin.Engine {
@@ -252,5 +260,68 @@ func TestSystemErrorMappings(t *testing.T) {
 		if status, env = doJSON(t, r, http.MethodPost, "/api/v1/system/update", token, map[string]string{"tag": "v0.2.0"}); status != http.StatusForbidden || env["code"] != float64(response.CodeForbidden) {
 			t.Fatalf("nil service startUpdate 应 403/4031: %d %v", status, env)
 		}
+		if status, env = doJSON(t, r, http.MethodPost, "/api/v1/system/restart", token, nil); status != http.StatusForbidden || env["code"] != float64(response.CodeForbidden) {
+			t.Fatalf("nil service restart 应 403/4031: %d %v", status, env)
+		}
 	})
+}
+
+func TestSystemRestartEndpoint(t *testing.T) {
+	var calledBy []string
+	busy := false
+	upd := &fakeUpdateService{
+		requestRestart: func(ctx context.Context, by string) error {
+			if busy {
+				return entity.ErrUpdateInProgress
+			}
+			calledBy = append(calledBy, by)
+			return nil
+		},
+	}
+	r := newTestRouterWithUpdate(t, upd)
+
+	// 1. 未鉴权 → 401/4011。
+	if status, env := doJSON(t, r, http.MethodPost, "/api/v1/system/restart", "", nil); status != http.StatusUnauthorized || env["code"] != float64(response.CodeUnauthorized) {
+		t.Fatalf("未鉴权 POST /system/restart 应 401/4011, 实际 %d %v", status, env)
+	}
+
+	token := registerAndLogin(t, r)
+
+	// 2. 空请求体与空 JSON 对象 {} 均可成功触发重启。
+	reqEmpty := httptest.NewRequest(http.MethodPost, "/api/v1/system/restart", nil)
+	reqEmpty.Header.Set("Authorization", "Bearer "+token)
+	wEmpty := httptest.NewRecorder()
+	r.ServeHTTP(wEmpty, reqEmpty)
+	if wEmpty.Code != http.StatusOK {
+		t.Fatalf("空体 POST /system/restart 应 200, 实际 %d %s", wEmpty.Code, wEmpty.Body.String())
+	}
+
+	status, env := doJSON(t, r, http.MethodPost, "/api/v1/system/restart", token, map[string]any{})
+	if status != http.StatusOK || env["code"] != float64(response.CodeOK) {
+		t.Fatalf("空 JSON POST /system/restart 应 200/0, 实际 %d %v", status, env)
+	}
+	data := env["data"].(map[string]any)
+	if data["restarting"] != true || strings.TrimSpace(fmt.Sprint(data["message"])) == "" {
+		t.Fatalf("重启响应字段不符: %v", data)
+	}
+	if len(calledBy) != 2 || calledBy[0] != "admin" || calledBy[1] != "admin" {
+		t.Fatalf("RequestRestart 未收到操作者标识: %+v", calledBy)
+	}
+
+	// 3. 非法 JSON 请求体 → 400/4001。
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/system/restart", strings.NewReader("{bad"))
+	badReq.Header.Set("Authorization", "Bearer "+token)
+	badReq.Header.Set("Content-Type", "application/json")
+	badW := httptest.NewRecorder()
+	r.ServeHTTP(badW, badReq)
+	if badW.Code != http.StatusBadRequest {
+		t.Fatalf("非法 JSON 应 400, 实际 %d %s", badW.Code, badW.Body.String())
+	}
+
+	// 4. 更新进行中并发冲突 → 409/4091。
+	busy = true
+	status, env = doJSON(t, r, http.MethodPost, "/api/v1/system/restart", token, nil)
+	if status != http.StatusConflict || env["code"] != float64(response.CodeConflict) {
+		t.Fatalf("更新进行中触发重启应 409/4091, 实际 %d %v", status, env)
+	}
 }

@@ -133,7 +133,7 @@ POST / DELETE / confirm 的请求体均为 `{"jargon": "..."}`。
 
 参数：`levels`（csv：info,warn,error,fatal,debug；缺省全部；`error` 与 `fatal` 独立筛选）、`trace_id`（精确匹配）、`begin`/`end`（RFC3339）、`limit`/`offset`（缺省 200/0，上限 1000）。参数非法一律 400。
 
-### 系统更新域
+### 系统更新与重启域
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -141,6 +141,18 @@ POST / DELETE / confirm 的请求体均为 `{"jargon": "..."}`。
 | GET | `/api/v1/system/releases?refresh=false` | 检查可用升级列表（默认 5 分钟缓存，`refresh=true` 穿透；仅返严格高于当前版本的同平台包） |
 | POST | `/api/v1/system/update` | 入参 `{"tag":"v0.2.0"}`，发起异步更新并重启（禁用/`dev` → 4031，非法或非升级版本 → 4001，并发冲突 → 4091） |
 | GET | `/api/v1/system/update/status` | 轮询当前更新任务阶段、下载字节与进度百分比 |
+| POST | `/api/v1/system/restart` | 一键优雅重启服务（空体或 `{}`；与在线更新互斥，进行中返回 4091；写审计后延迟 ~500ms 优雅退出并拉起新进程） |
+
+### 平台配置与绑定域
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/platforms/configs` | 列出所有受支持平台（`onebot` / `qqbot`）的连接配置视图（密钥仅返 `*_set` 与掩码，附 `env_overridden`、`ready`、`missing_fields`） |
+| GET | `/api/v1/platforms/configs/:platform` | 查询指定平台连接配置（非法平台返回 4001） |
+| PUT | `/api/v1/platforms/configs/:platform` | 更新指定平台连接配置；密钥字段留空保留库中原值、`clear_*=true` 显式清空；返回 `{ config, restart_required }` |
+| GET | `/api/v1/agent-platforms` | 列出全部 Agent 平台绑定关系、支持平台列表与各平台就绪态 |
+| GET | `/api/v1/agent-platforms/:agent` | 查询指定 Agent 的平台绑定；不存在返回 4041 |
+| PUT | `/api/v1/agent-platforms/:agent` | 更新或创建指定 Agent 的平台绑定；跨平台切换自动清理未执行 `plugin_schedules` 并返回 `{ ..., cleared_schedules, restart_required }` |
 
 ## 5. 数据生效语义（务必理解）
 

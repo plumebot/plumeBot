@@ -51,7 +51,7 @@ func handleError(c *gin.Context, err error) {
 		}
 		fail(c, http.StatusForbidden, response.CodeForbidden, msg)
 	case errors.Is(err, entity.ErrUpdateInProgress):
-		fail(c, http.StatusConflict, response.CodeConflict, "已有正在执行的系统更新任务")
+		fail(c, http.StatusConflict, response.CodeConflict, "已有正在执行的系统更新或重启任务")
 	case errors.Is(err, entity.ErrNoUpgradeAvailable):
 		fail(c, http.StatusBadRequest, response.CodeBadRequest, "未找到匹配当前平台的可升级版本")
 	case errors.Is(err, entity.ErrUpstreamUnavailable):

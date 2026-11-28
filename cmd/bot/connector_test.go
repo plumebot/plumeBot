@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -582,4 +584,130 @@ func (c *closeRecordConnector) Close() error {
 	err := c.Connector.Close()
 	c.record("connector_close")
 	return err
+}
+
+func TestSeedAndLoadPlatformConfigs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	yamlContent := `bot:
+  name: PlumeBot
+  self_id: "10001"
+onebot:
+  ws_url: ws://127.0.0.1:3001
+  access_token: yaml-ob-token
+qqbot:
+  app_id: yaml-app-id
+  client_secret: yaml-qq-secret
+  sandbox: false
+llm:
+  models:
+    - name: chat
+      model: deepseek-chat
+  chat_model: chat
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(config.EnvSelfID, "99999")
+	t.Setenv(config.EnvQQBotAppID, "env-app-id")
+	t.Setenv(config.EnvQQBotSecret, "env-qq-secret")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load 失败: %v", err)
+	}
+
+	dataDir := filepath.Join(dir, "data")
+	store, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. 首启 Seed：DB 中只写入 YAML 原始值，环境变量覆盖值绝不落库；内存态叠加环境变量。
+	if err := seedAndLoadPlatformConfigs(ctx, store, cfg); err != nil {
+		t.Fatalf("seedAndLoadPlatformConfigs 失败: %v", err)
+	}
+
+	dbOB, err := store.GetPlatformConfig(ctx, entity.PlatformOneBot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbOB.OneBot.SelfID != "10001" || dbOB.OneBot.WsURL != "ws://127.0.0.1:3001" || dbOB.OneBot.AccessToken != "yaml-ob-token" {
+		t.Fatalf("DB onebot Seed 应保留原始 YAML 值（禁止写入 env）, 实际: %+v", dbOB.OneBot)
+	}
+	dbQB, err := store.GetPlatformConfig(ctx, entity.PlatformQQBot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dbQB.QQBot.AppID != "yaml-app-id" || dbQB.QQBot.ClientSecret != "yaml-qq-secret" || dbQB.QQBot.Sandbox {
+		t.Fatalf("DB qqbot Seed 应保留原始 YAML 值（禁止写入 env）, 实际: %+v", dbQB.QQBot)
+	}
+	if cfg.Bot.SelfID != "99999" || cfg.QQBot.AppID != "env-app-id" || cfg.QQBot.ClientSecret != "env-qq-secret" {
+		t.Fatalf("内存配置应叠加上环境变量, 实际: bot.self_id=%q qqbot=%+v", cfg.Bot.SelfID, cfg.QQBot)
+	}
+
+	// 2. 管理面更新 DB 配置且清空 env 后二次启动：优先使用 DB 配置（不被 YAML 覆盖）并能构造对应连接器。
+	if err := store.UpsertPlatformConfig(ctx, entity.PlatformConfig{
+		Platform: entity.PlatformQQBot,
+		QQBot: entity.QQBotPlatformConfig{
+			AppID:        "db-app-id",
+			ClientSecret: "db-qq-secret",
+			Sandbox:      true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvSelfID, "")
+	t.Setenv(config.EnvQQBotAppID, "")
+	t.Setenv(config.EnvQQBotSecret, "")
+
+	cfg2, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedAndLoadPlatformConfigs(ctx, store, cfg2); err != nil {
+		t.Fatalf("二次启动 seedAndLoadPlatformConfigs 失败: %v", err)
+	}
+	if cfg2.Bot.SelfID != "10001" {
+		t.Fatalf("二次启动无 env 时应恢复 DB self_id 10001, 实际 %q", cfg2.Bot.SelfID)
+	}
+	if cfg2.QQBot.AppID != "db-app-id" || cfg2.QQBot.ClientSecret != "db-qq-secret" || !cfg2.QQBot.Sandbox {
+		t.Fatalf("二次启动应以 DB platform_configs 为准, 实际: %+v", cfg2.QQBot)
+	}
+
+	// 3. 验证以 DB qqbot 配置经 resolveAndWireConnector 成功装配连接器。
+	if _, err := store.SwitchAgentPlatform(ctx, "PlumeBot", entity.PlatformQQBot); err != nil {
+		t.Fatal(err)
+	}
+	defReg, err := newDefaultConnectorRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, _, sched, err := resolveAndWireConnector(
+		ctx,
+		defReg,
+		"PlumeBot",
+		ConnectorDeps{
+			Config:  *cfg2,
+			DataDir: dataDir,
+			Storage: store,
+		},
+		store,
+		agent.NewAgentService(fakeAgent{reply: "ok"}),
+		memory.NewMemoryService(memory.NewWindow(), store, fakeSummarizer{}, memory.BuilderConfig{AgentName: "PlumeBot", DefaultPersona: "测试"}, nil),
+		plugin.NewPluginService(nil),
+		control.NewControlService(config.ControlConfig{Mode: "mention"}, store),
+		event.SchedulerOptions{},
+	)
+	if err != nil {
+		t.Fatalf("基于 DB platform_configs 装配 qqbot 失败: %v", err)
+	}
+	defer conn.Close()
+	defer sched.Close()
+	if conn.Platform() != entity.PlatformQQBot || conn.SelfID() != "80000000001" {
+		t.Fatalf("装配后的连接器元信息不符: platform=%q selfID=%q", conn.Platform(), conn.SelfID())
+	}
 }

@@ -83,6 +83,20 @@ type Admin interface {
 	// 读内存热链（会话首次访问会先从 SQLite 归档回灌最新若干条）；
 	// 不区分一级压缩/二级融合（管理面只需「这里有一段更早的纪要」这一信息）。
 	GetSessionSummaries(ctx context.Context, sessionKey string) []entity.SessionSummary
+
+	// ── platform_configs & agent_platform（P9-005）──
+	// ListPlatformConfigs 列出全部支持平台的连接配置视图（密钥已脱敏，含环境变量覆盖与就绪态）。
+	ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfigView, error)
+	// GetPlatformConfig 查询指定平台的连接配置视图；平台非法返回 ValidationError。
+	GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfigView, error)
+	// UpdatePlatformConfig 校验并更新指定平台的连接配置；密钥留空保留原值，clear_* 显式清空。
+	UpdatePlatformConfig(ctx context.Context, by string, in entity.PlatformConfigUpdate) (*entity.PlatformConfigUpdateResult, error)
+	// ListAgentPlatforms 列出全部 Agent 平台绑定关系与各平台就绪状态。
+	ListAgentPlatforms(ctx context.Context) (*entity.AgentPlatformList, error)
+	// GetAgentPlatform 查询指定 Agent 的平台绑定关系；不存在返回 ErrNotFound。
+	GetAgentPlatform(ctx context.Context, agent string) (*entity.AgentPlatform, error)
+	// SetAgentPlatform 更新或创建指定 Agent 的平台绑定关系；跨平台变更时先清理未执行定时计划。
+	SetAgentPlatform(ctx context.Context, by, agent, platform string) (*entity.AgentPlatformSetResult, error)
 }
 
 // SessionWindowReader 是 Admin 对「内存上下文窗口只读」的最小依赖面（消费侧接口，
