@@ -41,6 +41,14 @@ var levelFiles = map[entity.LogLevel][]string{
 	entity.LogLevelFatal: {"fatal"},
 }
 
+var allLevels = []entity.LogLevel{
+	entity.LogLevelDebug,
+	entity.LogLevelInfo,
+	entity.LogLevelWarn,
+	entity.LogLevelError,
+	entity.LogLevelFatal,
+}
+
 // Reader 读取注入目录下的 JSON 日志文件（无状态，可并发使用）。
 type Reader struct {
 	dir string
@@ -52,10 +60,10 @@ func New(dir string) *Reader {
 }
 
 // Query 实现 domain.LogReader：按条件返回最新在前的一页日志。
-// 策略（架构 §17.6）：按文件 (mtime 降序, 活跃文件优先, 文件名降序) 扫描
+// 策略（架构 §17.6）：按等级前缀分组，同等级内按 (活跃文件优先, mtime 降序, 文件名降序) 扫描
 // → 文件内尾部逆向分块读取（追加写使文件内 ts 单调递增，遇到早于 Begin 的行即可停止读该文件）
-// → 收集够 Offset+Limit+1 条即止 → **按 ts 稳定排序**后切页（消除跨级别文件写入时间
-// 交错带来的顺序抖动，不依赖文件系统时间戳精度）。
+// → 每个等级各自收集够 Offset+Limit+1 条即止（避免跨级别提前截断或高频级别遮蔽）
+// → 跨等级合并后 **按 ts 稳定排序**再切页（消除跨级别写入交错与文件系统时间戳精度影响）。
 func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, error) {
 	if err := ctx.Err(); err != nil {
 		return entity.LogPage{}, err
@@ -74,10 +82,17 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 	}
 
 	var matched []entity.LogEntry
-	stopAll := false
+	curPrefix := ""
+	levelCount := 0
+	stopLevel := false
 	for _, f := range files {
-		if stopAll {
-			break
+		if f.prefix != curPrefix {
+			curPrefix = f.prefix
+			levelCount = 0
+			stopLevel = false
+		}
+		if stopLevel {
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return entity.LogPage{}, err
@@ -94,8 +109,9 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 				return false
 			}
 			matched = append(matched, e)
-			if len(matched) >= need {
-				stopAll = true
+			levelCount++
+			if levelCount >= need {
+				stopLevel = true
 				return true
 			}
 			return false
@@ -199,6 +215,7 @@ func writeTimePtr(h io.Writer, t *time.Time) {
 
 // logFile 是候选日志文件及其元数据（用于确定性排序与指纹计算）。
 type logFile struct {
+	prefix string
 	name   string
 	path   string
 	size   int64
@@ -206,19 +223,31 @@ type logFile struct {
 	active bool
 }
 
-// matchFiles 返回符合等级筛选的日志文件，按 (mtime 降序, 活跃文件优先, 文件名降序) 排序。
-// 无 Levels 时读取全部级别；文件名匹配 "<level>.log"（当前）与 "<level>-<时间戳>.log"（滚动备份）。
-func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
-	prefixes := make([]string, 0, len(levels))
-	if len(levels) == 0 {
-		for lv := range levelFiles {
-			prefixes = append(prefixes, levelFiles[lv]...)
-		}
-	} else {
-		for _, lv := range levels {
-			prefixes = append(prefixes, levelFiles[lv]...)
+// resolvePrefixes 将等级过滤条件归一为去重、升序的日志前缀列表。
+func resolvePrefixes(levels []entity.LogLevel) []string {
+	target := levels
+	if len(target) == 0 {
+		target = allLevels
+	}
+	seen := make(map[string]struct{}, len(target))
+	prefixes := make([]string, 0, len(target))
+	for _, lv := range target {
+		for _, p := range levelFiles[lv] {
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			prefixes = append(prefixes, p)
 		}
 	}
+	sort.Strings(prefixes)
+	return prefixes
+}
+
+// matchFiles 返回符合等级筛选的日志文件，先按等级前缀升序分组，同前缀内按 (活跃文件优先, mtime 降序, 文件名降序) 排序。
+// 无 Levels 时读取全部级别；文件名匹配 "<level>.log"（当前）与 "<level>-<时间戳>.log"（滚动备份）。
+func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
+	prefixes := resolvePrefixes(levels)
 
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
@@ -233,7 +262,7 @@ func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
 		if de.IsDir() {
 			continue
 		}
-		matched, active := classifyLogFile(de.Name(), prefixes)
+		prefix, matched, active := classifyLogFile(de.Name(), prefixes)
 		if !matched {
 			continue
 		}
@@ -242,6 +271,7 @@ func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
 			continue
 		}
 		files = append(files, logFile{
+			prefix: prefix,
 			name:   de.Name(),
 			path:   filepath.Join(r.dir, de.Name()),
 			size:   info.Size(),
@@ -250,21 +280,24 @@ func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
 		})
 	}
 	sort.Slice(files, func(i, j int) bool {
-		if !files[i].mod.Equal(files[j].mod) {
-			return files[i].mod.After(files[j].mod)
+		if files[i].prefix != files[j].prefix {
+			return files[i].prefix < files[j].prefix
 		}
 		if files[i].active != files[j].active {
 			return files[i].active
+		}
+		if !files[i].mod.Equal(files[j].mod) {
+			return files[i].mod.After(files[j].mod)
 		}
 		return files[i].name > files[j].name
 	})
 	return files, nil
 }
 
-// classifyLogFile 判断文件名是否属于目标等级日志，并区分当前活跃文件（<level>.log）与备份文件（<level>-*.log）。
-func classifyLogFile(name string, prefixes []string) (matched, active bool) {
+// classifyLogFile 判断文件名是否属于目标等级日志，并返回所属前缀及是否为当前活跃文件（<level>.log）。
+func classifyLogFile(name string, prefixes []string) (prefix string, matched, active bool) {
 	if !strings.HasSuffix(name, ".log") {
-		return false, false
+		return "", false, false
 	}
 	for _, p := range prefixes {
 		if !strings.HasPrefix(name, p) {
@@ -272,20 +305,20 @@ func classifyLogFile(name string, prefixes []string) (matched, active bool) {
 		}
 		rest := name[len(p):]
 		if rest == ".log" {
-			return true, true
+			return p, true, true
 		}
 		if strings.HasPrefix(rest, "-") {
-			return true, false
+			return p, true, false
 		}
 	}
-	return false, false
+	return "", false, false
 }
 
 // hasLevelPrefix 判断文件名是否以某个等级前缀开头且其后是 ".log"（当前文件）
 // 或 "-"（lumberjack 备份名，如 info-2026-09-21T00-00-00.000.log），
 // 避免误匹配（gin.log 不以前缀开头，天然排除）。
 func hasLevelPrefix(name string, prefixes []string) bool {
-	matched, _ := classifyLogFile(name, prefixes)
+	_, matched, _ := classifyLogFile(name, prefixes)
 	return matched
 }
 

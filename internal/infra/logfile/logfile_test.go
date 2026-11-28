@@ -354,3 +354,89 @@ func TestQueryAndFingerprintRespectContextCancel(t *testing.T) {
 		t.Fatalf("Fingerprint 应返回 context.Canceled，实际 %v", err)
 	}
 }
+
+// TestQueryPagingSameModTimeAcrossLevels 验证所有级别文件 mtime 完全相同时（Linux 粗粒度时钟场景），
+// 分页读取不会因先扫其他级别凑满 need 而漏读后续级别；同时验证重复 Levels 不会导致重复条目。
+func TestQueryPagingSameModTimeAcrossLevels(t *testing.T) {
+	dir := t.TempDir()
+	writeLog(t, dir, "info.log", base.Add(1*time.Minute), "info", "消息A", map[string]any{"trace_id": "group:100"})
+	writeLog(t, dir, "info.log", base.Add(2*time.Minute), "info", "消息B", map[string]any{"trace_id": "group:100"})
+	writeLog(t, dir, "info.log", base.Add(3*time.Minute), "info", "消息C", map[string]any{"trace_id": "private:200"})
+	writeLog(t, dir, "warn.log", base.Add(4*time.Minute), "warn", "限流", map[string]any{"trace_id": "group:100"})
+	writeLog(t, dir, "error.log", base.Add(5*time.Minute), "error", "故障", map[string]any{"caller": "x.go:1"})
+	writeLog(t, dir, "fatal.log", base.Add(6*time.Minute), "fatal", "启动失败", nil)
+	writeLog(t, dir, "debug.log", base.Add(7*time.Minute), "debug", "细节", nil)
+
+	same := base.Add(10 * time.Minute)
+	for _, name := range []string{"info.log", "warn.log", "error.log", "fatal.log", "debug.log"} {
+		if err := os.Chtimes(filepath.Join(dir, name), same, same); err != nil {
+			t.Fatalf("Chtimes 失败: %v", err)
+		}
+	}
+
+	r := New(dir)
+
+	first, err := r.Query(context.Background(), entity.LogQuery{Limit: 3})
+	if err != nil {
+		t.Fatalf("Query 失败: %v", err)
+	}
+	if len(first.Items) != 3 || !first.HasMore {
+		t.Fatalf("首页应为 3 条且 has_more=true，实际 %d/%v", len(first.Items), first.HasMore)
+	}
+	if first.Items[0].Message != "细节" {
+		t.Fatalf("同 mtime 下首页首条应为最新「细节」，实际 %q", first.Items[0].Message)
+	}
+
+	second, err := r.Query(context.Background(), entity.LogQuery{Limit: 3, Offset: 3})
+	if err != nil {
+		t.Fatalf("Query 失败: %v", err)
+	}
+	if len(second.Items) != 3 || !second.HasMore || second.Items[0].Message != "限流" {
+		t.Fatalf("第二页应为 3 条且 has_more=true、首条为「限流」，实际 %+v has_more=%v", second.Items, second.HasMore)
+	}
+
+	last, err := r.Query(context.Background(), entity.LogQuery{Limit: 3, Offset: 6})
+	if err != nil {
+		t.Fatalf("Query 失败: %v", err)
+	}
+	if len(last.Items) != 1 || last.Items[0].Message != "消息A" || last.HasMore {
+		t.Fatalf("末页应为 1 条且 has_more=false，实际 %+v has_more=%v", last.Items, last.HasMore)
+	}
+
+	dupLevels, err := r.Query(context.Background(), entity.LogQuery{
+		Levels: []entity.LogLevel{entity.LogLevelWarn, entity.LogLevelInfo, entity.LogLevelWarn},
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("Query 失败: %v", err)
+	}
+	if len(dupLevels.Items) != 4 {
+		t.Fatalf("重复 Levels 应去重返回 4 条，实际 %d: %+v", len(dupLevels.Items), dupLevels.Items)
+	}
+}
+
+// TestQueryHighVolumeLevelDoesNotShadowOtherLevels 验证高频级别（info.log 最新且条数超过 need）
+// 不会吞掉穿插在时间线中的低频级别（error.log）日志。
+func TestQueryHighVolumeLevelDoesNotShadowOtherLevels(t *testing.T) {
+	dir := t.TempDir()
+	for i := 1; i <= 20; i++ {
+		writeLog(t, dir, "info.log", base.Add(time.Duration(i)*time.Second), "info", fmt.Sprintf("info-%02d", i), nil)
+	}
+	writeLog(t, dir, "error.log", base.Add(25*time.Second), "error", "error-between", nil)
+	writeLog(t, dir, "info.log", base.Add(30*time.Second), "info", "info-latest", nil)
+
+	if err := os.Chtimes(filepath.Join(dir, "error.log"), base.Add(25*time.Second), base.Add(25*time.Second)); err != nil {
+		t.Fatalf("Chtimes error.log 失败: %v", err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "info.log"), base.Add(30*time.Second), base.Add(30*time.Second)); err != nil {
+		t.Fatalf("Chtimes info.log 失败: %v", err)
+	}
+
+	page := query(t, New(dir), entity.LogQuery{Limit: 5, Offset: 0})
+	if len(page.Items) != 5 || !page.HasMore {
+		t.Fatalf("期望 5 条且 has_more=true，实际 len=%d has_more=%v", len(page.Items), page.HasMore)
+	}
+	if page.Items[0].Message != "info-latest" || page.Items[1].Message != "error-between" {
+		t.Fatalf("高频 info 不应遮蔽 error-between，实际前两条：%s, %s", page.Items[0].Message, page.Items[1].Message)
+	}
+}
