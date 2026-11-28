@@ -162,8 +162,16 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 	t.mu.Lock()
 	if err == nil {
 		now := t.nowFn()
+		ttl := time.Duration(expiresIn) * time.Second
+		effectiveTTL := ttl - tokenRefreshSkew
+		if effectiveTTL <= 0 {
+			effectiveTTL = min(ttl/2, 5*time.Second)
+			if effectiveTTL <= 0 {
+				effectiveTTL = ttl
+			}
+		}
 		t.accessToken = tok
-		t.expiresAt = now.Add(time.Duration(expiresIn)*time.Second - tokenRefreshSkew)
+		t.expiresAt = now.Add(effectiveTTL)
 		logger.Debug("QQBot access_token 刷新成功",
 			logger.S("app_id", t.appID),
 			logger.I64("expires_in", expiresIn))
@@ -212,9 +220,12 @@ func (t *TokenSource) requestToken(ctx context.Context) (token string, expiresIn
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenRespBytes))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenRespBytes+1))
 	if err != nil {
 		return "", 0, fmt.Errorf("qqbot token: 读取凭证响应失败 (status=%d)", resp.StatusCode)
+	}
+	if int64(len(raw)) > maxTokenRespBytes {
+		return "", 0, fmt.Errorf("qqbot token: 凭证响应体超过上限 (%d bytes, status=%d)", maxTokenRespBytes, resp.StatusCode)
 	}
 
 	var parsed tokenResponsePayload

@@ -8,7 +8,6 @@ CREATE TABLE IF NOT EXISTS qqbot_id_map (
     UNIQUE(kind, openid)
 );
 
-CREATE INDEX IF NOT EXISTS idx_qqbot_id_map_short ON qqbot_id_map(short_id);
 CREATE INDEX IF NOT EXISTS idx_qqbot_id_map_openid ON qqbot_id_map(openid);
 
 -- 首次建表时初始化自增起点，使首条分配的 short_id 恒为 80000000001。

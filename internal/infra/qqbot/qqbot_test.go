@@ -1,0 +1,330 @@
+package qqbot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/RomiChan/websocket"
+
+	"plumebot/internal/domain"
+	"plumebot/internal/domain/entity"
+	"plumebot/internal/handler"
+	"plumebot/internal/infra/sqlite"
+	"plumebot/internal/service/agent"
+	"plumebot/internal/service/control"
+	"plumebot/internal/service/event"
+	"plumebot/internal/service/memory"
+	"plumebot/internal/service/plugin"
+	"plumebot/pkg/config"
+)
+
+type fakeE2EAgent struct {
+	mu      sync.Mutex
+	prompts [][]entity.ChatMessage
+	replyFn func([]entity.ChatMessage) string
+}
+
+func (a *fakeE2EAgent) Generate(_ context.Context, msgs []entity.ChatMessage) (string, error) {
+	a.mu.Lock()
+	a.prompts = append(a.prompts, msgs)
+	fn := a.replyFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(msgs), nil
+	}
+	return "ok", nil
+}
+
+type fakeE2ESummarizer struct{}
+
+func (fakeE2ESummarizer) Summarize(_ context.Context, _, _ string) (string, error) {
+	return "", nil
+}
+
+func TestNewValidationDoesNotCreateIDMapOnMissingCredentials(t *testing.T) {
+	dataDir := t.TempDir()
+	_, err := New(config.QQBotConfig{AppID: "", ClientSecret: ""}, dataDir, nil)
+	if err == nil || !strings.Contains(err.Error(), "qqbot.app_id") {
+		t.Fatalf("expected app_id error, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, IDMapDBFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("failed credential validation must not create qqbot_idmap.db, statErr=%v", statErr)
+	}
+}
+
+func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
+	var mu sync.Mutex
+	var postedMsgs []sendMessageRequest
+	replySentCh := make(chan sendMessageRequest, 4)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	wsReady := make(chan struct{})
+	var wsConnMu sync.Mutex
+	var serverWS *websocket.Conn
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		wsConnMu.Lock()
+		serverWS = conn
+		wsConnMu.Unlock()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"heartbeat_interval": 200},
+		})
+		_, authRaw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var auth wsPayload
+		if json.Unmarshal(authRaw, &auth) != nil || auth.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opDispatch,
+			"s":  1,
+			"t":  "READY",
+			"d": map[string]any{
+				"version":    1,
+				"session_id": "sess-e2e-1",
+				"user":       map[string]any{"id": "GW_BOT_888", "bot": true},
+			},
+		})
+		close(wsReady)
+
+		for {
+			_, msgBytes, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var in wsPayload
+			if json.Unmarshal(msgBytes, &in) == nil && in.Op == opHeartbeat {
+				_ = conn.WriteJSON(map[string]any{"op": opHeartbeatACK})
+			}
+		}
+	}))
+	t.Cleanup(wsSrv.Close)
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"tok-e2e-1","expires_in":7200}`)
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"url":%q}`, wsURL)
+	})
+	mux.HandleFunc("/v2/groups/GRP_E2E_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		postedMsgs = append(postedMsgs, req)
+		mu.Unlock()
+		replySentCh <- req
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"resp-e2e"}`)
+	})
+	apiSrv := httptest.NewServer(mux)
+	t.Cleanup(apiSrv.Close)
+
+	dataDir := t.TempDir()
+	store, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	client, err := New(config.QQBotConfig{
+		AppID:        "APP_E2E_1",
+		ClientSecret: "SEC_E2E_1",
+		Sandbox:      false,
+	}, dataDir, store, ClientOptions{
+		TokenOptions: &TokenSourceOptions{
+			TokenURL:   apiSrv.URL + "/token",
+			HTTPClient: apiSrv.Client(),
+		},
+		OpenAPIOptions: &OpenAPIOptions{
+			BaseURL:    apiSrv.URL,
+			HTTPClient: apiSrv.Client(),
+		},
+		GatewayOptions: &GatewayOptions{
+			WorkerCount:    4,
+			DrainTimeout:   2 * time.Second,
+			InitialBackoff: 10 * time.Millisecond,
+			MaxBackoff:     50 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New client failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if client.Platform() != entity.PlatformQQBot {
+		t.Fatalf("Platform = %q", client.Platform())
+	}
+	selfID := client.SelfID()
+	if selfID != "80000000001" {
+		t.Fatalf("first SelfID = %q, want 80000000001", selfID)
+	}
+	if err := client.Run(context.Background()); err == nil {
+		t.Fatal("Run before BindHandlers should return error")
+	}
+
+	// 组装完整核心业务链（EventService / MemoryService / ControlService / FakeAgent），核心代码 0 改动。
+	var promptSeen string
+	fakeAg := &fakeE2EAgent{
+		replyFn: func(msgs []entity.ChatMessage) string {
+			var b strings.Builder
+			for _, m := range msgs {
+				for _, p := range m.Parts {
+					b.WriteString(p.Text)
+				}
+				b.WriteByte('\n')
+			}
+			promptSeen = b.String()
+			return "[" + selfID + "(PlumeBot)]: 你好小明"
+		},
+	}
+	agentSvc := agent.NewAgentService(fakeAg)
+	memSvc := memory.NewMemoryService(
+		memory.NewWindow(),
+		store,
+		fakeE2ESummarizer{},
+		memory.BuilderConfig{AgentName: "PlumeBot", DefaultPersona: "测试人设"},
+		nil,
+	)
+	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	pluginSvc := plugin.NewPluginService(nil)
+	evSvc := event.NewEventService(agentSvc, memSvc, pluginSvc, ctrlSvc, config.MiddlewareConfig{
+		SensitiveWords: []string{"违禁词测试"},
+	}, selfID, "PlumeBot")
+
+	client.BindHandlers(handler.NewMessageHandler(evSvc), handler.NewNoticeHandler(evSvc))
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	select {
+	case <-wsReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for WS READY")
+	}
+
+	// 1. 下发群聊 @ 消息，验证全链路：800... 映射 + 昵称渲染 + 出站剥除前缀 + 还原 <@openid> + msg_id/msg_seq。
+	wsConnMu.Lock()
+	ws := serverWS
+	wsConnMu.Unlock()
+	if err := ws.WriteJSON(map[string]any{
+		"op": opDispatch,
+		"s":  2,
+		"t":  EventGroupAtMessageCreate,
+		"d": map[string]any{
+			"id":           "IN_E2E_MSG_1",
+			"content":      " 今天天气怎样",
+			"timestamp":    "2026-11-28T10:00:00Z",
+			"group_openid": "GRP_E2E_1",
+			"author": map[string]any{
+				"member_openid":   "USR_E2E_X",
+				"member_nickname": "小明",
+				"member_role":     "member",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case out := <-replySentCh:
+		if out.MsgID != "IN_E2E_MSG_1" || out.MsgSeq != 1 {
+			t.Fatalf("unexpected passive reply header: %+v", out)
+		}
+		if out.Content != "<@USR_E2E_X> 你好小明" {
+			t.Fatalf("unexpected outbound content: %q", out.Content)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for E2E outbound reply")
+	}
+
+	if !strings.Contains(promptSeen, "(小明)]: 今天天气怎样") || strings.Contains(promptSeen, "USR_E2E_X") {
+		t.Fatalf("prompt should contain 800...(小明) without raw openid leak, got:\n%s", promptSeen)
+	}
+
+	// 2. 下发命中敏感词的消息，验证连接器发送固定文案被动回复。
+	if err := ws.WriteJSON(map[string]any{
+		"op": opDispatch,
+		"s":  3,
+		"t":  EventGroupAtMessageCreate,
+		"d": map[string]any{
+			"id":           "IN_E2E_MSG_2",
+			"content":      "包含违禁词测试",
+			"group_openid": "GRP_E2E_1",
+			"author": map[string]any{
+				"member_openid": "USR_E2E_X",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case out := <-replySentCh:
+		if out.MsgID != "IN_E2E_MSG_2" || out.MsgSeq != 1 || out.Content != sensitiveWordReply {
+			t.Fatalf("unexpected sensitive fixed reply: %+v", out)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sensitive fixed reply")
+	}
+
+	// 3. 验证 SessionContext 注入与 Close 幂等排空。
+	grpShort, err := client.idmap.ResolveOrCreate(IDKindGroup, "GRP_E2E_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx := client.SessionContext(context.Background(), entity.Session{GroupID: grpShort})
+	if s, ok := domain.SenderFrom(sctx); !ok || s == nil {
+		t.Fatal("SessionContext should inject Sender")
+	}
+	if gm, ok := domain.GroupManagerFrom(sctx); !ok || gm == nil {
+		t.Fatal("SessionContext should inject GroupManager")
+	}
+
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got %v", err)
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run after Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after Close")
+	}
+	if err := client.Run(context.Background()); !errors.Is(err, entity.ErrClosed) {
+		t.Fatalf("Run after Close should return ErrClosed, got %v", err)
+	}
+}

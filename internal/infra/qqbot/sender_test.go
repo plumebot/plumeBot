@@ -1,0 +1,329 @@
+package qqbot
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"plumebot/internal/domain/entity"
+)
+
+func newTestOpenAPIClient(t *testing.T, handler http.Handler) (*OpenAPIClient, *IDMap) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"tok-sender-test","expires_in":7200}`)
+	})
+	mux.Handle("/", handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ts, err := NewTokenSource("app-sender", "sec-sender", TokenSourceOptions{
+		TokenURL:   srv.URL + "/token",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := NewOpenAPIClient("app-sender", ts, OpenAPIOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idmap, err := OpenIDMap(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = idmap.Close() })
+	return api, idmap
+}
+
+func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
+	var mu sync.Mutex
+	var sent []sendMessageRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_OPEN_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		sent = append(sent, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"out-1"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_OPEN_1")
+	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
+	u2Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U2")
+
+	sender := newEventSender(api, idmap, nil, convertedMessage{
+		Message: entity.Message{
+			MessageType: "group",
+			GroupID:     grpShort,
+			UserID:      u1Short,
+		},
+		RawMsgID:     "IN_MSG_999",
+		GroupOpenID:  "GRP_OPEN_1",
+		AuthorOpenID: "OPEN_U1",
+	})
+
+	// 构建超过 30 个 @ 用户的载荷，并包含重复 u1Short 与非法 "all"。
+	segs := []entity.Segment{
+		{Kind: entity.SegmentKindAt, Target: "all"},
+		{Kind: entity.SegmentKindAt, Target: u1Short}, // 与 Reply.At="sender" 重复，应去重
+		{Kind: entity.SegmentKindAt, Target: u2Short},
+		{Kind: entity.SegmentKindText, Text: " 集合啦"},
+	}
+	for i := 0; i < 35; i++ {
+		uid, err := idmap.ResolveOrCreate(IDKindUser, fmt.Sprintf("EXTRA_OPEN_%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		segs = append(segs, entity.Segment{Kind: entity.SegmentKindAt, Target: uid})
+	}
+
+	if err := sender.Send(context.Background(), entity.Reply{
+		At:       "sender",
+		Segments: segs,
+	}); err != nil {
+		t.Fatalf("first Send failed: %v", err)
+	}
+
+	// 并发再发两条，验证 msg_seq 原子递增绝不碰撞。
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if err := sender.Send(context.Background(), entity.Reply{
+				Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: "追加" + strconv.Itoa(idx)}},
+			}); err != nil {
+				t.Errorf("concurrent Send failed: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 sent requests, got %d", len(sent))
+	}
+	first := sent[0]
+	if first.MsgID != "IN_MSG_999" || first.MsgSeq != 1 {
+		t.Fatalf("unexpected msg_id/msg_seq on first reply: %+v", first)
+	}
+	if !strings.HasPrefix(first.Content, "<@OPEN_U1> <@OPEN_U2> 集合啦") {
+		t.Fatalf("unexpected restored at content: %q", first.Content)
+	}
+	if strings.Count(first.Content, "<@OPEN_U1>") != 1 {
+		t.Fatalf("sender at should be deduplicated, content=%q", first.Content)
+	}
+	if strings.Contains(first.Content, "all") {
+		t.Fatalf("all should be ignored, content=%q", first.Content)
+	}
+	// Reply.At="sender" 占 1 个，SegmentKindAt 上限 30 个 → 最多 31 个标签。
+	if cnt := strings.Count(first.Content, "<@"); cnt != 1+maxAtSegments {
+		t.Fatalf("expected %d total @ tags, got %d", 1+maxAtSegments, cnt)
+	}
+
+	seqs := map[int]bool{}
+	for _, r := range sent {
+		if r.MsgID != "IN_MSG_999" {
+			t.Fatalf("missing msg_id on %+v", r)
+		}
+		seqs[r.MsgSeq] = true
+	}
+	if !seqs[1] || !seqs[2] || !seqs[3] {
+		t.Fatalf("expected atomic sequences {1,2,3}, got %+v", seqs)
+	}
+}
+
+func TestSenderPrivateAtDegradeAndMediaUploadAndURLRetry(t *testing.T) {
+	var mu sync.Mutex
+	var fileReqs []uploadFileRequest
+	var msgReqs []sendMessageRequest
+	urlMsgAttempts := 0
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("fake-png-bytes"))
+	}))
+	t.Cleanup(imgSrv.Close)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/users/C2C_OPEN_1/files", func(w http.ResponseWriter, r *http.Request) {
+		var req uploadFileRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		fileReqs = append(fileReqs, req)
+		idx := len(fileReqs)
+		mu.Unlock()
+		// 首次 URL 直传模拟平台拒绝，验证回退本地拉取 base64 重试。
+		if idx == 1 && req.URL != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"code":400,"message":"url fetch failed"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"file_info":"FILE_INFO_%d","ttl":3600}`, idx)
+	})
+	mux.HandleFunc("/v2/users/C2C_OPEN_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		msgReqs = append(msgReqs, req)
+		if req.MsgType == msgTypeText {
+			urlMsgAttempts++
+			attempt := urlMsgAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"code":304023,"message":"url not allowed"}`)
+				return
+			}
+		} else {
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"c2c-out"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "C2C_OPEN_1")
+	localImg := filepath.Join(t.TempDir(), "local.png")
+	if err := os.WriteFile(localImg, []byte("local-img-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
+		Message: entity.Message{
+			MessageType: "private",
+			UserID:      uShort,
+		},
+		RawMsgID:     "IN_C2C_1",
+		AuthorOpenID: "C2C_OPEN_1",
+	})
+
+	rawB64 := base64.StdEncoding.EncodeToString([]byte("b64-img-bytes"))
+	err := sender.Send(context.Background(), entity.Reply{
+		At: "sender", // 私聊忽略消息级 At
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindText, Text: "看图："},
+			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceURL, Value: imgSrv.URL + "/a.png"}},
+			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourcePath, Value: localImg}},
+			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceBase64, Value: "base64://" + rawB64}},
+			{Kind: entity.SegmentKindAt, Target: "80000000099"},
+			{Kind: entity.SegmentKindText, Text: " 访问 https://example.com/a.html <@C2C_OPEN_1>"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("C2C Send failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// 上传：URL(失败1次) + URL回退base64(成功) + Path + Base64 = 4 次。
+	if len(fileReqs) != 4 {
+		t.Fatalf("expected 4 file upload attempts, got %d", len(fileReqs))
+	}
+	if fileReqs[1].FileData != base64.StdEncoding.EncodeToString([]byte("fake-png-bytes")) {
+		t.Fatalf("expected URL fallback to upload base64 bytes, got %+v", fileReqs[1])
+	}
+	if fileReqs[2].FileData != base64.StdEncoding.EncodeToString([]byte("local-img-bytes")) {
+		t.Fatalf("unexpected local file upload payload: %+v", fileReqs[2])
+	}
+	if fileReqs[3].FileData != rawB64 {
+		t.Fatalf("unexpected base64 upload payload: %+v", fileReqs[3])
+	}
+
+	// 消息：3 张图(msg_type=7) + 1 次外链被拦截(msg_seq=4) + 1 次脱敏重试(msg_seq=5) = 5 条请求。
+	if len(msgReqs) != 5 {
+		t.Fatalf("expected 5 message requests, got %d: %+v", len(msgReqs), msgReqs)
+	}
+	if msgReqs[0].MsgType != msgTypeMedia || msgReqs[0].Content != "看图：" || msgReqs[0].Media == nil || msgReqs[0].Media.FileInfo != "FILE_INFO_2" {
+		t.Fatalf("unexpected first media message: %+v", msgReqs[0])
+	}
+	finalMsg := msgReqs[4]
+	if finalMsg.MsgSeq != 5 || finalMsg.MsgID != "IN_C2C_1" {
+		t.Fatalf("retry should increment msg_seq to 5, got %+v", finalMsg)
+	}
+	if !strings.Contains(finalMsg.Content, "@80000000099") ||
+		!strings.Contains(finalMsg.Content, "https://example．com/a．html") ||
+		!strings.Contains(finalMsg.Content, "<@C2C_OPEN_1>") {
+		t.Fatalf("unexpected sanitized private content: %q", finalMsg.Content)
+	}
+}
+
+func TestSessionSenderProactiveAndGuardReject(t *testing.T) {
+	var mu sync.Mutex
+	var got []sendMessageRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_PROACTIVE/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"pro-1"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_PROACTIVE")
+	usrShort, _ := idmap.ResolveOrCreate(IDKindUser, "USR_PROACTIVE")
+
+	// 合法 qqbot 映射的主动群发：成功且不携带 msg_id / msg_seq。
+	sOK := &qqSessionSender{
+		api:     api,
+		idmap:   idmap,
+		session: entity.Session{GroupID: grpShort, UserID: usrShort},
+	}
+	if err := sOK.Send(context.Background(), entity.Reply{
+		At:       "sender",
+		Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: "早安"}},
+	}); err != nil {
+		t.Fatalf("proactive Send failed: %v", err)
+	}
+
+	mu.Lock()
+	if len(got) != 1 || got[0].MsgID != "" || got[0].MsgSeq != 0 || got[0].Content != "<@USR_PROACTIVE> 早安" {
+		mu.Unlock()
+		t.Fatalf("unexpected proactive payload: %+v", got)
+	}
+	mu.Unlock()
+
+	// 未映射的旧平台真实 QQ 号：安全拒绝，绝不误发 HTTP 请求。
+	for _, badSess := range []entity.Session{
+		{GroupID: "123456789", UserID: "10001"},
+		{UserID: "10001"},
+		{},
+	} {
+		sBad := &qqSessionSender{api: api, idmap: idmap, session: badSess}
+		if err := sBad.Send(context.Background(), entity.Reply{
+			Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: "hi"}},
+		}); err == nil {
+			t.Fatalf("unmapped session %+v should be rejected", badSess)
+		}
+	}
+}

@@ -208,3 +208,76 @@ func TestTokenSourceValidationAndZeroCredentialLeak(t *testing.T) {
 		t.Fatalf("sensitive credential leaked in error string: %s", err.Error())
 	}
 }
+
+func TestTokenSourceShortExpiresInClampsMinimumTTL(t *testing.T) {
+	var callCount atomic.Int32
+	var oversized atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if oversized.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, strings.Repeat("x", maxTokenRespBytes+32))
+			return
+		}
+		n := callCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = fmt.Fprint(w, `{"access_token":"short-tok-30","expires_in":30}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"access_token":"short-tok-60","expires_in":60}`)
+	}))
+	defer srv.Close()
+
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	ts, err := NewTokenSource("app-short", "sec-short", TokenSourceOptions{
+		TokenURL:   srv.URL,
+		HTTPClient: srv.Client(),
+		Now:        nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	// 1. expires_in=30 (<=60s) 仍应保留 min(30/2, 5s)=5s 缓存窗口，避免立即失效。
+	tok1, err := ts.Token(ctx)
+	if err != nil || tok1 != "short-tok-30" {
+		t.Fatalf("first Token mismatch: tok=%q err=%v", tok1, err)
+	}
+	advance(4 * time.Second)
+	tok1Cached, err := ts.Token(ctx)
+	if err != nil || tok1Cached != "short-tok-30" || callCount.Load() != 1 {
+		t.Fatalf("expected short-ttl token cached within 4s: tok=%q calls=%d err=%v", tok1Cached, callCount.Load(), err)
+	}
+
+	// 2. 超过 5s 后触发重刷，返回 expires_in=60s，同样保留 5s 最小缓存窗口。
+	advance(2 * time.Second)
+	tok2, err := ts.Token(ctx)
+	if err != nil || tok2 != "short-tok-60" || callCount.Load() != 2 {
+		t.Fatalf("expected refreshed token at +6s: tok=%q calls=%d err=%v", tok2, callCount.Load(), err)
+	}
+	tok2Cached, err := ts.Token(ctx)
+	if err != nil || tok2Cached != "short-tok-60" || callCount.Load() != 2 {
+		t.Fatalf("expected expires_in=60 token cached immediately: tok=%q calls=%d err=%v", tok2Cached, callCount.Load(), err)
+	}
+
+	// 3. 响应体超限时显式报错。
+	ts.Invalidate("short-tok-60")
+	oversized.Store(true)
+	_, err = ts.Token(ctx)
+	if err == nil || !strings.Contains(err.Error(), "超过上限") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}

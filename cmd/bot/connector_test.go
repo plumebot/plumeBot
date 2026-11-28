@@ -142,7 +142,7 @@ func TestConnectorRegistryAndTwoPhaseWiring(t *testing.T) {
 		t.Fatal("未注册平台 Build 应返回错误")
 	}
 
-	// 验证默认注册表已注册 onebot 且可正常构建。
+	// 验证默认注册表已注册 onebot 与 qqbot 且均可正常构建。
 	defReg, err := newDefaultConnectorRegistry()
 	if err != nil {
 		t.Fatalf("构建默认连接器注册表失败: %v", err)
@@ -156,6 +156,17 @@ func TestConnectorRegistryAndTwoPhaseWiring(t *testing.T) {
 	defer obConn.Close()
 	if obConn.Platform() != entity.PlatformOneBot || obConn.SelfID() != "123456" {
 		t.Fatalf("onebot 连接器元数据不符: platform=%q selfID=%q", obConn.Platform(), obConn.SelfID())
+	}
+	qbConn, err := defReg.Build(ctx, entity.PlatformQQBot, ConnectorDeps{
+		Config: config.Config{QQBot: config.QQBotConfig{AppID: "10203040", ClientSecret: "sec-test"}},
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("默认注册表构建 qqbot 失败: %v", err)
+	}
+	defer qbConn.Close()
+	if qbConn.Platform() != entity.PlatformQQBot || qbConn.SelfID() != "80000000001" {
+		t.Fatalf("qqbot 连接器元数据不符: platform=%q selfID=%q", qbConn.Platform(), qbConn.SelfID())
 	}
 
 	// 验证两阶段无环装配：Build → SelfID（注入 EventService）→ BindHandlers，且 bot 回复使用该 SelfID 落库。
@@ -374,7 +385,7 @@ func TestResolveAgentPlatformSeedAndPrecedence(t *testing.T) {
 		ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
 		pluginSvc := plugin.NewPluginService(nil)
 
-		// 1. 首次启动配置了尚未注册的 qqbot：构造报错，但不得提前清空定时计划或写入 agent_platform。
+		// 1. 首次启动配置了 qqbot 但尚未填写凭证：构造报错，但不得提前清空定时计划或写入 agent_platform。
 		_, _, _, err = resolveAndWireConnector(
 			ctx,
 			defReg,
@@ -391,7 +402,7 @@ func TestResolveAgentPlatformSeedAndPrecedence(t *testing.T) {
 			event.SchedulerOptions{},
 		)
 		if err == nil {
-			t.Fatal("未注册 qqbot 时 resolveAndWireConnector 应返回错误")
+			t.Fatal("缺少 qqbot 凭证时 resolveAndWireConnector 应返回错误")
 		}
 		if _, err := store.GetAgentPlatform(ctx, "PlumeBot"); !errors.Is(err, entity.ErrNotFound) {
 			t.Fatalf("连接器构建失败时严禁将失败平台写入 agent_platform: %v", err)

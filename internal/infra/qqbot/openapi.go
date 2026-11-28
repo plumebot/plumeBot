@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"plumebot/pkg/logger"
 )
@@ -191,10 +192,13 @@ func (c *OpenAPIClient) Do(ctx context.Context, method, path string, reqBody, re
 				method, normalizeLogPath(path), redactSensitive(err.Error(), tok))
 		}
 
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIRespBytes))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOpenAPIRespBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return fmt.Errorf("qqbot openapi: 读取响应失败 (status=%d): %w", resp.StatusCode, readErr)
+		}
+		if int64(len(raw)) > maxOpenAPIRespBytes {
+			return fmt.Errorf("qqbot openapi: 响应体超过上限 (%d bytes, status=%d)", maxOpenAPIRespBytes, resp.StatusCode)
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
@@ -263,9 +267,7 @@ func parseAPIError(statusCode int, raw []byte, headerTraceID, activeToken string
 	}
 	if msg == "" && isHTTPError {
 		trimmed := strings.TrimSpace(string(raw))
-		if len(trimmed) > 256 {
-			trimmed = trimmed[:256] + "..."
-		}
+		trimmed = truncateUTF8(trimmed, 256)
 		if trimmed != "" && !hasJSON {
 			msg = trimmed
 		} else {
@@ -285,4 +287,15 @@ func parseAPIError(statusCode int, raw []byte, headerTraceID, activeToken string
 		Message:    msg,
 		TraceID:    traceID,
 	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.ToValidUTF8(s[:cut], "") + "..."
 }

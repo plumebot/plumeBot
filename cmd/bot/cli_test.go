@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"plumebot/internal/domain/entity"
+	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/infra/sqlite"
 )
 
@@ -358,6 +359,98 @@ func TestHandleCLIBindPlatform(t *testing.T) {
 			{"--bind-platform"},
 			{"--version", "--bind-platform", "onebot"},
 			{"--check-config", cfgPath, "--bind-platform", "onebot"},
+			{"--lookup-qqbot-id", "80000000001", "--bind-platform", "onebot"},
+		} {
+			out.Reset()
+			errBuf.Reset()
+			handled, code = handleCLIWithPaths(badArgs, &out, &errBuf, cfgPath, dataDir)
+			if !handled || code != 2 {
+				t.Errorf("args=%v 期望 handled=true code=2，实际 %v/%d stderr=%q", badArgs, handled, code, errBuf.String())
+			}
+		}
+	})
+}
+
+func TestHandleCLILookupQQBotID(t *testing.T) {
+	t.Run("映射库不存在时只读提示且绝不创建目录或数据库文件", func(t *testing.T) {
+		base := t.TempDir()
+		missingDataDir := filepath.Join(base, "data-not-created")
+		cfgPath := filepath.Join(base, "config.yaml")
+
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--lookup-qqbot-id", "80000000001"}, &out, &errBuf, cfgPath, missingDataDir)
+		if !handled || code != 0 {
+			t.Fatalf("库不存在时应只读正常退出，实际 handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "未找到映射记录") || !strings.Contains(out.String(), "尚未生成") {
+			t.Fatalf("输出提示不符: %q", out.String())
+		}
+		if _, err := os.Stat(missingDataDir); !os.IsNotExist(err) {
+			t.Fatalf("只读反查不应创建数据目录: %v", err)
+		}
+	})
+
+	t.Run("双向反查800短号与原始openid及未命中提示", func(t *testing.T) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		cfgPath := filepath.Join(base, "config.yaml")
+
+		idmap, err := qqbot.OpenIDMap(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grpShort, err := idmap.ResolveOrCreate(qqbot.IDKindGroup, "OPEN_GROUP_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		usrShort, err := idmap.ResolveOrCreate(qqbot.IDKindUser, "SHARED_OPEN_ID")
+		if err != nil {
+			t.Fatal(err)
+		}
+		botShort, err := idmap.ResolveOrCreate(qqbot.IDKindBot, "SHARED_OPEN_ID")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = idmap.Close()
+
+		// 1. 按 800... 短号反查。
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--lookup-qqbot-id", grpShort}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("按短号反查失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "short_id="+grpShort) ||
+			!strings.Contains(out.String(), "kind=group") ||
+			!strings.Contains(out.String(), "openid=OPEN_GROUP_1") {
+			t.Fatalf("按短号输出不符: %q", out.String())
+		}
+
+		// 2. 按 openid 反查全部匹配 kind 记录。
+		out.Reset()
+		errBuf.Reset()
+		handled, code = handleCLIWithPaths([]string{"--lookup-qqbot-id", "SHARED_OPEN_ID"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("按 openid 反查失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "short_id="+usrShort+" kind=user") ||
+			!strings.Contains(out.String(), "short_id="+botShort+" kind=bot") {
+			t.Fatalf("按 openid 应输出全部匹配记录，实际: %q", out.String())
+		}
+
+		// 3. 未命中记录。
+		out.Reset()
+		errBuf.Reset()
+		handled, code = handleCLIWithPaths([]string{"--lookup-qqbot-id", "80099999999"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 || !strings.Contains(out.String(), "未找到映射记录") {
+			t.Fatalf("未命中查询处理不符: handled=%v code=%d out=%q", handled, code, out.String())
+		}
+
+		// 4. 空参数与冲突返回码 2。
+		for _, badArgs := range [][]string{
+			{"--lookup-qqbot-id="},
+			{"--lookup-qqbot-id", "   "},
+			{"--lookup-qqbot-id"},
+			{"--version", "--lookup-qqbot-id", "80000000001"},
 		} {
 			out.Reset()
 			errBuf.Reset()

@@ -69,6 +69,7 @@ func TestGatewayIdentifyReadyAsyncHeartbeatAndGracefulDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = idMap.Close() })
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
@@ -83,6 +84,11 @@ func TestGatewayIdentifyReadyAsyncHeartbeatAndGracefulDrain(t *testing.T) {
 
 	workerEntered := make(chan DispatchEvent, 1)
 	allowWorkerFinish := make(chan struct{})
+	var allowOnce sync.Once
+	closeAllowWorker := func() {
+		allowOnce.Do(func() { close(allowWorkerFinish) })
+	}
+	t.Cleanup(closeAllowWorker)
 	var workerFinishedBeforeClose atomic.Bool
 
 	var gw *Gateway
@@ -181,6 +187,7 @@ func TestGatewayIdentifyReadyAsyncHeartbeatAndGracefulDrain(t *testing.T) {
 	})
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(runCancel)
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- gw.Run(runCtx)
@@ -229,7 +236,7 @@ func TestGatewayIdentifyReadyAsyncHeartbeatAndGracefulDrain(t *testing.T) {
 		// 符合预期：Run 仍在等待在途 Worker 排空。
 	}
 
-	close(allowWorkerFinish)
+	closeAllowWorker()
 
 	select {
 	case err := <-runDone:
@@ -376,6 +383,7 @@ func TestGatewayReconnectResumeInvalidSessionAndHeartbeatTimeout(t *testing.T) {
 	})
 
 	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(runCancel)
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- gw.Run(runCtx)
@@ -388,11 +396,9 @@ func TestGatewayReconnectResumeInvalidSessionAndHeartbeatTimeout(t *testing.T) {
 		t.Fatal("timed out waiting for gateway state machine transitions")
 	}
 
-	// 等待 READY 同步写入完成。
-	time.Sleep(15 * time.Millisecond)
-	if gw.SessionID() != "sess-stage-final" || gw.BotUserID() != "bot-u-2" {
-		t.Fatalf("unexpected final gateway state: session=%q botUID=%q", gw.SessionID(), gw.BotUserID())
-	}
+	waitForGatewayState(t, time.Second, func() bool {
+		return gw.SessionID() == "sess-stage-final" && gw.BotUserID() == "bot-u-2"
+	})
 
 	runCancel()
 	if err := <-runDone; err != nil {
@@ -420,5 +426,293 @@ func TestGatewayReconnectResumeInvalidSessionAndHeartbeatTimeout(t *testing.T) {
 		if gap1 < 25*time.Millisecond || gap2 < 55*time.Millisecond {
 			t.Fatalf("expected exponential backoff ~35ms then ~70ms on consecutive InvalidSession, got gap1=%v gap2=%v", gap1, gap2)
 		}
+	}
+}
+
+func waitForGatewayState(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for gateway state condition", timeout)
+}
+
+func TestGatewayCloseCodes4004And4006AndMalformedReady(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	var (
+		connSeq     atomic.Int32
+		tokenSeq    atomic.Int32
+		mu          sync.Mutex
+		authOps     []int
+		identTokens []string
+	)
+	finalReady := make(chan struct{})
+	var finalOnce sync.Once
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		idx := connSeq.Add(1)
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"heartbeat_interval": 100},
+		})
+
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var auth wsPayload
+		if err := json.Unmarshal(raw, &auth); err != nil {
+			return
+		}
+		var tokUsed string
+		if auth.Op == opIdentify {
+			var idp identifyPayload
+			_ = json.Unmarshal(auth.D, &idp)
+			tokUsed = idp.Token
+		} else if auth.Op == opResume {
+			var rp resumePayload
+			_ = json.Unmarshal(auth.D, &rp)
+			tokUsed = rp.Token
+		}
+		mu.Lock()
+		authOps = append(authOps, auth.Op)
+		identTokens = append(identTokens, tokUsed)
+		mu.Unlock()
+
+		switch idx {
+		case 1:
+			// 连接 1：READY 缺少 session_id，客户端必须主动断开并清空会话重连。
+			_ = conn.WriteJSON(map[string]any{
+				"op": opDispatch,
+				"s":  1,
+				"t":  "READY",
+				"d": map[string]any{
+					"version":    1,
+					"session_id": "",
+					"user":       map[string]any{"id": "bot-bad"},
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+
+		case 2:
+			// 连接 2：正常 READY 后服务端以 Close 4006 断开，客户端应清空会话避免死循环 Resume。
+			_ = conn.WriteJSON(map[string]any{
+				"op": opDispatch,
+				"s":  2,
+				"t":  "READY",
+				"d": map[string]any{
+					"version":    1,
+					"session_id": "sess-4006",
+					"user":       map[string]any{"id": "bot-u-1"},
+				},
+			})
+			time.Sleep(15 * time.Millisecond)
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(wsCloseInvalidSession, "invalid session"),
+				time.Now().Add(time.Second),
+			)
+
+		case 3:
+			// 连接 3：服务端以 Close 4004 鉴权失败断开，客户端应 Invalidate token 并重刷后再 Identify。
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(wsCloseAuthFailed, "auth failed"),
+				time.Now().Add(time.Second),
+			)
+
+		case 4:
+			// 连接 4：使用刷新后的新 token 建立会话。
+			_ = conn.WriteJSON(map[string]any{
+				"op": opDispatch,
+				"s":  3,
+				"t":  "READY",
+				"d": map[string]any{
+					"version":    1,
+					"session_id": "sess-close-final",
+					"user":       map[string]any{"id": "bot-u-final"},
+				},
+			})
+			finalOnce.Do(func() { close(finalReady) })
+			for {
+				_, msgBytes, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var in wsPayload
+				if json.Unmarshal(msgBytes, &in) == nil && in.Op == opHeartbeat {
+					_ = conn.WriteJSON(map[string]any{"op": opHeartbeatACK})
+				}
+			}
+		}
+	}))
+	t.Cleanup(wsSrv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		n := tokenSeq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"gw-tok-%d","expires_in":7200}`, n)
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"url":%q}`, wsURL)
+	})
+	apiSrv := httptest.NewServer(mux)
+	t.Cleanup(apiSrv.Close)
+
+	ts, err := NewTokenSource("app-close", "sec-close", TokenSourceOptions{
+		TokenURL:   apiSrv.URL + "/token",
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiClient, err := NewOpenAPIClient("app-close", ts, OpenAPIOptions{
+		BaseURL:    apiSrv.URL,
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dispatched atomic.Int32
+	gw, err := NewGateway(apiClient, ts, func(_ context.Context, _ DispatchEvent) {
+		dispatched.Add(1)
+	}, GatewayOptions{
+		InitialBackoff: 15 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		ReconnectDelay: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- gw.Run(runCtx)
+	}()
+
+	select {
+	case <-finalReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for close-code recovery flow")
+	}
+
+	waitForGatewayState(t, time.Second, func() bool {
+		return gw.SessionID() == "sess-close-final" && gw.BotUserID() == "bot-u-final"
+	})
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Gateway.Run returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	wantOps := []int{opIdentify, opIdentify, opIdentify, opIdentify}
+	if len(authOps) != len(wantOps) {
+		t.Fatalf("expected 4 connections with Identify, got ops=%v tokens=%v", authOps, identTokens)
+	}
+	for i, want := range wantOps {
+		if authOps[i] != want {
+			t.Fatalf("conn %d expected op=%d, got %d", i+1, want, authOps[i])
+		}
+	}
+	if identTokens[0] != "QQBot gw-tok-1" || identTokens[3] != "QQBot gw-tok-2" {
+		t.Fatalf("expected token refresh after 4004 close, got tokens=%v", identTokens)
+	}
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected 2 token requests (initial + after 4004), got %d", tokenSeq.Load())
+	}
+	if dispatched.Load() != 0 {
+		t.Fatalf("expected READY/RESUMED control events not to be dispatched to worker, got %d", dispatched.Load())
+	}
+}
+
+func TestGatewayCloseInterruptsBlockedGatewayURL(t *testing.T) {
+	inGateway := make(chan struct{})
+	var gwOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"gw-tok-block","expires_in":7200}`)
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, r *http.Request) {
+		gwOnce.Do(func() { close(inGateway) })
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			_, _ = fmt.Fprint(w, `{"url":"ws://127.0.0.1:1/unused"}`)
+		}
+	})
+	apiSrv := httptest.NewServer(mux)
+	t.Cleanup(apiSrv.Close)
+
+	ts, err := NewTokenSource("app-blk", "sec-blk", TokenSourceOptions{
+		TokenURL:   apiSrv.URL + "/token",
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiClient, err := NewOpenAPIClient("app-blk", ts, OpenAPIOptions{
+		BaseURL:    apiSrv.URL,
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw, err := NewGateway(apiClient, ts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- gw.Run(context.Background())
+	}()
+
+	select {
+	case <-inGateway:
+	case <-time.After(2 * time.Second):
+		_ = gw.Close()
+		t.Fatal("timed out waiting for GatewayURL request")
+	}
+
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gw.Close failed: %v", err)
+	}
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Gateway.Run returned error after Close: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Gateway.Close did not promptly interrupt blocked GatewayURL call")
 	}
 }

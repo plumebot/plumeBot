@@ -31,6 +31,17 @@ const (
 	opHello          = 10
 	opHeartbeatACK   = 11
 
+	// WebSocket Gateway 关闭码（腾讯 QQ 官方开放平台网关常见 4xxx 关闭码）。
+	wsCloseAuthFailed        = 4004
+	wsCloseInvalidSession    = 4006
+	wsCloseInvalidSeq        = 4007
+	wsCloseSessionTimedOut   = 4009
+	wsCloseInvalidShard      = 4010
+	wsCloseShardingRequired  = 4011
+	wsCloseInvalidAPIVersion = 4012
+	wsCloseInvalidIntent     = 4013
+	wsCloseDisallowedIntent  = 4014
+
 	defaultWorkerCount       = 32
 	defaultDispatchQueueSize = 256
 	defaultDrainTimeout      = 15 * time.Second
@@ -277,69 +288,79 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}()
 	}
 
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	defer loopCancel()
+	go func() {
+		select {
+		case <-g.closeCh:
+			loopCancel()
+		case <-loopCtx.Done():
+		}
+	}()
+
 	backoff := g.opts.InitialBackoff
 
-	for !g.shouldStop(ctx) {
-		gwURL, err := g.api.GatewayURL(ctx)
+	for !g.shouldStop(loopCtx) {
+		gwURL, err := g.api.GatewayURL(loopCtx)
 		if err != nil {
-			if g.shouldStop(ctx) {
+			if g.shouldStop(loopCtx) {
 				break
 			}
 			logger.Warn("QQBot 获取 Gateway 接入点失败，准备退避重试", logger.Err(err), logger.Any("backoff", backoff))
-			if !g.sleep(ctx, backoff) {
+			if !g.sleep(loopCtx, backoff) {
 				break
 			}
 			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
 			continue
 		}
 
-		tok, err := g.tokenSource.Token(ctx)
+		tok, err := g.tokenSource.Token(loopCtx)
 		if err != nil {
-			if g.shouldStop(ctx) {
+			if g.shouldStop(loopCtx) {
 				break
 			}
 			logger.Warn("QQBot 连接前获取凭证失败，准备退避重试", logger.Err(err), logger.Any("backoff", backoff))
-			if !g.sleep(ctx, backoff) {
+			if !g.sleep(loopCtx, backoff) {
 				break
 			}
 			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
 			continue
 		}
 
-		conn, resp, err := g.opts.Dialer.DialContext(ctx, gwURL, nil)
+		conn, resp, err := g.opts.Dialer.DialContext(loopCtx, gwURL, nil)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		if err != nil {
-			if g.shouldStop(ctx) {
+			if g.shouldStop(loopCtx) {
 				break
 			}
 			logger.Warn("QQBot WebSocket 握手失败，准备退避重试",
 				logger.S("gateway_url", gwURL),
 				logger.Err(err),
 				logger.Any("backoff", backoff))
-			if !g.sleep(ctx, backoff) {
+			if !g.sleep(loopCtx, backoff) {
 				break
 			}
 			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
 			continue
 		}
 
-		action, sessionHealthy := g.serveConn(ctx, conn, tok, dispatchCh)
+		action, sessionHealthy := g.serveConn(loopCtx, conn, tok, dispatchCh)
 		if sessionHealthy {
 			backoff = g.opts.InitialBackoff
 		}
-		if g.shouldStop(ctx) {
+		if g.shouldStop(loopCtx) {
 			break
 		}
 
 		switch action {
 		case connActionReconnectImmediate:
-			if !g.sleep(ctx, g.opts.ReconnectDelay) {
+			if !g.sleep(loopCtx, g.opts.ReconnectDelay) {
 				break
 			}
 		default:
-			if !g.sleep(ctx, backoff) {
+			if !g.sleep(loopCtx, backoff) {
 				break
 			}
 			backoff = nextBackoff(backoff, g.opts.MaxBackoff)
@@ -425,7 +446,8 @@ func (g *Gateway) serveConn(
 		hbInterval = defaultHeartbeatFallback
 	}
 
-	if err := g.sendAuthFrame(sc, accessToken); err != nil {
+	wasResume, err := g.sendAuthFrame(sc, accessToken)
+	if err != nil {
 		if !g.shouldStop(ctx) {
 			logger.Warn("QQBot Gateway 发送鉴权/恢复帧失败", logger.Err(err))
 		}
@@ -443,9 +465,54 @@ func (g *Gateway) serveConn(
 	for {
 		frame, err := readWSFrame(rawConn)
 		if err != nil {
-			if !g.shouldStop(ctx) {
-				logger.Warn("QQBot Gateway 连接断开", logger.Err(err))
+			if g.shouldStop(ctx) {
+				return connActionBackoff, sessionHealthy
 			}
+			var closeErr *websocket.CloseError
+			if errors.As(err, &closeErr) {
+				safeText := redactSensitive(closeErr.Text, accessToken)
+				switch closeErr.Code {
+				case wsCloseAuthFailed:
+					g.tokenSource.Invalidate(accessToken)
+					g.clearSession()
+					logger.Warn("QQBot Gateway 鉴权失败断开 (4004)，已失效凭证并清空会话",
+						logger.I("close_code", closeErr.Code),
+						logger.S("close_text", safeText))
+					return connActionBackoff, false
+				case wsCloseInvalidSession, wsCloseInvalidSeq:
+					g.clearSession()
+					logger.Warn("QQBot Gateway 会话或序列号无效断开，已清空会话并将重新 Identify",
+						logger.I("close_code", closeErr.Code),
+						logger.S("close_text", safeText))
+					return connActionBackoff, false
+				case wsCloseSessionTimedOut:
+					if wasResume && !sessionHealthy {
+						g.clearSession()
+						logger.Warn("QQBot Gateway Resume 会话已过期 (4009)，已清空会话并将重新 Identify",
+							logger.I("close_code", closeErr.Code),
+							logger.S("close_text", safeText))
+					} else {
+						logger.Warn("QQBot Gateway 会话超时断开 (4009)，准备重连",
+							logger.I("close_code", closeErr.Code),
+							logger.S("close_text", safeText))
+					}
+					return connActionBackoff, false
+				case wsCloseInvalidShard, wsCloseShardingRequired, wsCloseInvalidAPIVersion:
+					g.clearSession()
+					logger.Warn("QQBot Gateway 协议/分片参数错误断开，已清空会话",
+						logger.I("close_code", closeErr.Code),
+						logger.S("close_text", safeText))
+					return connActionBackoff, false
+				case wsCloseInvalidIntent, wsCloseDisallowedIntent:
+					g.clearSession()
+					logger.Warn("QQBot Gateway 事件订阅权限被拒断开，请检查 QQ 开放平台后台事件订阅权限配置",
+						logger.I("close_code", closeErr.Code),
+						logger.I("intents", g.opts.Intents),
+						logger.S("close_text", safeText))
+					return connActionBackoff, false
+				}
+			}
+			logger.Warn("QQBot Gateway 连接断开", logger.Err(err))
 			return connActionBackoff, sessionHealthy
 		}
 
@@ -462,19 +529,23 @@ func (g *Gateway) serveConn(
 			switch frame.T {
 			case "READY":
 				var ready readyPayload
-				if err := json.Unmarshal(frame.D, &ready); err != nil {
-					logger.Warn("QQBot Gateway 解析 READY 事件失败", logger.Err(err))
-				} else {
-					g.setReadyState(ready.SessionID, ready.User.ID)
-					sessionHealthy = true
-					logger.Info("QQBot Gateway 会话已建立 (READY)",
-						logger.S("session_id", ready.SessionID),
-						logger.S("bot_user_id", ready.User.ID))
+				if err := json.Unmarshal(frame.D, &ready); err != nil || strings.TrimSpace(ready.SessionID) == "" {
+					logger.Warn("QQBot Gateway READY 事件无效或缺少 session_id，清空会话并重连",
+						logger.Err(err))
+					g.clearSession()
+					return connActionBackoff, false
 				}
+				g.setReadyState(ready.SessionID, ready.User.ID)
+				sessionHealthy = true
+				logger.Info("QQBot Gateway 会话已建立 (READY)",
+					logger.S("session_id", ready.SessionID),
+					logger.S("bot_user_id", ready.User.ID))
+				continue
 			case "RESUMED":
 				sessionHealthy = true
 				logger.Info("QQBot Gateway 会话已恢复 (RESUMED)",
 					logger.S("session_id", g.SessionID()))
+				continue
 			}
 
 			sessID, botUID := g.snapshotIdentity()
@@ -516,7 +587,7 @@ func (g *Gateway) serveConn(
 	}
 }
 
-func (g *Gateway) sendAuthFrame(sc *safeWSConn, accessToken string) error {
+func (g *Gateway) sendAuthFrame(sc *safeWSConn, accessToken string) (bool, error) {
 	sessID, seq, _ := g.snapshotSession()
 	bearer := "QQBot " + accessToken
 
@@ -524,7 +595,7 @@ func (g *Gateway) sendAuthFrame(sc *safeWSConn, accessToken string) error {
 		logger.Info("QQBot Gateway 发送 Resume (op=6)",
 			logger.S("session_id", sessID),
 			logger.I64("seq", seq))
-		return sc.writeJSON(wsOutPayload{
+		return true, sc.writeJSON(wsOutPayload{
 			Op: opResume,
 			D: resumePayload{
 				Token:     bearer,
@@ -536,7 +607,7 @@ func (g *Gateway) sendAuthFrame(sc *safeWSConn, accessToken string) error {
 
 	logger.Info("QQBot Gateway 发送 Identify (op=2)",
 		logger.I("intents", g.opts.Intents))
-	return sc.writeJSON(wsOutPayload{
+	return false, sc.writeJSON(wsOutPayload{
 		Op: opIdentify,
 		D: identifyPayload{
 			Token:   bearer,

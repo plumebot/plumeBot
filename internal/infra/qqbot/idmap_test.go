@@ -229,4 +229,32 @@ func TestIDMapValidationReadOnlyAndClose(t *testing.T) {
 	if _, _, ok := m.LookupOpenID(shortID); ok {
 		t.Fatal("expected LookupOpenID=false after Close")
 	}
+
+	// 写库关闭后冷打开只读实例：验证已知短号命中与并发查询未知短号无竞态。
+	roCold, err := OpenIDMapReadOnly(dataDir)
+	if err != nil {
+		t.Fatalf("OpenIDMapReadOnly after Close failed: %v", err)
+	}
+	defer roCold.Close()
+
+	if k, oid, ok := roCold.LookupOpenID(shortID); !ok || k != IDKindUser || oid != "READONLY_TEST_USER" {
+		t.Fatalf("cold read-only LookupOpenID mismatch: ok=%v k=%q oid=%q", ok, k, oid)
+	}
+	var coldWG sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		coldWG.Add(1)
+		go func(idx int) {
+			defer coldWG.Done()
+			if idx%2 == 0 {
+				if _, _, ok := roCold.LookupOpenID("80099999999"); ok {
+					t.Errorf("expected unallocated short_id lookup=false")
+				}
+			} else {
+				if k, oid, ok := roCold.LookupOpenID(shortID); !ok || k != IDKindUser || oid != "READONLY_TEST_USER" {
+					t.Errorf("concurrent cold lookup mismatch: ok=%v k=%q oid=%q", ok, k, oid)
+				}
+			}
+		}(i)
+	}
+	coldWG.Wait()
 }

@@ -14,6 +14,7 @@ import (
 	"plumebot/internal/handler"
 	"plumebot/internal/infra/imagecache"
 	"plumebot/internal/infra/onebot"
+	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/service/agent"
 	"plumebot/internal/service/event"
 	"plumebot/internal/service/memory"
@@ -108,6 +109,11 @@ func newDefaultConnectorRegistry() (*ConnectorRegistry, error) {
 			deps.Storage,
 			deps.Config.Bot.SelfID,
 		), nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := reg.Register(entity.PlatformQQBot, func(_ context.Context, deps ConnectorDeps) (ManagedConnector, error) {
+		return qqbot.New(deps.Config.QQBot, deps.DataDir, deps.Storage)
 	}); err != nil {
 		return nil, err
 	}

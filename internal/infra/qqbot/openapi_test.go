@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestOpenAPIClientBaseURLAndHeaders(t *testing.T) {
@@ -153,5 +154,61 @@ func TestOpenAPIClient401RetryAndStructuredAPIError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "access-v3") {
 		t.Fatalf("token leaked in APIError: %s", err.Error())
+	}
+}
+
+func TestOpenAPIClientUTF8ErrorTruncationAndMaxBytes(t *testing.T) {
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"tok-utf8","expires_in":7200}`)
+	}))
+	defer tokenSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/utf8-err":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, strings.Repeat("网", 120))
+		case "/v2/oversized":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, strings.Repeat("a", maxOpenAPIRespBytes+64))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	ts, err := NewTokenSource("app-utf8", "sec-utf8", TokenSourceOptions{
+		TokenURL:   tokenSrv.URL,
+		HTTPClient: tokenSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewOpenAPIClient("app-utf8", ts, OpenAPIOptions{
+		BaseURL:    apiSrv.URL,
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+
+	err = client.Get(ctx, "/v2/utf8-err", nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %T (%v)", err, err)
+	}
+	if !utf8.ValidString(apiErr.Message) {
+		t.Fatalf("truncated error message contains invalid UTF-8: %q", apiErr.Message)
+	}
+	if !strings.HasSuffix(apiErr.Message, "...") || len(apiErr.Message) > 259 {
+		t.Fatalf("unexpected truncated message format/length (%d): %q", len(apiErr.Message), apiErr.Message)
+	}
+
+	err = client.Get(ctx, "/v2/oversized", nil)
+	if err == nil || !strings.Contains(err.Error(), "超过上限") {
+		t.Fatalf("expected oversized response error, got %v", err)
 	}
 }

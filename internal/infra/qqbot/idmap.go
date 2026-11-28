@@ -216,7 +216,7 @@ func (m *IDMap) ResolveOrCreate(kind, openid string) (string, error) {
 }
 
 // LookupOpenID 根据 11 位数字短号反查对应的 kind 与原始 openid。
-// 优先查询内存缓存；未命中时回源查询一次数据库并回填缓存。
+// 优先查询内存缓存；未命中时释放读锁再回源查询一次数据库，查中后加写锁双重检查回填缓存。
 func (m *IDMap) LookupOpenID(shortID string) (kind string, openid string, ok bool) {
 	shortID = strings.TrimSpace(shortID)
 	rawID, err := parseShortID(shortID)
@@ -233,7 +233,18 @@ func (m *IDMap) LookupOpenID(shortID string) (kind string, openid string, ok boo
 		m.mu.RUnlock()
 		return val.kind, val.openid, true
 	}
+	db := m.db
 	m.mu.RUnlock()
+
+	var k, oid string
+	if err := db.QueryRowContext(context.Background(), sqlSelectOpenIDByShortID, rawID).Scan(&k, &oid); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && !m.isClosed() {
+			logger.Warn("QQBot ID 映射按 short_id 反查失败",
+				logger.S("short_id", shortID),
+				logger.Err(err))
+		}
+		return "", "", false
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -244,14 +255,16 @@ func (m *IDMap) LookupOpenID(shortID string) (kind string, openid string, ok boo
 		return val.kind, val.openid, true
 	}
 
-	var k, oid string
-	if err := m.db.QueryRowContext(context.Background(), sqlSelectOpenIDByShortID, rawID).Scan(&k, &oid); err != nil {
-		return "", "", false
-	}
-
 	m.toOpenID[shortID] = idVal{kind: k, openid: oid}
 	m.toShort[idKey{kind: k, openid: oid}] = shortID
 	return k, oid, true
+}
+
+func (m *IDMap) isClosed() bool {
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	return closed
 }
 
 // LookupByOpenID 查询指定原始 openid 关联的全部映射记录（按 short_id 升序）。

@@ -13,12 +13,13 @@ import (
 	"github.com/spf13/viper"
 
 	"plumebot/internal/domain/entity"
+	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/infra/sqlite"
 	"plumebot/pkg/config"
 	"plumebot/pkg/version"
 )
 
-// handleCLI 处理 --version / --check-config / --bind-platform 等瞬时 CLI 标志。
+// handleCLI 处理 --version / --check-config / --bind-platform / --lookup-qqbot-id 等瞬时 CLI 标志。
 // 未传任何参数时返回 handled=false，继续执行正常机器人启动流程。
 func handleCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int) {
 	return handleCLIWithPaths(args, stdout, stderr, "config.yaml", "data")
@@ -34,6 +35,7 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 	showVersion := fs.Bool("version", false, "显示版本信息并退出")
 	checkConfig := fs.String("check-config", "", "只读校验指定配置文件并退出")
 	bindPlatform := fs.String("bind-platform", "", "切换当前 Agent 绑定的 IM 平台（onebot | qqbot）并退出")
+	lookupQQBotID := fs.String("lookup-qqbot-id", "", "只读反查 QQBot 800 号段短号或原始 openid 的映射记录并退出")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -46,13 +48,15 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 		return true, 2
 	}
 
-	var hasCheckConfig, hasBindPlatform bool
+	var hasCheckConfig, hasBindPlatform, hasLookupQQBotID bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "check-config":
 			hasCheckConfig = true
 		case "bind-platform":
 			hasBindPlatform = true
+		case "lookup-qqbot-id":
+			hasLookupQQBotID = true
 		}
 	})
 
@@ -66,8 +70,11 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 	if hasBindPlatform {
 		activeFlags++
 	}
+	if hasLookupQQBotID {
+		activeFlags++
+	}
 	if activeFlags > 1 {
-		fmt.Fprintln(stderr, "参数冲突: --version、--check-config、--bind-platform 不能同时使用")
+		fmt.Fprintln(stderr, "参数冲突: --version、--check-config、--bind-platform、--lookup-qqbot-id 不能同时使用")
 		return true, 2
 	}
 
@@ -98,6 +105,19 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 		}
 		if err := runBindPlatformCLI(defaultConfigPath, dataDir, target, stdout); err != nil {
 			fmt.Fprintf(stderr, "绑定平台失败: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	}
+
+	if hasLookupQQBotID {
+		query := strings.TrimSpace(*lookupQQBotID)
+		if query == "" {
+			fmt.Fprintln(stderr, "反查 QQBot ID 失败: --lookup-qqbot-id 参数不能为空")
+			return true, 2
+		}
+		if err := runLookupQQBotIDCLI(dataDir, query, stdout); err != nil {
+			fmt.Fprintf(stderr, "反查 QQBot ID 失败: %v\n", err)
 			return true, 1
 		}
 		return true, 0
@@ -183,4 +203,37 @@ func readBindConfigContext(configPath string) (agentName string, botPlatform str
 		name = config.DefaultAgentName
 	}
 	return name, strings.TrimSpace(partial.Bot.Platform), nil
+}
+
+// runLookupQQBotIDCLI 以纯只读方式打开 dataDir/qqbot_idmap.db 并双向查询 800 号段短号或原始 openid。
+// 当映射库尚不存在时输出提示并正常退出（exit 0），绝不创建目录或数据库文件。
+func runLookupQQBotIDCLI(dataDir, query string, stdout io.Writer) error {
+	query = strings.TrimSpace(query)
+	idmap, err := qqbot.OpenIDMapReadOnly(dataDir)
+	if errors.Is(err, entity.ErrNotFound) {
+		fmt.Fprintf(stdout, "未找到映射记录: %s（qqbot_idmap.db 尚未生成）\n", query)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer idmap.Close()
+
+	if kind, openid, ok := idmap.LookupOpenID(query); ok {
+		fmt.Fprintf(stdout, "short_id=%s kind=%s openid=%s\n", query, kind, openid)
+		return nil
+	}
+
+	records, err := idmap.LookupByOpenID(query)
+	if err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		fmt.Fprintf(stdout, "未找到映射记录: %s\n", query)
+		return nil
+	}
+	for _, rec := range records {
+		fmt.Fprintf(stdout, "short_id=%s kind=%s openid=%s\n", rec.ShortID, rec.Kind, rec.OpenID)
+	}
+	return nil
 }
