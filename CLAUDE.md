@@ -244,7 +244,8 @@ plumebot/
 │   │   ├── message.go              #   消息事件 → event service
 │   │   └── notice.go               #   通知事件 → 规则处理（stub）
 │   └── infra/                      # 基础设施，实现 domain 接口
-│       ├── onebot/                 #   ZeroBot 封装（已接入：matcher 分发 + 固定文案回复 + Sender 实现 B-003）
+│       ├── onebot/                 #   ZeroBot 封装（已接入：matcher 分发 + 固定文案回复 + Sender 实现 B-003 + Connector 薄包装）
+│       ├── qqbot/                  #   QQ 官方机器人轻量封装（P9-003/P9-004：800 号段 idmap + OpenAPI v2 + WS Gateway + 业务收发适配）
 │       ├── ai/                     #   eino Agent + 摘要器实现（P2-004 provider 注册中心 + 多模态转换 + tool 机制；P3-003 Summarizer 裸模型单次调用；P3-004 tools/ 记忆更新工具）
 │       ├── sqlite/                 #   SQLite 存储实现（已接入：P2-001，8 张表 + migrations；member_profile/plugin_config 已移除，persona 为 agent 绑定人格模板）
 │       │   └── migrations/        #     DDL 迁移文件（001 单文件，migrate 全量执行）
@@ -405,7 +406,8 @@ domain 零依赖
 
 现状：
 
-- `onebot/`：已接入（matcher 注册 + 事件转换 + 固定文案回复）；已实现、有单测。
+- `onebot/`：已接入（matcher 注册 + 事件转换 + 固定文案回复 + `connector.go` 连接器包装）；已实现、有单测。
+- `qqbot/`：已接入（P9-003/P9-004：私有 `qqbot_idmap.db` 800 号段双向映射 + OpenAPI v2 + WS Gateway 状态机 + 业务收发/群管适配）；已实现、有单测。
 - `sqlite/`：已接入（P2-001，8 张表 + migrations；member_profile/plugin_config 已移除，persona 为 agent 绑定人格模板）。
 - `ai/`：已接入（P2-004：Registry provider 注册中心 + openai 兼容工厂 + EinoAgent + 多模态转换，正式单测全绿；P3-004：`ai/tools` 记忆更新工具 store_fact/learn_jargon/forget_fact，会话身份经 `entity.Session` 注入 ctx）。
 - `logfile/`：已接入（P7-002：`domain.LogReader` 实现，纯标准库读 `~/.plumebot/logs` 下的 zap JSON 日志与 lumberjack 滚动备份，支持等级 × 时间段 × trace_id + 分页；gin.log 文本不纳入，见架构 §17.6）。

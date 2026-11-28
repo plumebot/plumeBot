@@ -30,8 +30,14 @@ const (
 	msgTypeMedia = 7
 )
 
-// outboundURLRe 仅匹配 http/https URL（排除尖括号，避免误伤 <@openid> 协议提及标签）。
-var outboundURLRe = regexp.MustCompile(`https?://[^\s<>"]+`)
+// outboundURLRe 仅匹配 http/https URL（大小写不敏感，排除尖括号，避免误伤 <@openid> 协议提及标签）。
+var outboundURLRe = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
+
+// outboundMentionTagRe 匹配 <@openid> 协议提及标签，脱敏外链时原样保留。
+var outboundMentionTagRe = regexp.MustCompile(`<@[^>]*>`)
+
+// bareDomainRe 匹配常见裸域名及可选路径（TLD 要求纯字母，避免误伤 3.14 / v1.2 等版本号）。
+var bareDomainRe = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?`)
 
 type sendTarget struct {
 	isGroup      bool
@@ -368,7 +374,12 @@ func uploadQQBotImage(
 	switch ref.Source {
 	case entity.ImageSourceURL:
 		u := strings.TrimSpace(ref.Value)
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		switch {
+		case len(u) >= 7 && strings.EqualFold(u[:7], "http://"):
+			u = "http://" + u[7:]
+		case len(u) >= 8 && strings.EqualFold(u[:8], "https://"):
+			u = "https://" + u[8:]
+		default:
 			return "", fmt.Errorf("qqbot sender: 非法的图片 URL %q", ref.Value)
 		}
 		req = uploadFileRequest{FileType: 1, URL: u, SrvSendMsg: false}
@@ -410,7 +421,7 @@ func uploadQQBotImage(
 	err := api.Post(ctx, filePath, req, &resp)
 	if err != nil && ref.Source == entity.ImageSourceURL && httpClient != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) {
+		if errors.As(err, &apiErr) && shouldFallbackImageFetch(apiErr) {
 			if raw, ferr := fetchLimitedHTTPBytes(ctx, httpClient, req.URL, maxUploadImageBytes); ferr == nil && len(raw) > 0 {
 				logger.From(ctx).Debug("QQBot 外链图片直传失败，回退为本地拉取 base64 上传",
 					logger.I("bytes", len(raw)),
@@ -495,9 +506,30 @@ func isURLBlockedAPIError(err *APIError) bool {
 	return false
 }
 
-// sanitizeBlockedURLs 仅脱敏 http/https 外链中的点号（替换为全角点 ．），不破坏 <@openid> 标签。
+// sanitizeBlockedURLs 仅脱敏普通文本中的 http/https 外链与裸域名点号（替换为全角点 ．），原样保留 <@openid> 标签。
 func sanitizeBlockedURLs(text string) string {
-	return outboundURLRe.ReplaceAllStringFunc(text, func(u string) string {
+	locs := outboundMentionTagRe.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return sanitizePlainTextURLs(text)
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	last := 0
+	for _, loc := range locs {
+		if loc[0] > last {
+			sb.WriteString(sanitizePlainTextURLs(text[last:loc[0]]))
+		}
+		sb.WriteString(text[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	if last < len(text) {
+		sb.WriteString(sanitizePlainTextURLs(text[last:]))
+	}
+	return sb.String()
+}
+
+func sanitizePlainTextURLs(segment string) string {
+	out := outboundURLRe.ReplaceAllStringFunc(segment, func(u string) string {
 		if strings.ContainsRune(u, '.') {
 			return strings.ReplaceAll(u, ".", "．")
 		}
@@ -506,6 +538,21 @@ func sanitizeBlockedURLs(text string) string {
 		}
 		return u
 	})
+	return bareDomainRe.ReplaceAllStringFunc(out, func(u string) string {
+		return strings.ReplaceAll(u, ".", "．")
+	})
+}
+
+func shouldFallbackImageFetch(apiErr *APIError) bool {
+	if apiErr == nil || apiErr.Code == errCodeNoPermission {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return false
+	default:
+		return true
+	}
 }
 
 func stripBase64ImagePrefix(v string) string {

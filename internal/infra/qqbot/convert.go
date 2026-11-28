@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -271,15 +272,9 @@ func resolveAuthorOpenID(msgType string, author wsAuthor, appID, botUserID strin
 }
 
 func isMentionBot(m wsMention, appID, botUserID string) bool {
-	if isBotIdentity(m.ID, appID, botUserID) ||
+	return isBotIdentity(m.ID, appID, botUserID) ||
 		isBotIdentity(m.UserOpenID, appID, botUserID) ||
-		isBotIdentity(m.MemberOpenID, appID, botUserID) {
-		return true
-	}
-	if m.Bot && strings.TrimSpace(botUserID) != "" && strings.TrimSpace(m.ID) == strings.TrimSpace(botUserID) {
-		return true
-	}
-	return false
+		isBotIdentity(m.MemberOpenID, appID, botUserID)
 }
 
 // isBotIdentity 判断候选平台 ID 是否命中机器人自身（兼容 cfg.QQBot.AppID 与 READY.user.id 双标识）。
@@ -417,11 +412,37 @@ func normalizeAttachmentURL(raw string) string {
 	if u == "" {
 		return ""
 	}
-	if strings.HasPrefix(u, "//") {
-		return "https:" + u
+	switch {
+	case strings.HasPrefix(u, "//"):
+		if strings.HasPrefix(u, "///") {
+			return ""
+		}
+		u = "https:" + u
+	case len(u) >= 7 && strings.EqualFold(u[:7], "http://"):
+		u = "http://" + u[7:]
+	case len(u) >= 8 && strings.EqualFold(u[:8], "https://"):
+		u = "https://" + u[8:]
+	case strings.HasPrefix(u, "/") || strings.HasPrefix(u, `\`):
+		return ""
+	case strings.Contains(u, "://"):
+		return ""
+	default:
+		hostPort := u
+		if slashIdx := strings.IndexByte(hostPort, '/'); slashIdx >= 0 {
+			hostPort = hostPort[:slashIdx]
+		}
+		if colonIdx := strings.IndexByte(hostPort, ':'); colonIdx >= 0 {
+			portStr := hostPort[colonIdx+1:]
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 1 || port > 65535 {
+				return ""
+			}
+		}
+		u = "https://" + u
 	}
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "/") {
-		return "https://" + u
+	parsed, err := url.Parse(u)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
 	}
 	return u
 }

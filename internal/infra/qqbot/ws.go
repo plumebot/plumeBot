@@ -45,6 +45,7 @@ const (
 	defaultWorkerCount       = 32
 	defaultDispatchQueueSize = 256
 	defaultDrainTimeout      = 15 * time.Second
+	defaultCancelGraceTimeout = 2 * time.Second
 	defaultInitialBackoff    = 1 * time.Second
 	defaultMaxBackoff        = 30 * time.Second
 	defaultReconnectDelay    = 200 * time.Millisecond
@@ -386,7 +387,7 @@ func (g *Gateway) Run(ctx context.Context) error {
 		logger.Warn("QQBot Gateway 在途 Worker 排空超时，取消剩余上下文",
 			logger.Any("drain_timeout", g.opts.DrainTimeout))
 		workerCancel()
-		graceTimer := time.NewTimer(100 * time.Millisecond)
+		graceTimer := time.NewTimer(min(defaultCancelGraceTimeout, g.opts.DrainTimeout))
 		select {
 		case <-workersDone:
 		case <-graceTimer.C:

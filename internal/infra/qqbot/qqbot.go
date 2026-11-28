@@ -22,6 +22,7 @@ const (
 	sensitiveWordReply = "我拒绝回答"
 
 	defaultImageFetchTimeout = 15 * time.Second
+	defaultMsgDedupCap       = 1024
 )
 
 // ClientOptions 配置 QQBot Client 的可选测试/运行覆盖项。
@@ -30,6 +31,7 @@ type ClientOptions struct {
 	OpenAPIOptions *OpenAPIOptions
 	GatewayOptions *GatewayOptions
 	HTTPClient     *http.Client
+	MsgDedupSize   int
 }
 
 // Client 实现 domain.Connector，提供 QQ 官方机器人的两阶段无环装配、事件分发与优雅排空关闭。
@@ -42,6 +44,7 @@ type Client struct {
 	api         *OpenAPIClient
 	gateway     *Gateway
 	httpClient  *http.Client
+	dedup       *msgIDDedup
 
 	mu        sync.RWMutex
 	msg       *handler.MessageHandler
@@ -88,9 +91,6 @@ func New(cfg config.QQBotConfig, dataDir string, store domain.Storage, opts ...C
 	apiOpt := OpenAPIOptions{Sandbox: cfg.Sandbox}
 	if opt.OpenAPIOptions != nil {
 		apiOpt = *opt.OpenAPIOptions
-		if !apiOpt.Sandbox {
-			apiOpt.Sandbox = cfg.Sandbox
-		}
 	}
 	api, err := NewOpenAPIClient(tokenSource.AppID(), tokenSource, apiOpt)
 	if err != nil {
@@ -111,6 +111,7 @@ func New(cfg config.QQBotConfig, dataDir string, store domain.Storage, opts ...C
 		tokenSource: tokenSource,
 		api:         api,
 		httpClient:  httpClient,
+		dedup:       newMsgIDDedup(opt.MsgDedupSize),
 	}
 
 	var gwOpts []GatewayOptions
@@ -247,6 +248,13 @@ func (c *Client) handleDispatch(ctx context.Context, ev DispatchEvent) {
 		if msgHandler == nil {
 			return
 		}
+		if c.dedup.SeenOrAdd(conv.RawMsgID) {
+			logger.Debug("忽略重复推送的 QQBot 入站消息",
+				logger.S("event_type", ev.Type),
+				logger.S("message_id", conv.RawMsgID),
+				logger.I64("seq", ev.Seq))
+			return
+		}
 		sender := newEventSender(c.api, c.idmap, c.httpClient, conv)
 		sendCtx := domain.WithSender(ctx, sender)
 		sendCtx = domain.WithGroupManager(sendCtx, newEventGroupManager(c.api, c.idmap, c.store, conv))
@@ -323,4 +331,45 @@ func decideFixedReply(err error) string {
 		return sensitiveWordReply
 	}
 	return ""
+}
+
+// msgIDDedup 是有界并发安全的入站 RawMsgID 去重器，防止网关重推或 Resume 补发触发重复推理与 msg_seq 冲突。
+type msgIDDedup struct {
+	mu   sync.Mutex
+	ring []string
+	seen map[string]struct{}
+	next int
+	cap  int
+}
+
+func newMsgIDDedup(capacity int) *msgIDDedup {
+	if capacity <= 0 {
+		capacity = defaultMsgDedupCap
+	}
+	return &msgIDDedup{
+		ring: make([]string, 0, capacity),
+		seen: make(map[string]struct{}, capacity),
+		cap:  capacity,
+	}
+}
+
+func (d *msgIDDedup) SeenOrAdd(id string) bool {
+	if d == nil || id == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.seen[id]; ok {
+		return true
+	}
+	if len(d.ring) < d.cap {
+		d.ring = append(d.ring, id)
+	} else {
+		evicted := d.ring[d.next]
+		delete(d.seen, evicted)
+		d.ring[d.next] = id
+		d.next = (d.next + 1) % d.cap
+	}
+	d.seen[id] = struct{}{}
+	return false
 }

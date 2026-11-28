@@ -251,3 +251,45 @@ func TestConvertNoticeEvents(t *testing.T) {
 		t.Fatalf("unknown event should return ok=false, err=nil; got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestNormalizeAttachmentURLSecurityAndCases(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "uppercase_https", raw: "HTTPS://cdn.qq.com/a.png", want: "https://cdn.qq.com/a.png"},
+		{name: "uppercase_http", raw: "HTTP://cdn.qq.com/a.png", want: "http://cdn.qq.com/a.png"},
+		{name: "protocol_relative", raw: "//cdn.qq.com/a.png", want: "https://cdn.qq.com/a.png"},
+		{name: "bare_domain_with_port", raw: "cdn.qq.com:8443/v.mp4", want: "https://cdn.qq.com:8443/v.mp4"},
+		{name: "single_slash_abs_path", raw: "/etc/passwd", want: ""},
+		{name: "single_slash_rel_media", raw: "/relative/a.png", want: ""},
+		{name: "triple_slash", raw: "///evil", want: ""},
+		{name: "backslash_path", raw: `\local\a.png`, want: ""},
+		{name: "file_scheme", raw: "file:///etc/passwd", want: ""},
+		{name: "ftp_scheme", raw: "ftp://cdn.qq.com/a.png", want: ""},
+		{name: "windows_drive_path", raw: `C:\local\a.png`, want: ""},
+		{name: "data_uri", raw: "data:image/png;base64,xxx", want: ""},
+		{name: "javascript_uri", raw: "javascript:alert(1)", want: ""},
+		{name: "empty", raw: "   ", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeAttachmentURL(tc.raw); got != tc.want {
+				t.Fatalf("normalizeAttachmentURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	// 单斜杠路径在图片附件中必须降级为空 URL 占位，绝不透出触发本地 os.ReadFile。
+	part, ok := convertAttachmentPart(wsAttachment{ContentType: "image/png", URL: "/etc/passwd"})
+	if !ok {
+		t.Fatal("image attachment with valid MIME should still produce placeholder part")
+	}
+	if part.Type != entity.PartTypeImage || part.URL != "" {
+		t.Fatalf("unsafe URL must be stripped from image part, got %+v", part)
+	}
+	if _, ok := convertAttachmentPart(wsAttachment{ContentType: "", URL: "/etc/passwd"}); ok {
+		t.Fatal("attachment with empty MIME and unsafe URL should be dropped")
+	}
+}

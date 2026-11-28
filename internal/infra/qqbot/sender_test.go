@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"plumebot/internal/domain/entity"
@@ -325,5 +326,167 @@ func TestSessionSenderProactiveAndGuardReject(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("unmapped session %+v should be rejected", badSess)
 		}
+	}
+}
+
+func TestSenderBareDomainSanitizeAndMentionPreserved(t *testing.T) {
+	var mu sync.Mutex
+	var attempts []sendMessageRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_BARE_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		attempts = append(attempts, req)
+		n := len(attempts)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"code":304023,"message":"url not allowed"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"bare-ok"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_BARE_1")
+	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
+
+	sender := newEventSender(api, idmap, nil, convertedMessage{
+		Message: entity.Message{
+			MessageType: "group",
+			GroupID:     grpShort,
+			UserID:      u1Short,
+		},
+		RawMsgID:     "IN_BARE_1",
+		GroupOpenID:  "GRP_BARE_1",
+		AuthorOpenID: "OPEN_U1",
+	})
+
+	err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindText, Text: "请访问 github.com/plumebot/sdk 或 WWW.Example.COM，版本 3.14 "},
+			{Kind: entity.SegmentKindAt, Target: u1Short},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Send with bare domain retry failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != 2 {
+		t.Fatalf("expected 2 attempts (initial + sanitized retry), got %d", len(attempts))
+	}
+	retry := attempts[1]
+	if retry.MsgSeq != 2 {
+		t.Fatalf("expected retry MsgSeq=2, got %d", retry.MsgSeq)
+	}
+	if !strings.Contains(retry.Content, "github．com/plumebot/sdk") ||
+		!strings.Contains(retry.Content, "WWW．Example．COM") ||
+		!strings.Contains(retry.Content, "3.14") ||
+		!strings.Contains(retry.Content, "<@OPEN_U1>") {
+		t.Fatalf("unexpected sanitized bare domain content: %q", retry.Content)
+	}
+	// 同时验证 <@openid.with.dot> 标签内含点号也不被误脱敏。
+	if got := sanitizeBlockedURLs("看 <@user.dot.id> 访问 api.example.org/v1"); got != "看 <@user.dot.id> 访问 api．example．org/v1" {
+		t.Fatalf("mention tag with dots should be preserved, got %q", got)
+	}
+}
+
+func TestSenderUppercaseImageURLAndNoFallbackOn403And429(t *testing.T) {
+	var imgFetchCount atomic.Int32
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		imgFetchCount.Add(1)
+		_, _ = w.Write([]byte("img-bytes"))
+	}))
+	t.Cleanup(imgSrv.Close)
+
+	var fileStatus atomic.Int32
+	var fileCode atomic.Int32
+	var lastFileReq uploadFileRequest
+	var mu sync.Mutex
+
+	fileStatus.Store(http.StatusOK)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/users/C2C_IMG_1/files", func(w http.ResponseWriter, r *http.Request) {
+		var req uploadFileRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		lastFileReq = req
+		mu.Unlock()
+		st := int(fileStatus.Load())
+		if st != http.StatusOK {
+			w.WriteHeader(st)
+			_, _ = fmt.Fprintf(w, `{"code":%d,"message":"rejected"}`, fileCode.Load())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"file_info":"INFO_UPPER","ttl":3600}`)
+	})
+	mux.HandleFunc("/v2/users/C2C_IMG_1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"img-ok"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "C2C_IMG_1")
+	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
+		Message:      entity.Message{MessageType: "private", UserID: uShort},
+		RawMsgID:     "IN_IMG_1",
+		AuthorOpenID: "C2C_IMG_1",
+	})
+
+	upperURL := "HTTPS://" + strings.TrimPrefix(imgSrv.URL, "http://") + "/a.png"
+	// 先验证大写协议头归一化为小写并直传成功（注意 imgSrv 是 http，仅测试 URL 字符串归一直传）。
+	if err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{{
+			Kind:  entity.SegmentKindImage,
+			Image: &entity.ImageRef{Source: entity.ImageSourceURL, Value: upperURL},
+		}},
+	}); err != nil {
+		t.Fatalf("uppercase HTTPS image URL send failed: %v", err)
+	}
+	mu.Lock()
+	gotURL := lastFileReq.URL
+	mu.Unlock()
+	if !strings.HasPrefix(gotURL, "https://") {
+		t.Fatalf("expected normalized lowercase https:// prefix, got %q", gotURL)
+	}
+
+	// 验证 403 (code=11253) 与 429 均不触发本地图片拉取回退。
+	httpURL := imgSrv.URL + "/a.png"
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   int
+	}{
+		{name: "403_no_permission", status: http.StatusForbidden, code: errCodeNoPermission},
+		{name: "429_rate_limited", status: http.StatusTooManyRequests, code: 100001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := imgFetchCount.Load()
+			fileStatus.Store(int32(tc.status))
+			fileCode.Store(int32(tc.code))
+			err := sender.Send(context.Background(), entity.Reply{
+				Segments: []entity.Segment{{
+					Kind:  entity.SegmentKindImage,
+					Image: &entity.ImageRef{Source: entity.ImageSourceURL, Value: httpURL},
+				}},
+			})
+			if err == nil {
+				t.Fatalf("expected error on %s", tc.name)
+			}
+			if imgFetchCount.Load() != before {
+				t.Fatalf("%s should NOT trigger local image fetch fallback", tc.name)
+			}
+		})
 	}
 }

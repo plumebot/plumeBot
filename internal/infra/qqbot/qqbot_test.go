@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,9 +190,11 @@ func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
 	}
 
 	// 组装完整核心业务链（EventService / MemoryService / ControlService / FakeAgent），核心代码 0 改动。
+	var agentCalls atomic.Int32
 	var promptSeen string
 	fakeAg := &fakeE2EAgent{
 		replyFn: func(msgs []entity.ChatMessage) string {
+			agentCalls.Add(1)
 			var b strings.Builder
 			for _, m := range msgs {
 				for _, p := range m.Parts {
@@ -271,6 +274,26 @@ func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
 		t.Fatalf("prompt should contain 800...(小明) without raw openid leak, got:\n%s", promptSeen)
 	}
 
+	// 1b. 重复投递相同 RawMsgID 的网关帧（模拟网关重推或 Resume 补发）：应幂等短路，不触发第二次推理或发送。
+	if err := ws.WriteJSON(map[string]any{
+		"op": opDispatch,
+		"s":  99,
+		"t":  EventGroupAtMessageCreate,
+		"d": map[string]any{
+			"id":           "IN_E2E_MSG_1",
+			"content":      " 今天天气怎样",
+			"timestamp":    "2026-11-28T10:00:00Z",
+			"group_openid": "GRP_E2E_1",
+			"author": map[string]any{
+				"member_openid":   "USR_E2E_X",
+				"member_nickname": "小明",
+				"member_role":     "member",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 2. 下发命中敏感词的消息，验证连接器发送固定文案被动回复。
 	if err := ws.WriteJSON(map[string]any{
 		"op": opDispatch,
@@ -326,5 +349,76 @@ func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
 	}
 	if err := client.Run(context.Background()); !errors.Is(err, entity.ErrClosed) {
 		t.Fatalf("Run after Close should return ErrClosed, got %v", err)
+	}
+	if agentCalls.Load() != 1 {
+		t.Fatalf("duplicate RawMsgID should be deduplicated, expected 1 agent call, got %d", agentCalls.Load())
+	}
+	mu.Lock()
+	totalPosted := len(postedMsgs)
+	mu.Unlock()
+	if totalPosted != 2 {
+		t.Fatalf("expected 2 total outbound replies (1 agent + 1 sensitive), got %d", totalPosted)
+	}
+}
+
+func TestMsgIDDedupRingEvictionAndEmptyBypass(t *testing.T) {
+	var nilDedup *msgIDDedup
+	if nilDedup.SeenOrAdd("m1") {
+		t.Fatal("nil dedup should return false")
+	}
+
+	d := newMsgIDDedup(3)
+	if d.SeenOrAdd("") || d.SeenOrAdd("") {
+		t.Fatal("empty raw msg_id should never be deduplicated")
+	}
+	for _, id := range []string{"m1", "m2", "m3"} {
+		if d.SeenOrAdd(id) {
+			t.Fatalf("first SeenOrAdd(%q) should be false", id)
+		}
+	}
+	if !d.SeenOrAdd("m1") || !d.SeenOrAdd("m2") {
+		t.Fatal("duplicate m1/m2 within capacity should return true")
+	}
+	// 插入 m4 淘汰最旧的 m1；m2/m3 仍保留。
+	if d.SeenOrAdd("m4") {
+		t.Fatal("first SeenOrAdd(m4) should be false")
+	}
+	if !d.SeenOrAdd("m2") || !d.SeenOrAdd("m3") || !d.SeenOrAdd("m4") {
+		t.Fatal("m2/m3/m4 should still be present after evicting m1")
+	}
+	// 再次插入 m1 应视为新消息（并淘汰 m2）。
+	if d.SeenOrAdd("m1") {
+		t.Fatal("evicted m1 should return false when seen again")
+	}
+	if d.SeenOrAdd("m2") {
+		t.Fatal("evicted m2 should return false when seen again")
+	}
+}
+
+func TestNewClientOpenAPIOptionsSandboxOverride(t *testing.T) {
+	cfg := config.QQBotConfig{
+		AppID:        "app-sb",
+		ClientSecret: "sec-sb",
+		Sandbox:      true,
+	}
+
+	cDefault, err := New(cfg, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("New default sandbox client failed: %v", err)
+	}
+	defer cDefault.Close()
+	if cDefault.api.BaseURL() != SandboxOpenAPIBaseURL {
+		t.Fatalf("expected sandbox base URL %q, got %q", SandboxOpenAPIBaseURL, cDefault.api.BaseURL())
+	}
+
+	cOverride, err := New(cfg, t.TempDir(), nil, ClientOptions{
+		OpenAPIOptions: &OpenAPIOptions{Sandbox: false},
+	})
+	if err != nil {
+		t.Fatalf("New override client failed: %v", err)
+	}
+	defer cOverride.Close()
+	if cOverride.api.BaseURL() != ProdOpenAPIBaseURL {
+		t.Fatalf("OpenAPIOptions{Sandbox:false} should override cfg.Sandbox=true, got %q", cOverride.api.BaseURL())
 	}
 }
