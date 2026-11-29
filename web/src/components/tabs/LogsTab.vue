@@ -32,6 +32,11 @@
       <div class="actions">
         <button @click="refreshLogs">刷新</button>
         <button class="gray" @click="clearFilters">清空筛选</button>
+        <button v-if="openKeys.size" class="gray" type="button" @click="openKeys.clear()">全部收起</button>
+        <label class="log-acc-switch">
+          <input v-model="accordion" type="checkbox" @change="onAccordionChange">
+          <span>手风琴单行展开</span>
+        </label>
         <span id="log-hint" class="muted">{{ hint }}</span>
       </div>
 
@@ -46,10 +51,21 @@
           :class="['lv-' + entry.level, { open: openKeys.has(rowKey(entry, idx)) }]"
           @click="toggleOpen(rowKey(entry, idx))"
         >
-          <span class="log-ts">{{ fmtLogTS(entry.ts) }}</span>
-          <span class="log-badge" :class="'lv-' + entry.level">{{ entry.level }}</span>
-          <span>{{ entry.message }}</span>
-          <div v-if="openKeys.has(rowKey(entry, idx))" class="log-fields">
+          <div class="log-main">
+            <div class="log-head">
+              <span class="log-ts">{{ fmtLogTS(entry.ts) }}</span>
+              <span class="log-badge" :class="'lv-' + entry.level">{{ entry.level }}</span>
+              <span class="log-chev" aria-hidden="true">▸</span>
+            </div>
+            <span class="log-msg">{{ entry.message }}</span>
+          </div>
+          <div v-if="openKeys.has(rowKey(entry, idx))" class="log-fields" @click.stop>
+            <div class="log-fields-bar">
+              <span>{{ fieldCount(entry) ? `结构化字段（${fieldCount(entry)} 项）` : '无附加结构化字段' }}</span>
+              <button class="gray log-copy-btn" type="button" @click.stop="copyLogEntry(entry, rowKey(entry, idx))">
+                {{ copiedKey === rowKey(entry, idx) ? '✓ 已复制' : '复制 JSON' }}
+              </button>
+            </div>
             <div v-if="entry.trace_id">
               trace_id:
               <span class="log-trace" @click.stop="filterByTrace(entry.trace_id)">{{ entry.trace_id }}</span>
@@ -87,6 +103,8 @@ const enabledLevels = reactive(new Set(['info', 'warn', 'error', 'fatal']))
 const cache = reactive({})
 const more = reactive({})
 const openKeys = reactive(new Set())
+const accordion = ref(true)
+const copiedKey = ref('')
 const page = ref(1)
 const rangeVal = ref('all')
 const traceInput = ref('')
@@ -98,6 +116,7 @@ const listRef = ref(null)
 let reqSeq = 0
 let refreshAbort = null
 let moreAbort = null
+let copyTimer = null
 
 const allMerged = computed(() => {
   const all = []
@@ -126,8 +145,73 @@ function rowKey(entry, idx) {
 }
 
 function toggleOpen(key) {
-  if (openKeys.has(key)) openKeys.delete(key)
-  else openKeys.add(key)
+  if (openKeys.has(key)) {
+    openKeys.delete(key)
+    return
+  }
+  if (accordion.value) {
+    openKeys.clear()
+  }
+  openKeys.add(key)
+}
+
+function onAccordionChange() {
+  if (accordion.value && openKeys.size > 1) {
+    const last = Array.from(openKeys).pop()
+    openKeys.clear()
+    if (last) openKeys.add(last)
+  }
+}
+
+function fieldCount(entry) {
+  return (entry.trace_id ? 1 : 0) + Object.keys(entry.fields || {}).length
+}
+
+function fallbackCopyText(text) {
+  const ta = document.createElement('textarea')
+  ta.value = text
+  ta.setAttribute('readonly', '')
+  ta.style.position = 'fixed'
+  ta.style.opacity = '0'
+  ta.style.pointerEvents = 'none'
+  document.body.appendChild(ta)
+  ta.select()
+  let ok = false
+  try {
+    ok = document.execCommand('copy')
+  } finally {
+    ta.remove()
+  }
+  return ok
+}
+
+async function copyLogEntry(entry, key) {
+  const payload = JSON.stringify(entry, null, 2)
+  let ok = false
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(payload)
+      ok = true
+    }
+  } catch {
+    ok = false
+  }
+  if (!ok) {
+    try {
+      ok = fallbackCopyText(payload)
+    } catch {
+      ok = false
+    }
+  }
+  if (!ok) {
+    return flash('复制失败，请手动长按文本复制')
+  }
+  copiedKey.value = key
+  clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = ''
+  }, 1500)
+  flash('日志 JSON 已复制', true)
 }
 
 function toggleLogLevel(lv) {
@@ -269,6 +353,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   reqSeq++
+  clearTimeout(copyTimer)
   if (refreshAbort) { refreshAbort.abort(); refreshAbort = null }
   if (moreAbort) { moreAbort.abort(); moreAbort = null }
 })

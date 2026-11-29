@@ -68,7 +68,7 @@
           <p id="page-sub" :key="'s' + activeTab">{{ currentMeta[1] }}</p>
         </div>
         <CelestialClock class="tb-clock" />
-        <HaloOrrery v-if="fx !== 'off'" class="tb-orrery" variant="mini" />
+        <HaloOrrery v-if="fx !== 'off' && showTopOrrery" class="tb-orrery" variant="mini" />
         <span v-else class="tb-orrery halo-sprite is-still"></span>
       </div>
 
@@ -199,6 +199,9 @@ const navOpen = ref(false)
 const oracleOpen = ref(false)
 const ascensionRef = ref(null)
 const scrollK = ref(0)
+const showTopOrrery = ref(typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(min-width: 1101px)').matches : true)
+let orreryMQ = null
+let onOrreryMQChange = null
 
 const isAuthed = computed(() => !!token.value)
 const currentMeta = computed(() => TAB_META[activeTab.value] || [activeTab.value, ''])
@@ -285,6 +288,12 @@ onMounted(() => {
     navOpen.value = false
     document.title = 'PlumeBot 管理'
   })
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    orreryMQ = window.matchMedia('(min-width: 1101px)')
+    showTopOrrery.value = orreryMQ.matches
+    onOrreryMQChange = (e) => { showTopOrrery.value = e.matches }
+    orreryMQ.addEventListener('change', onOrreryMQChange)
+  }
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('scroll', onScroll, { passive: true })
   if (token.value) {
@@ -294,6 +303,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   setUnauthorizedHandler(null)
+  if (orreryMQ && onOrreryMQChange) {
+    orreryMQ.removeEventListener('change', onOrreryMQChange)
+  }
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('scroll', onScroll)
 })

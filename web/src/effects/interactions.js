@@ -44,6 +44,7 @@ export function installInteractions() {
   }
 
   document.addEventListener('pointermove', (e) => {
+    if (e.pointerType && e.pointerType !== 'mouse') return
     pending = e
     if (!raf) raf = requestAnimationFrame(flush)
   }, { passive: true })
