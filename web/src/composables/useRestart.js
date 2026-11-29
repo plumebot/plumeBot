@@ -25,6 +25,8 @@ const restartMessage = ref('')
 
 let pollTimer = null
 let sawDown = false
+let restartRequesting = false
+let restartEpoch = 0
 
 export function platformLabel(platform) {
   const key = String(platform || '').trim()
@@ -107,6 +109,8 @@ export function stopRestartPoll() {
 }
 
 export function clearRestartState() {
+  restartEpoch += 1
+  restartRequesting = false
   stopRestartPoll()
   restarting.value = false
   restartMessage.value = ''
@@ -152,14 +156,21 @@ export function markRestoreAfterRestart(tab) {
 }
 
 export async function triggerGracefulRestart(currentTab = '') {
-  if (restarting.value) return false
+  if (restarting.value || restartRequesting) return false
   if (!window.confirm('确认立即优雅重启 PlumeBot 服务吗？\n在途消息与请求排空后将自动拉起新进程，就绪后页面会自动重连刷新。')) {
     return false
   }
+  const epoch = restartEpoch
+  restartRequesting = true
   try {
     await api('/system/restart', { method: 'POST', body: {} })
   } catch (e) {
+    restartRequesting = false
     flash(e.message)
+    return false
+  }
+  restartRequesting = false
+  if (epoch !== restartEpoch) {
     return false
   }
 
@@ -170,6 +181,9 @@ export async function triggerGracefulRestart(currentTab = '') {
 
   let attempts = 0
   const probe = async () => {
+    if (epoch !== restartEpoch) {
+      return
+    }
     attempts += 1
     if (attempts > 40) {
       stopRestartPoll()
@@ -204,10 +218,18 @@ export async function triggerGracefulRestart(currentTab = '') {
         return
       }
     } catch (e) {
-      if (e && typeof e.message === 'string' && e.message.includes('过期')) {
+      if (epoch !== restartEpoch) {
+        return
+      }
+      if (e && (e.status === 401 || e.code === 4011)) {
         stopRestartPoll()
         restarting.value = false
         restartMessage.value = ''
+        return
+      }
+      if (e && e.status === 429) {
+        restartMessage.value = '探测频率受限，稍后重试…'
+        pollTimer = setTimeout(probe, 1800)
         return
       }
       sawDown = true

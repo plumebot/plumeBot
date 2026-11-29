@@ -57,13 +57,14 @@
             <button
               v-if="!it.is_active"
               type="button"
+              :disabled="busyAction"
               @click="activateAgent(it)"
             >设为当前</button>
-            <button class="gray" type="button" @click="editAgent(it)">编辑配置</button>
+            <button class="gray" type="button" :disabled="busyAction" @click="editAgent(it)">编辑配置</button>
             <button
               class="danger"
               type="button"
-              :disabled="it.is_active"
+              :disabled="it.is_active || busyAction"
               :title="it.is_active ? '当前正在运行的智能体不可删除，请先切换其他智能体' : '删除该智能体'"
               @click="deleteAgent(it)"
             >删除</button>
@@ -295,7 +296,10 @@ const platformConfigs = ref([])
 
 const editingMode = ref('edit')
 const saving = ref(false)
+const acting = ref(false)
 const editorRef = ref(null)
+
+const busyAction = computed(() => saving.value || acting.value)
 
 const form = reactive({
   name: '',
@@ -478,12 +482,16 @@ async function loadAll(quiet = true, preferAgentName = '') {
     const matched = wantName ? agents.value.find(it => it.name === wantName) : null
     if (matched) {
       applyAgentToForm(matched)
-    } else if (editingMode.value !== 'create' || !form.name) {
+    } else if (editingMode.value !== 'create') {
       const fallback = agents.value.find(it => it.is_active) || agents.value[0]
       if (fallback) {
         applyAgentToForm(fallback)
       } else {
         resetCreateForm()
+      }
+    } else {
+      if (!form.chat_model && models.value.length) {
+        form.chat_model = models.value[0].name
       }
     }
     if (!quiet) {
@@ -569,6 +577,7 @@ async function saveAgent() {
 }
 
 async function activateAgent(it) {
+  if (busyAction.value) return
   const rt = String(runtimePlatform.value || '').trim()
   const crossPlatform = !!rt && it.platform !== rt
   if (crossPlatform) {
@@ -579,11 +588,13 @@ async function activateAgent(it) {
     if (!okConfirm) return
   }
 
+  acting.value = true
   try {
     const res = await api('/agents/' + encodeURIComponent(it.name) + '/activate', {
       method: 'PUT',
     })
-    await loadAll(true, it.name)
+    const prefer = editingMode.value === 'create' ? '' : it.name
+    await loadAll(true, prefer)
     if (res?.restart_required) {
       markRestartRequired('跨平台切换当前智能体')
       const clearedHint = res.cleared_schedules > 0 ? `，已清理 ${res.cleared_schedules} 条未执行定时计划` : ''
@@ -595,21 +606,28 @@ async function activateAgent(it) {
     }
   } catch (e) {
     flash(e.message)
+  } finally {
+    acting.value = false
   }
 }
 
 async function deleteAgent(it) {
-  if (it.is_active) return
+  if (it.is_active || busyAction.value) return
   if (!window.confirm(`确认删除智能体「${it.display_name || it.name}」（${it.name}）吗？\n将同时移除其关联的人格模板与平台绑定记录。`)) {
     return
   }
+  acting.value = true
   try {
     await api('/agents/' + encodeURIComponent(it.name), { method: 'DELETE' })
-    const nextPrefer = form.name === it.name ? activeAgent.value : form.name
+    const nextPrefer = editingMode.value === 'create'
+      ? ''
+      : (form.name === it.name ? activeAgent.value : form.name)
     await loadAll(true, nextPrefer)
     flash(`已删除智能体「${it.name}」`, true)
   } catch (e) {
     flash(e.message)
+  } finally {
+    acting.value = false
   }
 }
 

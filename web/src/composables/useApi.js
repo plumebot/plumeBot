@@ -67,10 +67,16 @@ export async function api(path, opts = {}) {
       if (unauthorizedHandler) {
         unauthorizedHandler()
       }
-      throw new Error(data.message || '登录已过期')
+      const err = new Error(data.message || '登录已过期')
+      err.code = data.code
+      err.status = res.status
+      throw err
     }
     if (data.code !== 0) {
-      throw new Error(data.message || ('请求失败 ' + res.status))
+      const err = new Error(data.message || ('请求失败 ' + res.status))
+      err.code = data.code
+      err.status = res.status
+      throw err
     }
     return data.data
   } finally {

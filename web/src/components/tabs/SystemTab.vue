@@ -122,6 +122,7 @@ const pctText = computed(() => {
 const { restarting: globalRestarting, triggerGracefulRestart } = useRestart()
 
 const updateDisabled = computed(() => {
+  if (globalRestarting.value || restarting) return true
   if (!versionInfo.value || !versionInfo.value.can_update) return true
   const st = upStatus.value?.stage
   return !!st && st !== 'idle' && st !== 'failed'

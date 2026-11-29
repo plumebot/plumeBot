@@ -281,6 +281,7 @@ function onScroll() {
 
 onMounted(() => {
   setUnauthorizedHandler(() => {
+    clearRestartState()
     navOpen.value = false
     document.title = 'PlumeBot 管理'
   })

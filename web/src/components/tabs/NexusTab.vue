@@ -45,8 +45,8 @@
                 </span>
               </td>
               <td>
-                <button class="gray" type="button" @click="editModel(m)">编辑</button>
-                <button class="danger" type="button" @click="deleteModel(m)">删除</button>
+                <button class="gray" type="button" :disabled="deletingModel === m.name" @click="editModel(m)">编辑</button>
+                <button class="danger" type="button" :disabled="deletingModel === m.name" @click="deleteModel(m)">删除</button>
               </td>
             </tr>
           </tbody>
@@ -115,7 +115,7 @@
           <div v-if="modelMode === 'edit' && editingModelEnv" class="chk-col">
             <label>运行期托管状态</label>
             <div class="muted" style="padding:10px 0">
-              当前存在环境变量 <code>PLUMEBOT_APIKEY_{{ modelForm.name.toUpperCase() }}</code>，运行期以环境变量为最高优先级。
+              当前存在环境变量 <code>{{ modelEnvVarName }}</code>，运行期以环境变量为最高优先级。
             </div>
           </div>
         </div>
@@ -184,27 +184,33 @@
             缺少字段：{{ onebotView?.missing_fields?.length ? onebotView.missing_fields.join('、') : '无' }}
           </p>
 
-          <label>
-            Bot QQ 号（self_id）
-            <span v-if="onebotView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span>
-          </label>
-          <input v-model="onebotForm.self_id" inputmode="numeric" placeholder="可选；需为正整数 QQ 号">
+          <div class="plat-field">
+            <label>
+              Bot QQ 号（self_id）
+              <span v-if="onebotView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span>
+            </label>
+            <input v-model="onebotForm.self_id" inputmode="numeric" placeholder="可选；需为正整数 QQ 号">
+          </div>
 
-          <label>WebSocket 地址（ws_url）</label>
-          <input v-model="onebotForm.ws_url" placeholder="如 ws://127.0.0.1:3001">
+          <div class="plat-field">
+            <label>WebSocket 地址（ws_url）</label>
+            <input v-model="onebotForm.ws_url" placeholder="如 ws://127.0.0.1:3001">
+          </div>
 
-          <label>Access Token（当前：{{ onebotTokenLabel }}）</label>
-          <input
-            v-model="onebotForm.access_token"
-            type="password"
-            autocomplete="new-password"
-            :disabled="onebotForm.clear_access_token"
-            placeholder="留空保持现有 Access Token"
-          >
-          <label class="chk-line">
-            <input v-model="onebotForm.clear_access_token" type="checkbox" @change="onToggleClearOnebotToken">
-            <span>清空已保存的 Access Token</span>
-          </label>
+          <div class="plat-field">
+            <label>Access Token（当前：{{ onebotTokenLabel }}）</label>
+            <input
+              v-model="onebotForm.access_token"
+              type="password"
+              autocomplete="new-password"
+              :disabled="onebotForm.clear_access_token"
+              placeholder="留空保持现有 Access Token"
+            >
+            <label class="chk-line">
+              <input v-model="onebotForm.clear_access_token" type="checkbox" @change="onToggleClearOnebotToken">
+              <span>清空已保存的 Access Token</span>
+            </label>
+          </div>
 
           <div class="actions">
             <button id="onebot-save-btn" type="button" :disabled="savingOneBot" @click="saveOneBot">
@@ -227,27 +233,31 @@
             缺少字段：{{ qqbotView?.missing_fields?.length ? qqbotView.missing_fields.join('、') : '无' }}
           </p>
 
-          <label>
-            AppID（app_id）
-            <span v-if="qqbotView?.env_overridden?.app_id" class="ag-badge is-env inline-badge">ENV 托管</span>
-          </label>
-          <input v-model="qqbotForm.app_id" placeholder="QQ 开放平台机器人 AppID">
+          <div class="plat-field">
+            <label>
+              AppID（app_id）
+              <span v-if="qqbotView?.env_overridden?.app_id" class="ag-badge is-env inline-badge">ENV 托管</span>
+            </label>
+            <input v-model="qqbotForm.app_id" placeholder="QQ 开放平台机器人 AppID">
+          </div>
 
-          <label>
-            Client Secret（当前：{{ qqbotSecretLabel }}）
-            <span v-if="qqbotView?.env_overridden?.client_secret" class="ag-badge is-env inline-badge">ENV 托管</span>
-          </label>
-          <input
-            v-model="qqbotForm.client_secret"
-            type="password"
-            autocomplete="new-password"
-            :disabled="qqbotForm.clear_client_secret"
-            placeholder="留空保持现有 Client Secret"
-          >
-          <label class="chk-line">
-            <input v-model="qqbotForm.clear_client_secret" type="checkbox" @change="onToggleClearQQBotSecret">
-            <span>清空已保存的 Client Secret</span>
-          </label>
+          <div class="plat-field">
+            <label>
+              Client Secret（当前：{{ qqbotSecretLabel }}）
+              <span v-if="qqbotView?.env_overridden?.client_secret" class="ag-badge is-env inline-badge">ENV 托管</span>
+            </label>
+            <input
+              v-model="qqbotForm.client_secret"
+              type="password"
+              autocomplete="new-password"
+              :disabled="qqbotForm.clear_client_secret"
+              placeholder="留空保持现有 Client Secret"
+            >
+            <label class="chk-line">
+              <input v-model="qqbotForm.clear_client_secret" type="checkbox" @change="onToggleClearQQBotSecret">
+              <span>清空已保存的 Client Secret</span>
+            </label>
+          </div>
 
           <label class="chk-line" style="margin-top:10px">
             <input v-model="qqbotForm.sandbox" type="checkbox">
@@ -279,6 +289,7 @@ const modelEditorOpen = ref(false)
 const modelMode = ref('create')
 const modelEditorRef = ref(null)
 const savingModel = ref(false)
+const deletingModel = ref('')
 const editingModelEnv = ref(false)
 const editingModelMasked = ref('')
 
@@ -335,6 +346,14 @@ const embeddingModelOptions = computed(() => {
     opts.unshift({ value: cur, label: `${cur}（当前配置 · 模型池未找到）` })
   }
   return opts
+})
+
+const modelEnvVarName = computed(() => {
+  const upper = String(modelForm.name || '').trim().toUpperCase()
+  if (!upper) return 'PLUMEBOT_APIKEY_*'
+  const exact = 'PLUMEBOT_APIKEY_' + upper
+  const sanitized = 'PLUMEBOT_APIKEY_' + upper.replace(/[^A-Z0-9_]/g, '_')
+  return exact === sanitized ? exact : `${exact} / ${sanitized}`
 })
 
 const modelKeyPlaceholder = computed(() => {
@@ -526,9 +545,11 @@ async function saveModel() {
 }
 
 async function deleteModel(m) {
+  if (deletingModel.value) return
   if (!window.confirm(`确认删除模型端点「${m.name}」吗？\n若正被任何智能体或全局向量召回引用，删除将被安全拦截。`)) {
     return
   }
+  deletingModel.value = m.name
   try {
     await api('/llm/models/' + encodeURIComponent(m.name), { method: 'DELETE' })
     if (modelEditorOpen.value && modelForm.name === m.name) {
@@ -538,6 +559,8 @@ async function deleteModel(m) {
     flash(`已删除模型端点「${m.name}」`, true)
   } catch (e) {
     flash(e.message)
+  } finally {
+    deletingModel.value = ''
   }
 }
 
