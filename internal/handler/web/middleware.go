@@ -6,7 +6,7 @@ package web
 import (
 	"net/http"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/time/rate"
@@ -15,6 +15,7 @@ import (
 	"plumebot/internal/service/admin"
 	"plumebot/pkg/jwt"
 	"plumebot/pkg/logger"
+	"plumebot/pkg/ttlcache"
 )
 
 // withClientIP 把来源 IP 注入 request context（架构 §17.5）：
@@ -84,16 +85,55 @@ func noStoreCache() gin.HandlerFunc {
 	}
 }
 
-// ipLimiter 按客户端 IP 维度的令牌桶（golang.org/x/time/rate）。
+const (
+	defaultIPLimiterIdleTTL    = 1 * time.Hour
+	defaultIPLimiterMaxEntries = 4096
+)
+
+// ipLimiter 按客户端 IP 维度的令牌桶（golang.org/x/time/rate），带 IdleTTL + LRU 有界淘汰。
 type ipLimiter struct {
-	mu       sync.Mutex
-	limiters map[string]*rate.Limiter
-	r        rate.Limit
-	b        int
+	limiters   *ttlcache.Cache[string, *rate.Limiter]
+	r          rate.Limit
+	b          int
+	idleTTL    time.Duration
+	maxEntries int
+	now        func() time.Time
 }
 
-func newIPLimiter(r rate.Limit, b int) *ipLimiter {
-	return &ipLimiter{limiters: make(map[string]*rate.Limiter), r: r, b: b}
+type ipLimiterOption func(*ipLimiter)
+
+func withIPLimiterBounds(idleTTL time.Duration, maxEntries int) ipLimiterOption {
+	return func(l *ipLimiter) {
+		l.idleTTL = idleTTL
+		l.maxEntries = maxEntries
+	}
+}
+
+func withIPLimiterClock(nowFn func() time.Time) ipLimiterOption {
+	return func(l *ipLimiter) {
+		l.now = nowFn
+	}
+}
+
+func newIPLimiter(r rate.Limit, b int, opts ...ipLimiterOption) *ipLimiter {
+	l := &ipLimiter{
+		r:          r,
+		b:          b,
+		idleTTL:    defaultIPLimiterIdleTTL,
+		maxEntries: defaultIPLimiterMaxEntries,
+		now:        time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(l)
+		}
+	}
+	l.limiters = ttlcache.New[string, *rate.Limiter](ttlcache.Options[string, *rate.Limiter]{
+		MaxEntries: l.maxEntries,
+		IdleTTL:    l.idleTTL,
+		Now:        l.now,
+	})
+	return l
 }
 
 // newAPILimiter 创建其余全部 /api/v1 端点共用的每 IP 限流器（参数见 apiRateLimit/apiBurst）。
@@ -105,13 +145,9 @@ func newAPILimiter() *ipLimiter {
 func (l *ipLimiter) middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ip := c.ClientIP()
-		l.mu.Lock()
-		lim, exists := l.limiters[ip]
-		if !exists {
-			lim = rate.NewLimiter(l.r, l.b)
-			l.limiters[ip] = lim
-		}
-		l.mu.Unlock()
+		lim := l.limiters.GetOrLoad(ip, func() *rate.Limiter {
+			return rate.NewLimiter(l.r, l.b)
+		})
 		if !lim.Allow() {
 			// 每 IP 限流命中：Warn 带 IP（爆破尝试可发现，架构 §17.5），并携带 trace_id（§17.6）。
 			logger.From(c.Request.Context()).Warn("admin 接口限流命中",

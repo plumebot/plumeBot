@@ -23,6 +23,7 @@ import (
 	"plumebot/pkg/base64util"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
+	"plumebot/pkg/ttlcache"
 )
 
 // 编译期校验：EinoMediaDescriber 实现 domain.MediaDescriber。
@@ -38,8 +39,8 @@ const (
 	fetchTimeout  = 30 * time.Second // 拉取图片超时
 	maxImageBytes = 10 << 20         // 拉取图片大小上限（防御异常大图/恶意响应）
 
-	// maxDescCacheEntries 描述缓存的软上限（P6-001 B-027，防无界增长；达到后停止写入新条目，
-	// 旧条目仍服务。P6-003 B-004 再做 LRU/TTL 统一治理）。
+	// maxDescCacheEntries 描述缓存与冷却表的默认容量上限（P6-003-1 B-004 治理：
+	// 成功缓存采用真 LRU 淘汰冷图；冷却表清扫过期项后仍以本上限兜底）。
 	maxDescCacheEntries = 2000
 
 	// descRetryAfter 描述失败后的冷却时长（P6-001 审查 BUG-3）：失败图片在窗口内直接返回失败，
@@ -58,12 +59,14 @@ const (
 // B-027 增强：内容键优先 FileHash（一图一值，同图多 URL 命中缓存），URL 直传免本地下载。
 // model 为视觉模型名（调用度量日志用，NewMediaDescriber 从 vision_entry 取）。
 type EinoMediaDescriber struct {
-	cm    model.BaseChatModel
-	model string
-	http  *http.Client
-	mu    sync.Mutex
-	cache map[string]string    // contentHash → desc；仅缓存成功结果（B-027）
-	fails map[string]time.Time // contentHash → 下次重试时刻（BUG-3 失败冷却）
+	cm       model.BaseChatModel
+	model    string
+	http     *http.Client
+	mu       sync.Mutex
+	cache    *ttlcache.Cache[string, string] // contentHash → desc；仅缓存成功结果（真 LRU）
+	fails    map[string]time.Time            // contentHash → 下次重试时刻（BUG-3 失败冷却）
+	cacheCap int                             // 测试覆盖容量上限（<= 0 默认 maxDescCacheEntries）
+	nowFn    func() time.Time                // 测试注入时钟（nil 默认 time.Now）
 }
 
 // NewMediaDescriber 依据视觉模型条目（cfg.LLM.VisionModel 引用 name）构建描述器。
@@ -81,7 +84,9 @@ func NewMediaDescriber(ctx context.Context, cfg config.Config) (domain.MediaDesc
 		cm:    cm,
 		model: entry.Model,
 		http:  &http.Client{Timeout: fetchTimeout},
-		cache: make(map[string]string),
+		cache: ttlcache.New[string, string](ttlcache.Options[string, string]{
+			MaxEntries: maxDescCacheEntries,
+		}),
 		fails: make(map[string]time.Time),
 	}, nil
 }
@@ -216,18 +221,13 @@ func (d *EinoMediaDescriber) Describe(ctx context.Context, part entity.ContentPa
 	// 只缓存成功结果（失败走 markFail 冷却）。键即上方补齐后的内容键（同图跨轮/跨 URL 同键）。
 	if key != "" && out.Content != "" {
 		d.mu.Lock()
-		if d.cache == nil {
-			d.cache = make(map[string]string)
-		}
-		if len(d.cache) < maxDescCacheEntries {
-			d.cache[key] = out.Content
-			l.Debug("图片描述已写入缓存",
-				logger.S("key", key), logger.S("key_origin", origin), logger.I("cache_size", len(d.cache)))
-		} else {
-			l.Warn("图片描述缓存已达软上限，本条未缓存",
-				logger.I("max_entries", maxDescCacheEntries), logger.S("key", key))
-		}
+		d.ensureInitLocked()
+		d.cache.Set(key, out.Content)
+		delete(d.fails, key)
+		cacheSize := d.cache.Len()
 		d.mu.Unlock()
+		l.Debug("图片描述已写入缓存",
+			logger.S("key", key), logger.S("key_origin", origin), logger.I("cache_size", cacheSize))
 	} else if key != "" && out.Content == "" {
 		l.Warn("图片描述返回空内容，未缓存", logger.S("key", key), logger.S("key_origin", origin))
 	}
@@ -280,21 +280,55 @@ func describeInput(user []*schema.Message) []*schema.Message {
 	return append([]*schema.Message{schema.SystemMessage(systemDescribePrompt)}, user...)
 }
 
+func (d *EinoMediaDescriber) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *EinoMediaDescriber) maxEntries() int {
+	if d.cacheCap > 0 {
+		return d.cacheCap
+	}
+	return maxDescCacheEntries
+}
+
+func (d *EinoMediaDescriber) ensureInitLocked() {
+	if d.cache == nil {
+		d.cache = ttlcache.New[string, string](ttlcache.Options[string, string]{
+			MaxEntries: d.maxEntries(),
+			Now:        d.nowFn,
+		})
+	}
+	if d.fails == nil {
+		d.fails = make(map[string]time.Time)
+	}
+}
+
+func (d *EinoMediaDescriber) sweepExpiredFailsLocked(now time.Time) {
+	for k, retryAt := range d.fails {
+		if !now.Before(retryAt) {
+			delete(d.fails, k)
+		}
+	}
+}
+
 // markFail 记录描述失败冷却（BUG-3）：失败 contentKey 在 descRetryAfter 内直接失败，防重试风暴。
-// 懒初始化：直接构造的实例（测试）cache/fails 可能为 nil。
+// 懒初始化：直接构造的实例（测试）cache/fails 可能为 nil；写入前先清扫过期冷却条目。
 func (d *EinoMediaDescriber) markFail(key string) {
 	if key == "" {
 		return
 	}
+	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.fails == nil {
-		d.fails = make(map[string]time.Time)
+	d.ensureInitLocked()
+	d.sweepExpiredFailsLocked(now)
+	if _, exists := d.fails[key]; !exists && len(d.fails) >= d.maxEntries() {
+		return // 存活冷却表达到上限时停止新增，防异常场景无界增长
 	}
-	if len(d.fails) >= maxDescCacheEntries {
-		return // 软上限，超限停止记录（冷却条目会过期，无驱逐压力）
-	}
-	d.fails[key] = time.Now().Add(descRetryAfter)
+	d.fails[key] = now.Add(descRetryAfter)
 }
 
 // lookupDesc 在锁内查一次描述缓存与失败冷却：命中值→(desc,true,false)；
@@ -303,13 +337,18 @@ func (d *EinoMediaDescriber) lookupDesc(key string) (string, bool, bool) {
 	if key == "" {
 		return "", false, false
 	}
+	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if desc, ok := d.cache[key]; ok {
+	d.ensureInitLocked()
+	if desc, ok := d.cache.Get(key); ok {
 		return desc, true, false
 	}
-	if retryAt, ok := d.fails[key]; ok && time.Now().Before(retryAt) {
-		return "", false, true
+	if retryAt, ok := d.fails[key]; ok {
+		if now.Before(retryAt) {
+			return "", false, true
+		}
+		delete(d.fails, key)
 	}
 	return "", false, false
 }

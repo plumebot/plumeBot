@@ -3,7 +3,6 @@ package event
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -11,20 +10,42 @@ import (
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
+	"plumebot/pkg/ttlcache"
+)
+
+const (
+	defaultRateLimiterIdleTTL    = 1 * time.Hour
+	defaultRateLimiterMaxEntries = 4096
 )
 
 // rateLimiter 按会话（群聊=群ID，私聊=用户ID）维护独立令牌桶。
-// 注册表懒创建且不做淘汰清理：会话数增长有限（活跃群/用户），
-// 后续若需要可引入 LRU 上限或空闲过期（当前阶段明确不做）。
+// 使用有界 IdleTTL + LRU 缓存淘汰长期闲置会话（满桶重建零语义偏差）。
 type rateLimiter struct {
-	mu    sync.Mutex
-	cfg   config.RateLimitConfig
-	limit map[string]*rate.Limiter
+	cfg        config.RateLimitConfig
+	idleTTL    time.Duration
+	maxEntries int
+	now        func() time.Time
+	limit      *ttlcache.Cache[string, *rate.Limiter]
+}
+
+type rateLimiterOption func(*rateLimiter)
+
+func withRateLimiterBounds(idleTTL time.Duration, maxEntries int) rateLimiterOption {
+	return func(r *rateLimiter) {
+		r.idleTTL = idleTTL
+		r.maxEntries = maxEntries
+	}
+}
+
+func withRateLimiterClock(nowFn func() time.Time) rateLimiterOption {
+	return func(r *rateLimiter) {
+		r.now = nowFn
+	}
 }
 
 // newRateLimiter 创建限流器。空值/非法值兜底由本包负责：
 // rate<=0 → 2/s、burst<=0 → 20、max_wait<=0 → 10s。
-func newRateLimiter(cfg config.RateLimitConfig) *rateLimiter {
+func newRateLimiter(cfg config.RateLimitConfig, opts ...rateLimiterOption) *rateLimiter {
 	if cfg.Rate <= 0 {
 		cfg.Rate = 2
 	}
@@ -34,10 +55,23 @@ func newRateLimiter(cfg config.RateLimitConfig) *rateLimiter {
 	if cfg.MaxWaitSeconds <= 0 {
 		cfg.MaxWaitSeconds = 10
 	}
-	return &rateLimiter{
-		cfg:   cfg,
-		limit: make(map[string]*rate.Limiter),
+	r := &rateLimiter{
+		cfg:        cfg,
+		idleTTL:    defaultRateLimiterIdleTTL,
+		maxEntries: defaultRateLimiterMaxEntries,
+		now:        time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	r.limit = ttlcache.New[string, *rate.Limiter](ttlcache.Options[string, *rate.Limiter]{
+		MaxEntries: r.maxEntries,
+		IdleTTL:    r.idleTTL,
+		Now:        r.now,
+	})
+	return r
 }
 
 // wait 为 msg 排队等待令牌。超时返回 entity.ErrRateLimited（已记结局行 rate_limited）。
@@ -48,13 +82,9 @@ func (r *rateLimiter) wait(ctx context.Context, msg entity.Message) error {
 		scope = "user" // 私聊按用户分桶（SessionKey() = "private:"+UserID，群聊 = GroupID）
 	}
 
-	r.mu.Lock()
-	lim, ok := r.limit[key]
-	if !ok {
-		lim = rate.NewLimiter(rate.Limit(r.cfg.Rate), r.cfg.Burst)
-		r.limit[key] = lim
-	}
-	r.mu.Unlock()
+	lim := r.limit.GetOrLoad(key, func() *rate.Limiter {
+		return rate.NewLimiter(rate.Limit(r.cfg.Rate), r.cfg.Burst)
+	})
 
 	timeout := time.Duration(r.cfg.MaxWaitSeconds) * time.Second
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)

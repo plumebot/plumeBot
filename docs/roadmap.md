@@ -13,7 +13,7 @@
 | 第三阶段 | 记忆系统 | 上下文窗口 + 画像 + 压缩摘要 | ✅ |
 | 第四阶段 | 人格与插件 | 人格模板化 + 子进程插件加载 | ✅ |
 | 第五阶段 | 触发控制 | mention/auto 模式 + 状态规则 | ✅ |
-| 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 待实现，P6-005 ✅） |
+| 第六阶段 | 联调验收 | 完整消息链路跑通，bot 可对话 | 🔄（P6-001 ✅，P6-002 ✅，P6-003 进行中：P6-003-1 ✅，P6-003-2～P6-003-3 待实现，P6-005 ✅） |
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
 | 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | ✅（P8-001～P8-004 已完成） |
 | 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定与配置入库 + QQ 官方机器人 WebSocket 轻量接入 + 管理 API 与优雅重启 | ✅（P9-001～P9-005 已完成） |
@@ -110,7 +110,7 @@
 |---|---------|------|:---:|------|------|------|:--:|
 | P6-001 | Prompt 组装联调 | 确认人格（persona 模板）→ 会话画像（群画像 + 窗口内成员事实 member_facts 各 N 条）→ 压缩摘要 → 窗口 → 当前消息的 prompt 顺序正确。落地能力：注入上限（`llm.prompt` config：每成员事实条数/黑话条数/描述预算）、图片描述写回（`Storage.UpdateMessageParts`）、`Message.ForLLM()` 文本视图（压缩共用）、describer 缓存 + 失败冷却、at→text 组装转文本；persona 并入组装（BuildMessages 现查 persona 表，改库即时生效，取代 Instruction 注入）；事件管线接线归 P6-002 | P0 | service/memory + infra/ai + infra/sqlite + pkg/config + entity | P3-003、P4-001 | 生成 prompt 格式符合架构文档第 6 节 | ✅ |
 | P6-002 | 完整消息链路 | 端到端：收到群消息 → 中间件 → 触发判断 → 拼 prompt → Agent 推理 → 回复（agent service 收 `Generate` 返回值经 ctx 内 `domain.Sender` 直接发送，机制见 B-003）→ 记忆更新 → 窗口追加。落地：B-003（`domain.Sender` + matcher 注入 + onebot `replyToChain` 转 `message.ReplyWithMessage`/`At`，`ctx.SendChain`）、B-017（插件回复经 Sender 执行，群动作仍归 B-015）、B-038（OnReplied 移至发送成功）、B-040（`GetWindow` 深拷贝 + `BackfillParts` 安全回填，无跨 LLM 阻塞、常规路径零冗余落库）、bot 回复合成 `self:` MessageID（规避空串冲突）、Agent 回复群聊统一 @ 触发者（mention 与 auto 一致，不引用，避免引用预览带出 @bot）；P6 联调昵称注入（entity.Message.SenderName：convert 群名片优先回落昵称、bot 自身回复由 event 填 botName → speakerText/画像成员事实昵称优先、回落 QQ 号，纯内存不落库） | P0 | 全部 | 前五阶段全部完成 | bot 在群聊中被 @ 能正常回复；记忆正常更新；摘要正常生成 | ✅ |
-| P6-003 | 稳定性验证 | 连续运行数小时，检查内存泄漏、goroutine 泄漏、SQLite 文件增长、API 调用频率 | P1 | 全部 | P6-002 完成 | 内存不持续增长；goroutine 不泄漏；API 调用不超过限制 |  |
+| P6-003 | 稳定性验证 | 连续运行数小时，检查内存泄漏、goroutine 泄漏、SQLite 文件增长、API 调用频率（拆分为 P6-003-1～P6-003-3，见 `docs/stability-governance-plan.md`） | P1 | 全部 | P6-002 完成 | 内存不持续增长；goroutine 不泄漏；API 调用不超过限制 | 🔄（P6-003-1 ✅） |
 | P6-004 | 插件 SDK 抽取（方案 A） | 把插件协议 wire 类型与 go-plugin 接线抽为独立 module `github.com/plumebot/plumebot-sdk`（`plumebot-sdk/entity` 协议类型 + `plumebot-sdk/plugin` `Serve`/`NewClient`，已发布为远程依赖 v0.1.0）；宿主 `internal/domain/entity` 协议类型改类型别名 + `ValidatePluginResult` 转发；删除 `internal/infra/plugin_exe`；`cmd/bot` 直接用 SDK `NewClient`；示例插件改为只依赖 SDK（第三方可独立编写插件，不 import 宿主 internal） | P1 | plumebot-sdk + domain/entity + cmd/bot + plugins/example | P4-002 完成 | 宿主 build/vet 通过；plumebot-sdk entity/plugin 单测全绿（含 go-plugin 子进程往返）；示例插件经 SDK 编译并往返可用 | ✅ |
 | P6-005 | 主动历史记忆召回（混合 RAG） | Agent `recall_memory` tool；SQLite FTS5 trigram + 可选 OpenAI 兼容 embedding / BLOB cosine 精确排序；原始消息与归档摘要同权，RRF/去重/时间范围/候选限制；004 迁移显式 `session_key`、源版本与派生索引；私聊仅当前用户，群聊另含当前成员私聊（成员列表失败 fail-closed 到本群并标记 partial）；Eino 工具中间件集中在 `internal/infra/ai/toolmiddleware`，覆盖普通/流式/增强 endpoint：按 call_id 记录单次调用终态（含未知工具名兜底）并携带 trace_id，不记参数/结果正文；输出预算默认 2500/4000 单次与 6000 单轮字符预算；`cmd/bot` 注入与索引 worker 生命周期；文档记录外部 embedding 隐私、费用及旧私聊 bot 回复归属缺口 | P1 | domain + service/memory + infra/ai + infra/sqlite + infra/onebot + cmd/bot + pkg/config | P6-002 完成 | 无 embedding 配置时只查本地 FTS；SQLite/服务/工具/中间件单测覆盖隔离、短中文、余弦、版本、时间、预算；全量 build/vet/test 通过 | ✅ |
 

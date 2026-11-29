@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -370,8 +371,8 @@ func TestEinoMediaDescriberHTTPNoFileHashFetch(t *testing.T) {
 	}
 	// 缓存键应为内容 md5（fetched_md5），非 URL 串。
 	wantKey := "md5:" + md5Hex(mustDecodePNG(t))
-	if _, ok := d.cache[wantKey]; !ok {
-		t.Errorf("缓存应写入内容键 %q, 实际键集合 %v", wantKey, mapKeys(d.cache))
+	if _, ok := d.cache.Get(wantKey); !ok {
+		t.Errorf("缓存应写入内容键 %q, 实际键集合 %v", wantKey, d.cache.Keys())
 	}
 }
 
@@ -405,13 +406,115 @@ func TestEinoMediaDescriberHTTPNoFileHashCooldown(t *testing.T) {
 	}
 }
 
-// mapKeys 返回缓存键集合（失败信息可读用）。
-func mapKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+// TestEinoMediaDescriberCacheLRU 验证视觉描述缓存真 LRU 淘汰：
+// 满容后不再永久拒绝新图，而是淘汰最久未命中条目并保留热点条目。
+func TestEinoMediaDescriberCacheLRU(t *testing.T) {
+	fake := &fakeChatModel{script: []*schema.Message{
+		schema.AssistantMessage("图A", nil),
+		schema.AssistantMessage("图B", nil),
+		schema.AssistantMessage("图C", nil),
+		schema.AssistantMessage("图B-重调", nil),
+	}}
+	d := &EinoMediaDescriber{cm: fake, http: &http.Client{}, cacheCap: 2}
+
+	pA := entity.ContentPart{Type: entity.PartTypeImage, URL: "https://ex/a.png", FileHash: "aaaa"}
+	pB := entity.ContentPart{Type: entity.PartTypeImage, URL: "https://ex/b.png", FileHash: "bbbb"}
+	pC := entity.ContentPart{Type: entity.PartTypeImage, URL: "https://ex/c.png", FileHash: "cccc"}
+
+	if got, err := d.Describe(context.Background(), pA); err != nil || got != "图A" {
+		t.Fatalf("描述 pA 失败: got=%q err=%v", got, err)
 	}
-	return out
+	if got, err := d.Describe(context.Background(), pB); err != nil || got != "图B" {
+		t.Fatalf("描述 pB 失败: got=%q err=%v", got, err)
+	}
+	// 命中 pA，将 pA 提升为 MRU（pB 成为最久未访问）。
+	if got, err := d.Describe(context.Background(), pA); err != nil || got != "图A" {
+		t.Fatalf("命中 pA 失败: got=%q err=%v", got, err)
+	}
+	if len(fake.inputs) != 2 {
+		t.Fatalf("命中 pA 不应新增模型调用, 实际 %d", len(fake.inputs))
+	}
+
+	// 描述 pC（满容 2 → 淘汰 pB，保留 pA 与 pC）。
+	if got, err := d.Describe(context.Background(), pC); err != nil || got != "图C" {
+		t.Fatalf("描述 pC 失败: got=%q err=%v", got, err)
+	}
+	if len(fake.inputs) != 3 {
+		t.Fatalf("pC 应触发第 3 次模型调用, 实际 %d", len(fake.inputs))
+	}
+
+	// 再查 pA 应命中缓存（不调模型）；再查 pB 应重新调用模型。
+	if got, err := d.Describe(context.Background(), pA); err != nil || got != "图A" {
+		t.Fatalf("pA 应保留在 LRU 缓存中: got=%q err=%v", got, err)
+	}
+	if len(fake.inputs) != 3 {
+		t.Fatalf("再查 pA 不应调模型, 实际 %d", len(fake.inputs))
+	}
+	if got, err := d.Describe(context.Background(), pB); err != nil || got != "图B-重调" {
+		t.Fatalf("被淘汰的 pB 应重新调用模型: got=%q err=%v", got, err)
+	}
+	if len(fake.inputs) != 4 {
+		t.Fatalf("pB 应触发第 4 次模型调用, 实际 %d", len(fake.inputs))
+	}
+}
+
+// TestEinoMediaDescriberFailCooldownSweepAndCap 验证失败冷却表的过期清扫与上限保护。
+func TestEinoMediaDescriberFailCooldownSweepAndCap(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	fake := &fakeChatModel{script: []*schema.Message{
+		schema.AssistantMessage("恢复成功", nil),
+	}}
+	d := &EinoMediaDescriber{
+		cm:       fake,
+		http:     &http.Client{},
+		cacheCap: 2,
+		nowFn:    func() time.Time { return now },
+	}
+
+	pA := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "a.png")}
+	pB := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "b.png")}
+	pC := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "c.png")}
+	pD := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "d.png")}
+	pE := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "e.png")}
+
+	if _, err := d.Describe(context.Background(), pA); err == nil {
+		t.Fatal("missing a.png 应报错")
+	}
+	if _, err := d.Describe(context.Background(), pB); err == nil {
+		t.Fatal("missing b.png 应报错")
+	}
+	if len(d.fails) != 2 {
+		t.Fatalf("fails 应有 2 条, 实际 %d", len(d.fails))
+	}
+
+	// 推进时钟越过 descRetryAfter（60s），再失败 pC 应先清扫过期项后再记入 pC。
+	now = now.Add(descRetryAfter + time.Second)
+	if _, err := d.Describe(context.Background(), pC); err == nil {
+		t.Fatal("missing c.png 应报错")
+	}
+	if len(d.fails) != 1 {
+		t.Fatalf("清扫过期项后 fails 应仅剩 c.png(1 条), 实际 %d", len(d.fails))
+	}
+
+	// 修复 a.png 后可直接描述成功并缓存（不再被旧冷却阻拦）。
+	if err := os.WriteFile(pA.URL, mustDecodePNG(t), 0o644); err != nil {
+		t.Fatalf("写入 a.png 失败: %v", err)
+	}
+	if got, err := d.Describe(context.Background(), pA); err != nil || got != "恢复成功" {
+		t.Fatalf("过期后修复文件应恢复描述: got=%q err=%v", got, err)
+	}
+
+	// 活跃未过期冷却项达到上限 cacheCap=2 时，不再无界扩表。
+	if _, err := d.Describe(context.Background(), pD); err == nil {
+		t.Fatal("missing d.png 应报错")
+	}
+	if _, err := d.Describe(context.Background(), pE); err == nil {
+		t.Fatal("missing e.png 应报错")
+	}
+	if len(d.fails) != 2 {
+		t.Fatalf("存活冷却项不应超出上限 2, 实际 %d", len(d.fails))
+	}
 }
 
 // TestEinoMediaDescriberFailCooldown 描述失败记冷却（审查 BUG-3）：同一失败图片在冷却期内

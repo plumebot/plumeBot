@@ -119,3 +119,44 @@ func TestRateLimiterValidConfigPreserved(t *testing.T) {
 		t.Errorf("合法配置被改写: %+v", rl.cfg)
 	}
 }
+
+func TestRateLimiterIdleEvictionAndCapacityCap(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	rl := newRateLimiter(
+		config.RateLimitConfig{Rate: 0.001, Burst: 1, MaxWaitSeconds: 1},
+		withRateLimiterBounds(10*time.Minute, 2),
+		withRateLimiterClock(func() time.Time { return now }),
+	)
+
+	g1 := entity.Message{MessageID: "1", GroupID: "g1", UserID: "u1", MessageType: "group"}
+	g2 := entity.Message{MessageID: "2", GroupID: "g2", UserID: "u1", MessageType: "group"}
+	g3 := entity.Message{MessageID: "3", GroupID: "g3", UserID: "u1", MessageType: "group"}
+
+	// g1 耗尽 burst=1 后继续访问 g2、g3（容量上限 2 驱逐 g1）。
+	if err := rl.wait(context.Background(), g1); err != nil {
+		t.Fatalf("g1 首次应直通: %v", err)
+	}
+	if err := rl.wait(context.Background(), g2); err != nil {
+		t.Fatalf("g2 首次应直通: %v", err)
+	}
+	if err := rl.wait(context.Background(), g3); err != nil {
+		t.Fatalf("g3 首次应直通: %v", err)
+	}
+	if got := rl.limit.Len(); got != 2 {
+		t.Fatalf("容量上限应限制为 2, 实际 %d", got)
+	}
+
+	// g1 被驱逐后重建新满桶应可立即直通，无需等待慢速补充。
+	if err := rl.wait(context.Background(), g1); err != nil {
+		t.Fatalf("g1 被淘汰后重建应直通: %v", err)
+	}
+
+	// 推进时钟超出 IdleTTL，清扫后条目数归零。
+	now = now.Add(11 * time.Minute)
+	if purged := rl.limit.PurgeExpired(); purged != 2 {
+		t.Fatalf("空闲过期应清理 2 项, 实际 %d", purged)
+	}
+	if got := rl.limit.Len(); got != 0 {
+		t.Fatalf("过期清理后 Len() = %d, 期望 0", got)
+	}
+}
