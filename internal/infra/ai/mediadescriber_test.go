@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -514,6 +515,74 @@ func TestEinoMediaDescriberFailCooldownSweepAndCap(t *testing.T) {
 	}
 	if len(d.fails) != 2 {
 		t.Fatalf("存活冷却项不应超出上限 2, 实际 %d", len(d.fails))
+	}
+}
+
+type threadSafeChatModel struct {
+	calls atomic.Int32
+}
+
+var _ model.BaseChatModel = (*threadSafeChatModel)(nil)
+
+func (m *threadSafeChatModel) Generate(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	m.calls.Add(1)
+	return schema.AssistantMessage("并发描述", nil), nil
+}
+
+func (m *threadSafeChatModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	return nil, errors.New("not implemented")
+}
+
+// TestEinoMediaDescriberConcurrent 验证多协程并发调用 Describe（命中/LRU淘汰/失败冷却）无竞态或死锁。
+func TestEinoMediaDescriberConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	cm := &threadSafeChatModel{}
+	d := &EinoMediaDescriber{
+		cm:       cm,
+		http:     &http.Client{},
+		cacheCap: 4,
+	}
+
+	validParts := make([]entity.ContentPart, 8)
+	for i := range validParts {
+		validParts[i] = entity.ContentPart{
+			Type:     entity.PartTypeImage,
+			URL:      "https://ex/img.png",
+			FileHash: strings.Repeat(string(rune('a'+i)), 32),
+		}
+	}
+	missing := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "missing.png")}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if i%7 == 0 {
+					_, _ = d.Describe(context.Background(), missing)
+					continue
+				}
+				p := validParts[(id+i)%len(validParts)]
+				got, err := d.Describe(context.Background(), p)
+				if err != nil || got != "并发描述" {
+					t.Errorf("并发 Describe 失败: got=%q err=%v", got, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	d.mu.Lock()
+	cacheLen := d.cache.Len()
+	failsLen := len(d.fails)
+	d.mu.Unlock()
+	if cacheLen > 4 {
+		t.Fatalf("并发 LRU 缓存不应超过上限 4, 实际 %d", cacheLen)
+	}
+	if failsLen > 4 {
+		t.Fatalf("并发冷却表不应超过上限 4, 实际 %d", failsLen)
 	}
 }
 

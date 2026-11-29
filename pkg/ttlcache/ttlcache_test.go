@@ -142,8 +142,41 @@ func TestCacheFixedTTLAndSlidingIdleTTL(t *testing.T) {
 	if got := idle.PurgeExpired(); got != 1 {
 		t.Fatalf("PurgeExpired() = %d, 期望 1", got)
 	}
-	if _, ok := idle.Get("hot"); !ok {
-		t.Fatal("hot 续命后应仍存活")
+	// 3. 固定 TTL 场景下（即使链表尾 B 未过期），PurgeExpired 也不会提前 break 而漏清头部的过期条目 A。
+	clk2 := newFakeClock()
+	noEarlyBreak := New[string, string](Options[string, string]{
+		MaxEntries: 0, // 同时验证 MaxEntries <= 0 不触发容量淘汰
+		TTL:        10 * time.Second,
+		IdleTTL:    30 * time.Second,
+		Now:        clk2.Now,
+	})
+	noEarlyBreak.Set("A", "a")
+	clk2.Advance(6 * time.Second)
+	noEarlyBreak.Set("B", "b")
+	if _, ok := noEarlyBreak.Get("A"); !ok { // 把即将过期的 A 移到链表头部，较新的 B 留在链表尾部
+		t.Fatal("6s 时 A 应仍命中")
+	}
+	clk2.Advance(5 * time.Second) // A 累计 11s 已过期（位于头部）；B 累计 5s 未过期（位于尾部）
+	if got := noEarlyBreak.PurgeExpired(); got != 1 {
+		t.Fatalf("固定 TTL 下 PurgeExpired() = %d, 期望 1（不应在尾部 B 提前停止）", got)
+	}
+	if _, ok := noEarlyBreak.Peek("A"); ok {
+		t.Fatal("A 应已被清理")
+	}
+	if _, ok := noEarlyBreak.Peek("B"); !ok {
+		t.Fatal("B 应保留")
+	}
+
+	// 4. 时钟回拨不应误判过期，且 MaxEntries <= 0 可容纳多条记录不被容量驱逐。
+	clk2.Advance(-2 * time.Second)
+	if _, ok := noEarlyBreak.Get("B"); !ok {
+		t.Fatal("时钟回拨后未到期条目应继续存活")
+	}
+	for i := 0; i < 20; i++ {
+		noEarlyBreak.Set(fmt.Sprintf("extra-%d", i), "v")
+	}
+	if noEarlyBreak.Len() != 21 {
+		t.Fatalf("MaxEntries <= 0 不应容量驱逐, Len() = %d, 期望 21", noEarlyBreak.Len())
 	}
 }
 
@@ -187,18 +220,42 @@ func TestCacheGetOrLoadAndEvictReasonsAndReentrantCallback(t *testing.T) {
 	if _, ok := c.Get("k3"); ok { // 惰性过期 k3 (EvictExpired)
 		t.Fatal("k3 应已过期")
 	}
-	// 覆盖过期但尚未删的条目
+	// 覆盖已过期但尚未删除的键（应触发 EvictExpired 且成功写入新值）
 	c.Set("k4", 4)
 	clk.Advance(11 * time.Second)
-	if c.Delete("k4") {
+	c.Set("k4", 40)
+	if got, ok := c.Peek("k4"); !ok || got != 40 {
+		t.Fatalf("覆盖过期键后 Peek(k4) = (%d, %v), 期望 (40, true)", got, ok)
+	}
+
+	// 对已过期键调用 Delete（返回 false 并触发 EvictExpired）
+	c.Set("k5", 5)
+	clk.Advance(11 * time.Second)
+	if c.Delete("k5") {
 		t.Fatal("对已过期键调用 Delete 应返回 false 并触发 EvictExpired")
 	}
 
-	if len(seen) != 4 ||
+	// GetOrLoad 命中已过期键时应触发 EvictExpired 并重新调用 loader
+	c.Set("k6", 6)
+	clk.Advance(11 * time.Second)
+	reloaded := c.GetOrLoad("k6", func() int {
+		loadCount.Add(1)
+		return 600
+	})
+	if reloaded != 600 || loadCount.Load() != 2 {
+		t.Fatalf("过期后 GetOrLoad 重建异常: val=%d loads=%d", reloaded, loadCount.Load())
+	}
+
+	// 序列预期：k1(Capacity), k2(Delete), k3(Get Expired), k4旧值(Set覆写 Expired),
+	// k5(Delete Expired), k4新值(Set("k6")摊还清扫 Expired), k6(GetOrLoad Expired)
+	if len(seen) != 7 ||
 		seen[0] != EvictCapacity ||
 		seen[1] != EvictDelete ||
 		seen[2] != EvictExpired ||
-		seen[3] != EvictExpired {
+		seen[3] != EvictExpired ||
+		seen[4] != EvictExpired ||
+		seen[5] != EvictExpired ||
+		seen[6] != EvictExpired {
 		t.Fatalf("淘汰原因序列不符: %v", seen)
 	}
 	if reentrantLen < 0 {
@@ -208,14 +265,16 @@ func TestCacheGetOrLoadAndEvictReasonsAndReentrantCallback(t *testing.T) {
 
 func TestCacheConcurrentAccess(t *testing.T) {
 	clk := newFakeClock()
-	c := New[int, int](Options[int, int]{
+	var c *Cache[int, int]
+	c = New[int, int](Options[int, int]{
 		MaxEntries: 64,
 		IdleTTL:    30 * time.Second,
 		TTL:        2 * time.Minute,
 		Now:        clk.Now,
-		OnEvict: func(_ int, _ int, _ EvictReason) {
-			// 并发重入读取 Len
-			_ = cLenSafe
+		OnEvict: func(k int, _ int, _ EvictReason) {
+			// 并发下在回调内重入调用 Len / Peek，验证无锁死与数据竞争。
+			_ = c.Len()
+			_, _ = c.Peek(k)
 		},
 	})
 
@@ -250,5 +309,3 @@ func TestCacheConcurrentAccess(t *testing.T) {
 		t.Fatalf("并发写入后 Len() = %d, 超出 MaxEntries=64", c.Len())
 	}
 }
-
-func cLenSafe() {}

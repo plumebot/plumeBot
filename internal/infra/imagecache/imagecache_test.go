@@ -323,4 +323,45 @@ func TestCachePruneSafetyBoundaries(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cacheDir, "subdir")); err != nil {
 		t.Fatalf("子目录不应被清理: %v", err)
 	}
+
+	// 3. 目标路径为同名 32hex 目录（非普通文件）时，Save 必须拒绝并返回错误。
+	payload := []byte("dir-collision")
+	hexDir := filepath.Join(cacheDir, md5Name(payload))
+	if err := os.MkdirAll(hexDir, 0o755); err != nil {
+		t.Fatalf("创建同名目录失败: %v", err)
+	}
+	if _, err := c.Save(payload); err == nil {
+		t.Fatal("目标路径为非普通文件时 Save 应报错")
+	}
+
+	// 4. 命中已有完整文件不计入 writesSincePrune，也不触发节流自动清理。
+	cHit := New(t.TempDir(),
+		WithMaxAge(0),
+		WithMaxFiles(1),
+		WithPrunePolicy(0, 2),
+		WithNow(func() time.Time { return now }),
+	)
+	if _, err := cHit.Save([]byte("hit-1")); err != nil {
+		t.Fatalf("Save hit-1 失败: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		now = now.Add(time.Second)
+		if _, err := cHit.Save([]byte("hit-1")); err != nil {
+			t.Fatalf("重复命中 Save hit-1 失败: %v", err)
+		}
+	}
+	if cHit.writesSincePrune != 1 {
+		t.Fatalf("重复命中不应增加 writesSincePrune, 实际 %d", cHit.writesSincePrune)
+	}
+
+	// 5. 软链保护：即使名为 32hex 小写，Prune 也绝不删除软链（无权限创建软链时跳过）。
+	linkPath := filepath.Join(cacheDir, strings.Repeat("b", 32))
+	if err := os.Symlink(filepath.Join(cacheDir, "README.txt"), linkPath); err == nil {
+		if _, err := c.Prune(); err != nil {
+			t.Fatalf("Prune 含软链目录失败: %v", err)
+		}
+		if _, err := os.Lstat(linkPath); err != nil {
+			t.Fatalf("软链不应被 Prune 删除: %v", err)
+		}
+	}
 }
