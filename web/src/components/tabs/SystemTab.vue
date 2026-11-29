@@ -13,6 +13,13 @@
       </div>
       <div class="actions">
         <button class="gray" @click="loadSystemVersion(false)">刷新版本信息</button>
+        <button
+          id="sys-restart-btn"
+          type="button"
+          class="gray"
+          :disabled="restartBtnDisabled"
+          @click="triggerGracefulRestart('system')"
+        >优雅重启服务</button>
       </div>
     </div>
 
@@ -69,6 +76,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, flash, fmtBytes, fmtLogTS } from '../../composables/useApi.js'
+import { markRestoreAfterRestart, useRestart } from '../../composables/useRestart.js'
 
 const STAGE_TEXT = {
   idle: '空闲',
@@ -111,8 +119,16 @@ const pctText = computed(() => {
     : `${pct.value}%`
 })
 
+const { restarting: globalRestarting, triggerGracefulRestart } = useRestart()
+
 const updateDisabled = computed(() => {
   if (!versionInfo.value || !versionInfo.value.can_update) return true
+  const st = upStatus.value?.stage
+  return !!st && st !== 'idle' && st !== 'failed'
+})
+
+const restartBtnDisabled = computed(() => {
+  if (globalRestarting.value || restarting) return true
   const st = upStatus.value?.stage
   return !!st && st !== 'idle' && st !== 'failed'
 })
@@ -226,6 +242,7 @@ function waitRestart(tag) {
       if (pingRes.ok) {
         const ver = await api('/system/version', { quiet: true }).catch(() => null)
         if (ver && ((tag && ver.version === tag) || (!tag && oldVer && ver.version !== oldVer))) {
+          markRestoreAfterRestart('system')
           flash('已更新至 ' + ver.version + '，即将刷新页面', true)
           setTimeout(() => window.location.reload(), 600)
           return

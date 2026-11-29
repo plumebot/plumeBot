@@ -1,6 +1,6 @@
 # Admin Backend Guide
 
-PlumeBot ships an admin web console: manage group config, persona, group profile, jargon and member facts from the browser, read-only views of runtime state and conversation history, plus log search. A full HTTP API is exposed for scripts and further development.
+PlumeBot ships an admin web console: manage group config, multiple agents & personas, LLM model pool, IM platform credentials, group profiles, jargon and member facts from the browser, read-only views of runtime state and conversation history, plus log search. A full HTTP API is exposed for scripts and further development.
 
 ## 1. Overview
 
@@ -8,7 +8,7 @@ PlumeBot ships an admin web console: manage group config, persona, group profile
 - **Port**: `9321` by default, auto-incremented when occupied (scanning up to 10024); the actual port is printed in the startup log;
 - **Auth**: JWT (HS256) bearer tokens; the `admin_user` table is the sole source of accounts (config carries no credentials);
 - **First admin**: while `admin_user` is empty, the first visitor registers the single admin account; afterwards registration is closed (4031);
-- **Frontend**: a single-page HTML (vanilla fetch, zero build chain), embedded in the binary via go:embed.
+- **Frontend**: static assets built from `web/` (Vue 3 + Vite) and dynamically served by the backend from the `web` directory on disk (or `admin.web_dir` / `web/dist`).
 
 ## 2. Quick start
 
@@ -27,14 +27,15 @@ PlumeBot ships an admin web console: manage group config, persona, group profile
 | Tab | What it does |
 |-----|--------------|
 | Group config | list configured groups; per-group edit of trigger mode / state-rule params / group-management switch; delete a config row (back to global fallback) |
-| Persona | edit `system_prompt` / display name per agent — **effective from the very next message** |
+| Agents & Persona | agent card matrix (active/restart-pending badges, create/activate/delete) + four-part editor (system prompt, model & inference budgets, AI tool toggles, platform binding) |
+| Models & Platforms | CRUD for the LLM model endpoint pool (masked secrets & ENV override badges), global timeout & vector recall settings, and `OneBot (NapCat)` / `QQ Official Bot` connection credentials |
 | Group profile | per-group culture / topics / active hours / rules / atmosphere; delete restores "no profile" |
 | Jargon review | list per-group pending / confirmed; confirm / delete / add (defaults to confirmed, injecting into the prompt immediately) |
 | Member facts | view / add / delete facts by `group_id + user_id` (fix what the agent got wrong) |
 | Runtime state | read-only energy / cooldown / consecutive counts per session (**read-only, no write endpoint**) |
 | Conversation history | active-session dropdown; window messages as bubbles plus an "earlier summaries" block (the compressed history), read-only |
 | Logs | search by `level × time range × trace_id` with paging (multi-file scan, pricier than config reads: the level toggles only re-render cached results, "load more" appends by offset) |
-| System update | inspect current version/platform, check strictly newer releases, trigger verified in-place update with progress polling and automatic reconnect after restart |
+| System update | inspect current version/platform, trigger manual **graceful restart**, check strictly newer releases, and run verified in-place updates with progress polling and automatic reconnect |
 
 ## 4. HTTP API reference
 
@@ -154,13 +155,37 @@ Params: `levels` (csv: info,warn,error,fatal,debug; all by default; `error` and 
 | GET | `/api/v1/agent-platforms/:agent` | get single agent platform binding; missing → 4041 |
 | PUT | `/api/v1/agent-platforms/:agent` | update/create agent platform binding; cross-platform change clears pending `plugin_schedules` and returns `{ ..., cleared_schedules, restart_required }` |
 
+### LLM models & global settings
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/api/v1/llm/models` | list all model endpoint views (secrets return `api_key_set`, `api_key_masked`, and `env_overridden` only, never plaintext) |
+| POST | `/api/v1/llm/models` | create a model endpoint (validates non-empty `name`/`model` and supported `provider`; duplicate name → 4091) |
+| PUT | `/api/v1/llm/models/:name` | update a model endpoint; blank `api_key` preserves existing secret, `clear_api_key=true` clears it; hot-reloads active agent if referenced and rolls back on failure; returns `{ model, reloaded, restart_required }` |
+| DELETE | `/api/v1/llm/models/:name` | delete a model endpoint; returns 4091 if referenced by any agent or global `embedding_model` |
+| GET | `/api/v1/llm/settings` | get global LLM/vector settings (`timeout_seconds`, `embedding_model`, `recall_min_similarity`) and registered `available_tools` |
+| PUT | `/api/v1/llm/settings` | update global settings; changing only `timeout_seconds` hot-reloads active agent, changing `embedding_model` or `recall_min_similarity` returns `restart_required: true` |
+
+### Agent management
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/api/v1/agents` | single `LEFT JOIN` aggregate query returning all agents plus `active_agent`, `runtime_platform`, and `restart_pending` |
+| GET | `/api/v1/agents/:name` | get single aggregated agent profile; missing → 4041 |
+| POST | `/api/v1/agents` | create a new agent (single transaction writing `agents` + `persona` + `agent_platform`) |
+| PUT | `/api/v1/agents/:name` | update agent config, persona, and platform binding in one call; same-platform edits to the active agent hot-reload immediately (rolling back on error), cross-platform edits clear pending schedules and return `restart_required: true` |
+| PUT | `/api/v1/agents/:name/activate` | switch the globally unique active agent; same-platform switches hot-reload (`reloaded: true`), cross-platform switches clear pending `plugin_schedules` and return `restart_required: true` |
+| DELETE | `/api/v1/agents/:name` | delete a non-active agent; deleting the currently active agent returns 4091 |
+
 ## 5. How changes take effect (please read)
 
 | Config | Takes effect |
 |---------|--------------|
 | `group_config` / `persona` | **immediately** (looked up on every message, no cache) — the next message follows the new value |
-| `group_profile` | write **+ cache invalidation** (done automatically); everything else in the config file (`control.*`, models, middleware) needs a **restart** |
-| global `config.yaml` | restart (no hot reload); the console only manages what is queryable in the DB (persona / profile / etc.) |
+| Same-platform active agent params / models / tools / switch | **pre-validated & atomically hot-reloaded** (`reloaded: true`, zero-downtime, rolls back on build failure) |
+| Cross-platform switch / platform credentials / vector recall settings | **persisted; requires graceful restart** (a top banner prompts and triggers one-click graceful restart with auto-reconnect) |
+| `group_profile` | write **+ cache invalidation** (done automatically) |
+| global `config.yaml` | first-boot seed + static service settings (`admin` / `log` / `update` / `control` defaults); manual edits require a restart |
 
 **`group_config` auto-create**: the first time a group touches the bot, a snapshot row of the then-effective global values is auto-created. Consequences:
 

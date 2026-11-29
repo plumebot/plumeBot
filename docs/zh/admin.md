@@ -1,6 +1,6 @@
 # 管理后端指南
 
-PlumeBot 内置一个管理 Web 控制台：浏览器访问即可管理群配置、人格、群画像、黑话、成员事实，只读查看运行态与对话历史，并检索日志。同时暴露完整的 HTTP API 供脚本/二次开发使用。
+PlumeBot 内置一个管理 Web 控制台：浏览器访问即可管理群配置、多智能体与人格、LLM 模型端点池、IM 平台连接凭证、群画像、黑话、成员事实，只读查看运行态与对话历史，并检索日志。同时暴露完整的 HTTP API 供脚本/二次开发使用。
 
 ## 1. 总览
 
@@ -8,7 +8,7 @@ PlumeBot 内置一个管理 Web 控制台：浏览器访问即可管理群配置
 - **端口**：默认 `9321`，被占用自动逐次 +1（扫描至 10024）；实际端口打印在启动日志；
 - **鉴权**：JWT（HS256）Bearer token；`admin_user` 表为账号唯一事实来源（config 不承载任何账号/密码）；
 - **首个管理员**：`admin_user` 表为空时首访进入注册页，第一个到达者创建唯一管理员账号；之后注册入口关闭（4031）；
-- **前端**：单页 HTML（原生 fetch，零构建链），随二进制 go:embed。
+- **前端**：基于 `web/`（Vue 3 + Vite）构建的静态资源，由后端从磁盘 `web` 目录（或 `admin.web_dir` / `web/dist`）动态托管。
 
 ## 2. 快速使用
 
@@ -27,14 +27,15 @@ PlumeBot 内置一个管理 Web 控制台：浏览器访问即可管理群配置
 | Tab | 功能 |
 |-----|------|
 | 群配置 | 列出已配置群；单群编辑触发模式 / 状态规则参数 / 群管理开关；删除配置行（恢复全局兜底） |
-| 人格 | 按 agent 编辑 `system_prompt` / 展示名，**下一条消息即生效** |
+| 智能体与人格 | 智能体卡片矩阵（查看当前生效/待重启标识、新建/激活/删除）+ 四段式工作台（人设提示词、模型与推理预算、AI 工具权限开关、连接平台绑定） |
+| 模型与平台 | LLM 模型端点池增删改（密钥掩码与 ENV 托管提示）、全局推理超时与向量召回底座配置、`OneBot (NapCat)` / `QQ 官方机器人` 连接凭证管理 |
 | 群画像 | 按群编辑文化 / 话题 / 活跃时段 / 群规 / 氛围标签；删除恢复「无画像」 |
 | 黑话审核 | 按群列出 pending / confirmed；确认 / 删除 / 新增（默认 confirmed，写入即注入 prompt） |
 | 成员事实 | 按 `group_id + user_id` 查看 / 补记 / 删除事实（Agent 记错的纠错入口） |
 | 运行态 | 按会话只读查看精力 / 冷却 / 连续计数等（**只读，无写入端点**） |
 | 对话历史 | 活跃会话下拉；窗口消息气泡 + 「更早的对话纪要」（已压缩历史的摘要热链）只读浏览 |
 | 日志 | 按 `等级 × 时间段 × trace_id` 组合筛选分页检索（多文件扫描，定价高于配置读写：等级开关只切渲染、「加载更多」按 offset 追加） |
-| 系统更新 | 查看当前版本/平台信息；检查严格高于当前版本的新发布包；一键触发在线校验更新、观察进度并在重启后自动重连刷新 |
+| 系统更新 | 查看当前版本/平台信息、手动触发**优雅重启服务**；检查严格高于当前版本的新发布包；一键触发在线校验更新、观察进度并在重启后自动重连刷新 |
 
 ## 4. HTTP API 参考
 
@@ -154,13 +155,37 @@ POST / DELETE / confirm 的请求体均为 `{"jargon": "..."}`。
 | GET | `/api/v1/agent-platforms/:agent` | 查询指定 Agent 的平台绑定；不存在返回 4041 |
 | PUT | `/api/v1/agent-platforms/:agent` | 更新或创建指定 Agent 的平台绑定；跨平台切换自动清理未执行 `plugin_schedules` 并返回 `{ ..., cleared_schedules, restart_required }` |
 
+### LLM 模型与全局设置域
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/llm/models` | 列出所有模型端点配置视图（密钥仅返 `api_key_set`、`api_key_masked` 与 `env_overridden` 标记，绝不返回明文） |
+| POST | `/api/v1/llm/models` | 新增模型端点（校验 `name`/`model` 非空与 `provider` 合法；重名返回 4091） |
+| PUT | `/api/v1/llm/models/:name` | 更新模型端点；`api_key` 留空保留原值、`clear_api_key=true` 清空；若正被活跃 Agent 使用则先验热重载并在失败时自动回滚；返回 `{ model, reloaded, restart_required }` |
+| DELETE | `/api/v1/llm/models/:name` | 删除模型端点；若正被任一 Agent 或全局 `embedding_model` 引用返回 4091 |
+| GET | `/api/v1/llm/settings` | 查询全局 LLM/向量底座设置（`timeout_seconds`、`embedding_model`、`recall_min_similarity`）及已注册 `available_tools` 清单 |
+| PUT | `/api/v1/llm/settings` | 更新全局设置；仅改 `timeout_seconds` 即时热重载活跃 Agent，改 `embedding_model` 或 `recall_min_similarity` 返回 `restart_required: true` |
+
+### 智能体（Agent）管理域
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/agents` | 单条 `LEFT JOIN` 聚合查询全部智能体及 `active_agent`、`runtime_platform`（含 `restart_pending` 状态） |
+| GET | `/api/v1/agents/:name` | 查询单个智能体聚合详情；不存在返回 4041 |
+| POST | `/api/v1/agents` | 新增智能体（单事务写入 `agents` + `persona` + `agent_platform`） |
+| PUT | `/api/v1/agents/:name` | 一站式更新智能体配置、人设与平台绑定；活跃智能体同平台变更即时热重载（失败自动回滚），跨平台变更清理定时计划并返回 `restart_required: true` |
+| PUT | `/api/v1/agents/:name/activate` | 切换全局唯一活跃智能体；同平台即时热切换（`reloaded: true`），跨平台清理未执行 `plugin_schedules` 并返回 `restart_required: true` |
+| DELETE | `/api/v1/agents/:name` | 删除非活跃智能体；当前活跃智能体禁止删除（4091） |
+
 ## 5. 数据生效语义（务必理解）
 
 | 配置 | 生效方式 |
 |------|---------|
 | `group_config` / `persona` | **改库即时生效**（每条消息现查，无缓存）——改完下一条消息即按新值 |
-| `group_profile` | 改库 **+ 缓存失效**（service 自动做）；配置文件内其余全局参数（`control.*`、模型、中间件）需**重启** |
-| 全局 `config.yaml` | 需重启（无热更新）；管理面只管 JSON 中能查到的（persona/群画像等） |
+| 同平台活跃 Agent 参数 / 模型 / 工具 / 切换 | **先验构建 + 原子热重载**（`reloaded: true`，无需重启，失败自动回滚保持线上稳定） |
+| 跨平台切换 / 平台凭证 / 向量召回配置 | **落库后需优雅重启**（前端顶部弹出提醒横幅，点击「立即优雅重启」排空并自动重连刷新） |
+| `group_profile` | 改库 **+ 缓存失效**（service 自动做） |
+| 全局 `config.yaml` | 仅承担首启 Seed 与静态服务配置（`admin` / `log` / `update` / `control` 全局默认），修改需重启 |
 
 **`group_config` 自动建行**：群首次被 bot 触达时按**当时的全局生效值**快照自动落一行。含义：
 

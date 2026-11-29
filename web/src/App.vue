@@ -9,6 +9,7 @@
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5c.6 4.4 2.7 6.9 7.5 8.5-4.8 1.6-6.9 4.1-7.5 8.5-.6-4.4-2.7-6.9-7.5-8.5 4.8-1.6 6.9-4.1 7.5-8.5z"/><path d="M19 3.5v3M17.5 5h3"/></symbol>
     <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12.5h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
     <symbol id="i-log" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 10 2.5 2-2.5 2M12.5 14.5h4"/></symbol>
+    <symbol id="i-nexus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.6"/><circle cx="5.5" cy="6.5" r="2"/><circle cx="18.5" cy="6.5" r="2"/><circle cx="12" cy="19.5" r="2"/><path d="m7.2 7.8 3 2.5M16.8 7.8l-3 2.5M12 14.6v2.9"/></symbol>
     <symbol id="i-update" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.7M4 4v4.5h4.5M4 13a8 8 0 0 0 14.5 4.7M20 20v-4.5h-4.5"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/></symbol>
     <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4.5h3.5A1.5 1.5 0 0 1 19 6v12a1.5 1.5 0 0 1-1.5 1.5H14M10 8l-4 4 4 4M6 12h9"/></symbol>
@@ -71,8 +72,30 @@
         <span v-else class="tb-orrery halo-sprite is-still"></span>
       </div>
 
+      <Transition name="veil">
+        <div v-if="restarting || needsRestart" class="restart-banner" :class="{ 'is-busy': restarting }">
+          <div class="rb-main">
+            <span v-if="restarting" class="halo-sprite rb-glyph" aria-hidden="true"></span>
+            <span v-else class="rb-dot" aria-hidden="true"></span>
+            <div class="rb-text">
+              <strong>{{ restarting ? '正在优雅重启 PlumeBot 服务…' : '部分配置变更需要重启服务生效' }}</strong>
+              <span>{{ restarting ? restartMessage : (restartSummary || '检测到平台切换或向量配置变更，重启后即刻接管。') }}</span>
+            </div>
+          </div>
+          <div v-if="!restarting" class="rb-ops">
+            <button id="global-restart-btn" type="button" @click="triggerGracefulRestart(activeTab)">立即优雅重启</button>
+            <button
+              v-if="!agentRestartPending && restartReasons.length"
+              class="gray"
+              type="button"
+              @click="dismissTransientReasons"
+            >稍后处理</button>
+          </div>
+        </div>
+      </Transition>
+
       <Transition name="veil" mode="out-in">
-        <component :is="activeTabComponent" :key="activeTab" />
+        <component :is="activeTabComponent" :key="activeTab" @navigate="showTab" />
       </Transition>
 
       <footer class="app-foot">
@@ -108,19 +131,28 @@ import JargonTab from './components/tabs/JargonTab.vue'
 import MemberFactTab from './components/tabs/MemberFactTab.vue'
 import BotStateTab from './components/tabs/BotStateTab.vue'
 import LogsTab from './components/tabs/LogsTab.vue'
+import NexusTab from './components/tabs/NexusTab.vue'
 import SystemTab from './components/tabs/SystemTab.vue'
 import PasswordTab from './components/tabs/PasswordTab.vue'
 import { api, flash, setToken, setUnauthorizedHandler, useApiState, TOAST_OK_MS, TOAST_ERR_MS } from './composables/useApi.js'
 import { FX_META, PHASE_META, burst, rapture, useCelestial } from './composables/useCelestial.js'
+import {
+  clearRestartState,
+  consumeRestartedFlag,
+  consumeRestoredTab,
+  refreshRestartState,
+  useRestart,
+} from './composables/useRestart.js'
 
 const TAB_META = {
   history: ['对话历史', 'bot 内存中的上下文窗口，以及已压缩的更早纪要'],
   cfg: ['群配置', '触发模式、精力与冷却节律——每个群一套羽翼'],
-  persona: ['人格', 'bot 的灵魂模板，保存后下一条消息即生效'],
+  persona: ['智能体与人格', '多智能体矩阵、灵魂模板、推理预算、AI 工具与平台绑定'],
   profile: ['群画像', '群文化、活跃时段、话题与氛围'],
   jargon: ['黑话', '群内专属词汇表，帮 bot 听懂圈内话'],
   facts: ['成员事实', 'bot 记住的关于每位成员的小事'],
   state: ['运行态', '精力、连续回复与休息状态（只读）'],
+  nexus: ['模型与平台', '全局 LLM 模型端点池、向量召回底座与 IM 平台连接凭证'],
   logs: ['日志', '按等级与 trace 追溯每一次振翅'],
   system: ['系统更新', '检查 GitHub 新版本压缩包，一键校验替换并优雅重启'],
   pwd: ['修改密码', '守护管理台的那把钥匙'],
@@ -128,12 +160,12 @@ const TAB_META = {
 
 const TAB_LATIN = {
   history: 'MEMORIA', cfg: 'REGULA', persona: 'ANIMA', profile: 'COMMUNITAS', jargon: 'LINGUA',
-  facts: 'FACTA', state: 'VITA', logs: 'ANNALES', system: 'RENOVATIO', pwd: 'CLAVIS',
+  facts: 'FACTA', state: 'VITA', nexus: 'NEXUS', logs: 'ANNALES', system: 'RENOVATIO', pwd: 'CLAVIS',
 }
 
 const TAB_ICONS = {
   history: 'i-chat', profile: 'i-group', jargon: 'i-hash', facts: 'i-note', cfg: 'i-sliders',
-  persona: 'i-spark', state: 'i-pulse', logs: 'i-log', system: 'i-update', pwd: 'i-lock',
+  persona: 'i-spark', state: 'i-pulse', nexus: 'i-nexus', logs: 'i-log', system: 'i-update', pwd: 'i-lock',
 }
 
 const TAB_COMPONENTS = {
@@ -144,6 +176,7 @@ const TAB_COMPONENTS = {
   jargon: JargonTab,
   facts: MemberFactTab,
   state: BotStateTab,
+  nexus: NexusTab,
   logs: LogsTab,
   system: SystemTab,
   pwd: PasswordTab,
@@ -151,6 +184,16 @@ const TAB_COMPONENTS = {
 
 const { token, username, toast, isBusy } = useApiState()
 const { fx, phase, cyclePhase, cycleFx, override } = useCelestial()
+const {
+  needsRestart,
+  agentRestartPending,
+  restartReasons,
+  restartSummary,
+  restarting,
+  restartMessage,
+  dismissTransientReasons,
+  triggerGracefulRestart,
+} = useRestart()
 const activeTab = ref('cfg')
 const navOpen = ref(false)
 const oracleOpen = ref(false)
@@ -176,6 +219,7 @@ const oracleItems = computed(() => {
     { id: 'storm', group: '圣光', title: '召唤羽落风暴', sub: 'RAPTURE', icon: 'i-storm', keys: 'rapture feather storm 彩蛋 羽毛', run: rapture },
   ]
   if (isAuthed.value) {
+    acts.push({ id: 'restart', group: '守护者', title: '优雅重启服务', sub: 'RESTART', icon: 'i-update', keys: 'restart reboot 重启 优雅重启', run: () => triggerGracefulRestart(activeTab.value) })
     acts.push({ id: 'logout', group: '守护者', title: '退出登录', sub: username.value, icon: 'i-out', keys: 'logout exit 退出', run: logout })
   }
   return [...tabs, ...acts]
@@ -195,9 +239,14 @@ function showTab(name) {
 
 function enterApp(nextToken) {
   setToken(nextToken)
-  showTab('cfg')
+  const targetTab = consumeRestoredTab('cfg')
+  showTab(TAB_COMPONENTS[targetTab] ? targetTab : 'cfg')
+  if (consumeRestartedFlag()) {
+    flash('服务已优雅重启并重新连接', true)
+  }
   api('/auth/me').then((d) => {
     username.value = d.username || '管理员'
+    refreshRestartState()
   }).catch(() => {})
 }
 
@@ -209,6 +258,7 @@ async function onAuthenticated(nextToken, origin) {
 
 function logout() {
   burst(window.innerWidth / 2, window.innerHeight / 2, 14)
+  clearRestartState()
   setToken('')
   navOpen.value = false
   document.title = 'PlumeBot 管理'

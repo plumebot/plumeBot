@@ -82,10 +82,11 @@ const GROUPS = [
   ] },
   { title: '行为与灵魂', latin: 'ANIMA', items: [
     { tab: 'cfg', icon: 'i-sliders', label: '群配置' },
-    { tab: 'persona', icon: 'i-spark', label: '人格' },
+    { tab: 'persona', icon: 'i-spark', label: '智能体与人格' },
     { tab: 'state', icon: 'i-pulse', label: '运行态' },
   ] },
   { title: '系统', latin: 'SYSTEMA', items: [
+    { tab: 'nexus', icon: 'i-nexus', label: '模型与平台' },
     { tab: 'logs', icon: 'i-log', label: '日志' },
     { tab: 'system', icon: 'i-update', label: '系统更新' },
     { tab: 'pwd', icon: 'i-lock', label: '修改密码' },
