@@ -1,11 +1,14 @@
 package ai
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
+
+	"plumebot/internal/domain/entity"
 )
 
 // ToolsRegistry 是工具注册表（注入式实例，无全局状态）。
@@ -60,6 +63,25 @@ func (r *ToolsRegistry) Names() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// Descriptors 返回已注册工具的排序元信息列表（名称与描述），供管理端配置界面展示与校验。
+func (r *ToolsRegistry) Descriptors(ctx context.Context) []entity.AvailableTool {
+	names := r.Names()
+	out := make([]entity.AvailableTool, 0, len(names))
+	for _, name := range names {
+		desc := ""
+		if t := r.tools[name]; t != nil {
+			if info, err := t.Info(ctx); err == nil && info != nil {
+				desc = info.Desc
+			}
+		}
+		out = append(out, entity.AvailableTool{
+			Name:        name,
+			Description: desc,
+		})
+	}
+	return out
 }
 
 // registeredToolNames 返回已注册工具名的排序、逗号分隔列表（用于错误提示）。

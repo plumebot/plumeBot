@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"sync"
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
@@ -26,10 +27,39 @@ type MemoryService struct {
 	store          domain.Storage
 	profiles       *ProfileCache
 	compressor     *Compressor
+	runtimeMu      sync.RWMutex
 	describer      domain.MediaDescriber // 阶段2：图片描述器；nil = 描述关闭（P6-001 惰性装配消费）
 	prompt         config.PromptConfig
 	agentName      string
 	defaultPersona string
+}
+
+type builderRuntime struct {
+	describer      domain.MediaDescriber
+	prompt         config.PromptConfig
+	agentName      string
+	defaultPersona string
+}
+
+// UpdateAgentRuntime 并发安全地热更新当前活跃 Agent 的名称、Prompt 注入预算与图片描述器（P10-002）。
+func (s *MemoryService) UpdateAgentRuntime(agentName string, prompt config.PromptConfig, describer domain.MediaDescriber) {
+	s.runtimeMu.Lock()
+	s.agentName = agentName
+	s.prompt = prompt
+	s.describer = describer
+	s.runtimeMu.Unlock()
+}
+
+func (s *MemoryService) runtimeSnapshot() builderRuntime {
+	s.runtimeMu.RLock()
+	rt := builderRuntime{
+		describer:      s.describer,
+		prompt:         s.prompt,
+		agentName:      s.agentName,
+		defaultPersona: s.defaultPersona,
+	}
+	s.runtimeMu.RUnlock()
+	return rt
 }
 
 // NewMemoryService 创建 MemoryService，注入 domain.Memory（窗口实现）、domain.Storage、

@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 
 	"plumebot/internal/domain"
@@ -51,30 +52,53 @@ func WithEnvLookup(fn func(string) string) Option {
 	}
 }
 
+// WithRuntimeReloader 注入同平台运行时热重载协调器（P10-002）。
+func WithRuntimeReloader(reloader domain.AgentRuntimeReloader) Option {
+	return func(s *Service) {
+		s.reloader = reloader
+	}
+}
+
+// WithAvailableTools 注入已注册的可用 AI 工具清单（用于 /api/v1/llm/settings 展示与工具白名单校验）。
+func WithAvailableTools(tools []entity.AvailableTool) Option {
+	return func(s *Service) {
+		copied := make([]entity.AvailableTool, len(tools))
+		copy(copied, tools)
+		s.availableTools = copied
+		s.availableToolSet = buildToolSet(copied)
+	}
+}
+
 // Service 实现 domain.Admin 管理后端配置读写（P7-001，单 service 按配置域分组方法，见 docs/admin-web-api-plan.md §4.3）。
 // 依赖注入：domain.Storage（配置读写）+ 群画像缓存失效器（*memory.MemoryService）+
 // 窗口只读（*memory.MemoryService）+ 摘要热链只读（*memory.MemoryService）+ *jwt.Manager（签发）。
 type Service struct {
-	store           domain.Storage
-	mem             domain.GroupProfileInvalidator
-	win             domain.SessionWindowReader
-	sum             domain.SessionSummaryReader
-	mgr             *jwt.Manager
-	seedOneBot      entity.OneBotPlatformConfig
-	seedQQBot       entity.QQBotPlatformConfig
-	runtimePlatform string
-	envLookup       func(string) string
+	store            domain.Storage
+	mem              domain.GroupProfileInvalidator
+	win              domain.SessionWindowReader
+	sum              domain.SessionSummaryReader
+	reloader         domain.AgentRuntimeReloader
+	mgr              *jwt.Manager
+	seedOneBot       entity.OneBotPlatformConfig
+	seedQQBot        entity.QQBotPlatformConfig
+	runtimePlatform  string
+	envLookup        func(string) string
+	availableTools   []entity.AvailableTool
+	availableToolSet map[string]struct{}
 }
 
 // NewService 创建管理后端 Service。
 func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manager, opts ...Option) *Service {
+	defTools := defaultAvailableTools()
 	svc := &Service{
-		store:     store,
-		mem:       mem,
-		win:       mem,
-		sum:       mem,
-		mgr:       mgr,
-		envLookup: os.Getenv,
+		store:            store,
+		mem:              mem,
+		win:              mem,
+		sum:              mem,
+		mgr:              mgr,
+		envLookup:        os.Getenv,
+		availableTools:   defTools,
+		availableToolSet: buildToolSet(defTools),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -82,6 +106,43 @@ func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manage
 		}
 	}
 	return svc
+}
+
+func defaultAvailableTools() []entity.AvailableTool {
+	return []entity.AvailableTool{
+		{Name: "forget_fact", Description: "删除一条之前记住的关于某群成员的事实"},
+		{Name: "group_kick", Description: "将某位群成员移出本群（高危，需群管开关与管理员权限）"},
+		{Name: "group_mute", Description: "将某位群成员禁言指定时长（高危，需群管开关与管理员权限）"},
+		{Name: "group_set_card", Description: "修改某位群成员的群名片（需群管开关与管理员权限）"},
+		{Name: "group_unmute", Description: "解除某位群成员的禁言（需群管开关与管理员权限）"},
+		{Name: "learn_jargon", Description: "学习一条群聊黑话或梗（进入待审核队列）"},
+		{Name: "recall_memory", Description: "根据当前会话权限检索历史对话与归档纪要"},
+		{Name: "store_fact", Description: "记住一条关于某位群成员的长期事实"},
+	}
+}
+
+func buildToolSet(tools []entity.AvailableTool) map[string]struct{} {
+	set := make(map[string]struct{}, len(tools))
+	for _, t := range tools {
+		if name := strings.TrimSpace(t.Name); name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	return set
+}
+
+func (s *Service) effectiveAvailableTools() []entity.AvailableTool {
+	if s.availableTools == nil {
+		return defaultAvailableTools()
+	}
+	return slices.Clone(s.availableTools)
+}
+
+func (s *Service) effectiveAvailableToolSet() map[string]struct{} {
+	if s.availableToolSet != nil {
+		return s.availableToolSet
+	}
+	return buildToolSet(s.effectiveAvailableTools())
 }
 
 // audit 记录管理面写操作（谁/何时/改了哪个配置目标/来源 IP，见计划书 §11 安全考虑 6）。

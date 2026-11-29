@@ -79,3 +79,100 @@ type LLMAndAgentSeedResult struct {
 	SeededSettings bool
 	SeededAgent    bool
 }
+
+// AvailableTool 描述一个已注册到工具注册表的 AI 工具元信息（纯结构，无 json tag）。
+type AvailableTool struct {
+	Name        string
+	Description string
+}
+
+// LLMModelView 是管理端展示用的模型端点脱敏视图（不含明文 APIKey）。
+type LLMModelView struct {
+	Name          string
+	Provider      string
+	BaseURL       string
+	Model         string
+	APIKeySet     bool
+	APIKeyMasked  string
+	EnvOverridden bool
+	Temperature   *float64
+	MaxTokens     int
+	UpdatedAt     int64
+}
+
+// LLMModelUpdate 是管理端更新模型端点配置的入参载体（留空保留原密钥，ClearAPIKey=true 显式清空）。
+type LLMModelUpdate struct {
+	Name        string
+	Provider    string
+	BaseURL     string
+	APIKey      string
+	ClearAPIKey bool
+	Model       string
+	Temperature *float64
+	MaxTokens   int
+}
+
+// LLMModelUpdateResult 是更新模型端点配置后的返回结果。
+type LLMModelUpdateResult struct {
+	Model           LLMModelView
+	Reloaded        bool
+	RestartRequired bool
+}
+
+// LLMSettingsView 是管理端展示用的全局 LLM 与向量设置视图（含可用工具清单）。
+type LLMSettingsView struct {
+	TimeoutSeconds      int
+	EmbeddingModel      string
+	RecallMinSimilarity float64
+	UpdatedAt           int64
+	AvailableTools      []AvailableTool
+}
+
+// LLMSettingsUpdate 是管理端更新全局 LLM 与向量设置的入参载体。
+type LLMSettingsUpdate struct {
+	TimeoutSeconds      int
+	EmbeddingModel      string
+	RecallMinSimilarity *float64
+}
+
+// LLMSettingsUpdateResult 是更新全局 LLM 与向量设置后的返回结果。
+type LLMSettingsUpdateResult struct {
+	Settings        LLMSettingsView
+	Reloaded        bool
+	RestartRequired bool
+}
+
+// AgentProfileView 是管理端展示用的完整智能体配置视图（含 RestartPending 标志）。
+type AgentProfileView struct {
+	Name           string
+	DisplayName    string
+	Description    string
+	SystemPrompt   string
+	IsActive       bool
+	Platform       string
+	ActivePlatform string
+	RestartPending bool
+	ChatModel      string
+	VisionModel    string
+	Temperature    *float64
+	MaxTokens      int
+	ToolsEnabled   []string
+	Prompt         AgentPromptConfig
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+// AgentList 是管理端查询全部智能体时的汇总视图。
+type AgentList struct {
+	Items           []AgentProfileView
+	ActiveAgent     string
+	RuntimePlatform string
+}
+
+// AgentMutationResult 是更新或激活智能体后的返回结果（含热重载与跨平台重启状态）。
+type AgentMutationResult struct {
+	Agent            AgentProfileView
+	Reloaded         bool
+	ClearedSchedules int64
+	RestartRequired  bool
+}

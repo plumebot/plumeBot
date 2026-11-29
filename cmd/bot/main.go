@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -127,38 +126,15 @@ func run() (bool, string) {
 
 	// 记忆召回始终注册，但仅在 recall_memory 已启用时启动后台索引器。
 	// embedding_model 留空时索引/查询仍可用 FTS 关键词，不发起外部向量请求。
-	recallEnabled := slices.Contains(cfg.Tools.Enabled, "recall_memory")
-	vectorEnabled := cfg.LLM.EmbeddingModel != ""
-	var recallEmbedder domain.Embedder
-	if !recallEnabled {
-		logger.Info("记忆召回配置", logger.S("effective_mode", "none"), logger.S("reason", "tool_disabled"))
-	} else if !vectorEnabled {
-		logger.Info("记忆召回配置", logger.S("effective_mode", "keyword"), logger.S("reason", "embedding_not_configured"))
-	} else if entry, ok := cfg.LLM.EmbeddingEntry(); !ok {
-		logger.Warn("记忆召回配置：向量客户端不可用，索引器未启动", logger.S("effective_mode", "vector"), logger.S("reason", "embedding_model_not_found"))
-	} else if embedder, err := ai.NewOpenAIEmbedder(entry, cfg.LLM.TimeoutSeconds); err != nil {
-		logger.Warn("记忆召回配置：向量客户端不可用，索引器未启动", logger.S("effective_mode", "vector"), logger.S("reason", "embedding_init_failed"))
-	} else {
-		recallEmbedder = embedder
-		// 这里只确认客户端已构造，不表示向量请求成功或索引已就绪。
-		logger.Info("记忆召回配置", logger.S("effective_mode", "vector"),
-			logger.S("reason", "embedding_client_initialized"), logger.S("model", entry.Model))
-	}
-	recallSvc := memory.NewRecallService(storageInfra, recallEmbedder, memory.RecallConfig{
-		VectorEnabled: vectorEnabled, MinSimilarity: cfg.LLM.RecallMinSimilarity,
-	})
-	if err := toolsRegistry.Register("recall_memory", tools.NewRecallTool(recallSvc).Tool()); err != nil {
+	recallCtrl := newRecallRuntimeController(ctx, storageInfra, storageInfra, *cfg)
+	if err := toolsRegistry.Register("recall_memory", tools.NewRecallTool(recallCtrl.Recaller()).Tool()); err != nil {
 		logger.Fatal("注册 recall_memory 失败", logger.Err(err))
 	}
-	if recallEnabled && (!vectorEnabled || recallEmbedder != nil) {
-		recallIndexer := memory.NewRecallIndexer(storageInfra, recallEmbedder)
-		recallIndexer.Start(ctx)
-		defer func() {
-			if err := recallIndexer.Close(); err != nil {
-				logger.Warn("关闭记忆召回索引器失败", logger.Err(err))
-			}
-		}()
-	}
+	defer func() {
+		if err := recallCtrl.Close(); err != nil {
+			logger.Warn("关闭记忆召回索引器失败", logger.Err(err))
+		}
+	}()
 	// B-015 群管理动作工具：能力经 ctx 注入的 GroupManager 执行（per-event），
 	// 工具自身无依赖；护栏（per-group 开关 + 管理员校验）在 onebot 实现内集中把关，
 	// per-group 开关 group_config.group_mgmt_enabled 默认 1 开（0 = 显式关闭）。
@@ -258,22 +234,35 @@ func run() (bool, string) {
 	}
 	defer pluginSvc.Close()
 
-	// 3. 注入 service 与两阶段装配平台连接器
+	// 3. 注入 service 与两阶段装配平台连接器（Agent/Summarizer 使用原子热替换代理支持 P10-002 同平台热重载）
+	agentProxy := newSwappableAgent(agentInfra)
+	summarizerProxy := newSwappableSummarizer(summarizerInfra)
 	connectorRegistry, err := newDefaultConnectorRegistry()
 	if err != nil {
 		logger.Fatal("初始化连接器注册表失败", logger.Err(err))
 	}
 
-	agentSvc := agent.NewAgentService(agentInfra)
+	agentSvc := agent.NewAgentService(agentProxy)
 	// P6-001：组装器注入（builder 携带组装预算 llm.prompt + persona 查询键 + 兜底人设）。
 	memorySvc := memory.NewMemoryService(
-		memory.NewWindow(), storageInfra, summarizerInfra,
+		memory.NewWindow(), storageInfra, summarizerProxy,
 		memory.BuilderConfig{
 			Prompt:         cfg.LLM.Prompt,
 			AgentName:      agentName,
 			DefaultPersona: defaultPersona,
 		},
 		describerInfra,
+	)
+	reloader := newAgentRuntimeReloader(
+		*cfg,
+		storageInfra,
+		llmRegistry,
+		agentProxy,
+		summarizerProxy,
+		memorySvc,
+		recallCtrl,
+		describerInfra,
+		visionModelFingerprint(baseModelCfg),
 	)
 	// P5-001 触发控制：注入全局 cfg.Control.Mode（空 → mention 兜底）与存储（读 per-group group_config）。
 	controlSvc := control.NewControlService(cfg.Control, storageInfra)
@@ -392,7 +381,7 @@ func run() (bool, string) {
 	// ListenAndServe/Serve 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, updateSvc)
+		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
 	} else {
 		web = startPingWeb(cfg.Admin.Port)
 	}
@@ -448,7 +437,16 @@ const (
 // JWT secret 解析 → admin service → 日志查询 service（infra/logfile 读 zap JSON 日志文件，
 // 架构 §17.6）→ handler/web.NewRouter → 端口扫描监听。
 // 返回的 *http.Server 供优雅关闭；全端口占用时返回 nil（打破 shutdown 判空）。
-func startAdminWeb(cfg config.Config, rawSeedCfg config.Config, runtimePlatform, dataDir, exePath string, store domain.Storage, memSvc *memory.MemoryService, updateSvc domain.UpdateService) *http.Server {
+func startAdminWeb(
+	cfg config.Config,
+	rawSeedCfg config.Config,
+	runtimePlatform, dataDir, exePath string,
+	store domain.Storage,
+	memSvc *memory.MemoryService,
+	updateSvc domain.UpdateService,
+	reloader domain.AgentRuntimeReloader,
+	availableTools []entity.AvailableTool,
+) *http.Server {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
 		logger.Fatal("解析 admin JWT 密钥失败", logger.Err(err))
@@ -472,7 +470,14 @@ func startAdminWeb(cfg config.Config, rawSeedCfg config.Config, runtimePlatform,
 		ClientSecret: strings.TrimSpace(rawSeedCfg.QQBot.ClientSecret),
 		Sandbox:      rawSeedCfg.QQBot.Sandbox,
 	}
-	adminSvc := admin.NewService(store, memSvc, mgr, admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform))
+	adminSvc := admin.NewService(
+		store,
+		memSvc,
+		mgr,
+		admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform),
+		admin.WithRuntimeReloader(reloader),
+		admin.WithAvailableTools(availableTools),
+	)
 	// 日志浏览依赖：读取 pkg/logger 实际生效目录（~/.plumebot/logs）下的 JSON 日志文件。
 	logDir := logger.Dir()
 	logSvc := logsvc.New(logfile.New(logDir))

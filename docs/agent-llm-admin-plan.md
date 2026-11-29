@@ -1,6 +1,6 @@
 # PlumeBot 多智能体（Agent）管理、LLM 配置入库与一体化控制台计划书
 
-> 状态：**计划书（已评审定案；P9-005、P10-001 已落地，P10-002～P10-003 待实现）**
+> 状态：**计划书（已评审定案；P9-005、P10-001、P10-002 已落地，P10-003 待实现）**
 > 日期：2026-11-28
 > 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[qqbot-plan.md](qqbot-plan.md)、[admin-web-api-plan.md](admin-web-api-plan.md)、[auto-update-plan.md](auto-update-plan.md)、[CLAUDE.md](../CLAUDE.md)
 > 本文档只做**架构、数据模型、热重载机制、HTTP 接口与前端交互设计**，不含业务代码实现。

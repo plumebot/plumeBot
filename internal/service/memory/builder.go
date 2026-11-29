@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
@@ -33,15 +34,16 @@ func (s *MemoryService) BuildMessages(ctx context.Context, msg entity.Message, b
 	if err != nil {
 		return nil, fmt.Errorf("读取窗口失败: %w", err)
 	}
+	rt := s.runtimeSnapshot()
 
 	// 惰性描述最近 N 轮 + 当前消息的图片（回填窗口副本 + SQLite 持久化）。
 	cur := msg // 可变副本，⑤ 用描述后的版本渲染
-	s.describeCandidates(ctx, win, &cur)
+	s.describeCandidates(ctx, rt, win, &cur)
 
 	out := make([]entity.ChatMessage, 0, len(win)+2)
 	out = append(out, entity.ChatMessage{
 		Role:  entity.RoleSystem,
-		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: s.buildSystemText(ctx, msg, win, botID)}},
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: s.buildSystemText(ctx, rt, msg, win, botID)}},
 	})
 	for i, m := range win {
 		if msg.MessageID != "" && m.MessageID == msg.MessageID {
@@ -69,12 +71,12 @@ func (s *MemoryService) BuildMessages(ctx context.Context, msg entity.Message, b
 // describeCandidates 描述预算：只处理窗口最近 describe_recent_rounds 轮 + 当前消息（B-027）。
 // describer nil（无 vision_model）直接返回；每消息上限 describe_per_turn_cap 张。
 // 写回的是 GetWindow 深拷贝，描述经 BackfillParts 锁内回填窗口内部（B-040），并发安全。
-func (s *MemoryService) describeCandidates(ctx context.Context, win []entity.Message, cur *entity.Message) {
-	if s.describer == nil {
+func (s *MemoryService) describeCandidates(ctx context.Context, rt builderRuntime, win []entity.Message, cur *entity.Message) {
+	if rt.describer == nil {
 		return
 	}
-	rounds := s.describeRecentRounds()
-	capPerMsg := s.describePerTurnCap()
+	rounds := rt.describeRecentRounds()
+	capPerMsg := rt.describePerTurnCap()
 
 	start := len(win) - rounds
 	if start < 0 {
@@ -82,7 +84,7 @@ func (s *MemoryService) describeCandidates(ctx context.Context, win []entity.Mes
 	}
 	covered := false
 	for i := start; i < len(win); i++ {
-		s.describeMessage(ctx, &win[i], capPerMsg)
+		s.describeMessage(ctx, rt.describer, &win[i], capPerMsg)
 		if sameMessage(win[i], *cur) {
 			// 当前消息已被窗口副本描述（covered）：同步描述后版本到 cur，⑤ 用描述后的渲染
 			//（P6-001 边角修正：否则当前消息图片在 prompt 中显示 [图片]）。
@@ -92,7 +94,7 @@ func (s *MemoryService) describeCandidates(ctx context.Context, win []entity.Mes
 	}
 	if !covered {
 		// 当前消息不在最近 N 轮（如不在窗口）→ 单独走预算。
-		s.describeMessage(ctx, cur, capPerMsg)
+		s.describeMessage(ctx, rt.describer, cur, capPerMsg)
 	}
 }
 
@@ -101,7 +103,7 @@ func (s *MemoryService) describeCandidates(ctx context.Context, win []entity.Mes
 // + 窗口锁内回填（B-040 BackfillParts，使下次组装跳过、压缩摘要含图片描述）。
 // 空 MessageID（审查 BUG-2）不持久化/不回填（避免 UPDATE 命中全库唯一 message_id=” 行造成错位），
 // 仅本次组装在副本上使用。
-func (s *MemoryService) describeMessage(ctx context.Context, m *entity.Message, limit int) {
+func (s *MemoryService) describeMessage(ctx context.Context, describer domain.MediaDescriber, m *entity.Message, limit int) {
 	described := 0
 	for j := range m.Parts {
 		if m.Parts[j].Type != entity.PartTypeImage || m.Parts[j].Description != "" {
@@ -110,7 +112,7 @@ func (s *MemoryService) describeMessage(ctx context.Context, m *entity.Message, 
 		if described >= limit {
 			break // 每消息上限：超出的图片本轮回退 [图片]
 		}
-		desc, err := s.describer.Describe(ctx, m.Parts[j])
+		desc, err := describer.Describe(ctx, m.Parts[j])
 		if err != nil {
 			logger.Warn("图片描述失败，回退 [图片]",
 				logger.S("message_id", m.MessageID),
@@ -177,10 +179,10 @@ func sameMessage(m, cur entity.Message) bool {
 
 // buildSystemText 组装 messages[0] 的 system 文本：①persona → ②会话画像 → ③历史摘要 → 回复指令。
 // 单文本 part（infra ToSchema 要求 system 只能单文本 part）。
-func (s *MemoryService) buildSystemText(ctx context.Context, msg entity.Message, win []entity.Message, botID string) string {
+func (s *MemoryService) buildSystemText(ctx context.Context, rt builderRuntime, msg entity.Message, win []entity.Message, botID string) string {
 	blocks := []string{
-		s.personaText(ctx),
-		s.buildProfileText(ctx, msg, win, botID),
+		s.personaText(ctx, rt),
+		s.buildProfileText(ctx, rt, msg, win, botID),
 		s.buildSummaryText(ctx, msg.SessionKey()),
 	}
 	return strings.Join(blocks, "\n\n") + "\n\n" + replyInstruction
@@ -188,8 +190,8 @@ func (s *MemoryService) buildSystemText(ctx context.Context, msg entity.Message,
 
 // personaText 返回 ① 系统人格：每次现查 persona 表（改库即时生效，B 决策 1）。
 // 未命中/空/DB 报错 → 兜底 defaultPersona → config.DefaultSystemPrompt（不阻断组装）。
-func (s *MemoryService) personaText(ctx context.Context) string {
-	name := s.agentName
+func (s *MemoryService) personaText(ctx context.Context, rt builderRuntime) string {
+	name := rt.agentName
 	if name == "" {
 		name = config.DefaultAgentName
 	}
@@ -200,8 +202,8 @@ func (s *MemoryService) personaText(ctx context.Context) string {
 	if err != nil && !errors.Is(err, entity.ErrNotFound) {
 		logger.Warn("加载人格模板失败，使用兜底人设", logger.S("agent", name), logger.Err(err))
 	}
-	if s.defaultPersona != "" {
-		return s.defaultPersona
+	if rt.defaultPersona != "" {
+		return rt.defaultPersona
 	}
 	return config.DefaultSystemPrompt
 }
@@ -212,7 +214,7 @@ func (s *MemoryService) personaText(ctx context.Context) string {
 //	私聊 = 当前用户 member_facts(group_id="")，无群画像无黑话。
 //
 // 查询报错记 Warn 跳过该子段；空子段不输出标题，保持 prompt 紧凑。
-func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message, win []entity.Message, botID string) string {
+func (s *MemoryService) buildProfileText(ctx context.Context, rt builderRuntime, msg entity.Message, win []entity.Message, botID string) string {
 	var sb strings.Builder
 	sb.WriteString("## 会话画像\n")
 	if msg.GroupID != "" {
@@ -246,7 +248,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message
 			}
 		}
 		if jargon, err := s.store.ListConfirmedJargon(ctx, msg.GroupID); err == nil && len(jargon) > 0 {
-			if n := s.jargonCap(); len(jargon) > n {
+			if n := rt.jargonCap(); len(jargon) > n {
 				jargon = jargon[:n]
 			}
 			sb.WriteString("【群内黑话】\n")
@@ -267,7 +269,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message
 				if len(facts) == 0 {
 					continue
 				}
-				if n := s.factsPerMember(); len(facts) > n {
+				if n := rt.factsPerMember(); len(facts) > n {
 					facts = facts[:n]
 				}
 				fmt.Fprintf(&sb, "%s：%s\n", formatSpeaker(uid, names[uid]), strings.Join(facts, "；"))
@@ -276,7 +278,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, msg entity.Message
 	} else {
 		fmt.Fprintf(&sb, "用户 ID：%s\n", msg.UserID)
 		if facts, err := s.store.ListMemberFacts(ctx, "", msg.UserID); err == nil && len(facts) > 0 {
-			if n := s.factsPerMember(); len(facts) > n {
+			if n := rt.factsPerMember(); len(facts) > n {
 				facts = facts[:n]
 			}
 			sb.WriteString("用户事实：")
@@ -372,33 +374,33 @@ func windowSenderNames(win []entity.Message, cur entity.Message) map[string]stri
 }
 
 // jargonCap 返回 confirmed 黑话注入条数上限（B-014），≤0 → config 默认。
-func (s *MemoryService) jargonCap() int {
-	if s.prompt.JargonCap <= 0 {
+func (rt builderRuntime) jargonCap() int {
+	if rt.prompt.JargonCap <= 0 {
 		return config.DefaultJargonCap
 	}
-	return s.prompt.JargonCap
+	return rt.prompt.JargonCap
 }
 
 // factsPerMember 返回窗口内每成员事实注入条数上限（B-014），≤0 → config 默认。
-func (s *MemoryService) factsPerMember() int {
-	if s.prompt.FactsPerMember <= 0 {
+func (rt builderRuntime) factsPerMember() int {
+	if rt.prompt.FactsPerMember <= 0 {
 		return config.DefaultFactsPerMember
 	}
-	return s.prompt.FactsPerMember
+	return rt.prompt.FactsPerMember
 }
 
 // describeRecentRounds 返回最近可描述轮数上限（B-027），≤0 → config 默认。
-func (s *MemoryService) describeRecentRounds() int {
-	if s.prompt.DescribeRecentRounds <= 0 {
+func (rt builderRuntime) describeRecentRounds() int {
+	if rt.prompt.DescribeRecentRounds <= 0 {
 		return config.DefaultDescribeRecentRounds
 	}
-	return s.prompt.DescribeRecentRounds
+	return rt.prompt.DescribeRecentRounds
 }
 
 // describePerTurnCap 返回每条消息图片描述条数上限（B-027），≤0 → config 默认。
-func (s *MemoryService) describePerTurnCap() int {
-	if s.prompt.DescribePerTurnCap <= 0 {
+func (rt builderRuntime) describePerTurnCap() int {
+	if rt.prompt.DescribePerTurnCap <= 0 {
 		return config.DefaultDescribePerTurnCap
 	}
-	return s.prompt.DescribePerTurnCap
+	return rt.prompt.DescribePerTurnCap
 }

@@ -97,6 +97,40 @@ type Admin interface {
 	GetAgentPlatform(ctx context.Context, agent string) (*entity.AgentPlatform, error)
 	// SetAgentPlatform 更新或创建指定 Agent 的平台绑定关系；跨平台变更时先清理未执行定时计划。
 	SetAgentPlatform(ctx context.Context, by, agent, platform string) (*entity.AgentPlatformSetResult, error)
+
+	// ── llm_models & llm_settings（P10-002）──
+	// ListLLMModels 列出全部模型端点配置视图（密钥已脱敏）。
+	ListLLMModels(ctx context.Context) ([]entity.LLMModelView, error)
+	// CreateLLMModel 新增模型端点配置；重名返回 ErrConflict。
+	CreateLLMModel(ctx context.Context, by string, in entity.LLMModel) (*entity.LLMModelView, error)
+	// UpdateLLMModel 校验并更新模型端点配置；被当前运行态活跃 Agent 引用时先验热重载或回滚。
+	UpdateLLMModel(ctx context.Context, by string, in entity.LLMModelUpdate) (*entity.LLMModelUpdateResult, error)
+	// DeleteLLMModel 删除模型端点配置；被任一 Agent 或全局向量模型引用时返回 ConflictError。
+	DeleteLLMModel(ctx context.Context, by, name string) error
+	// GetLLMSettings 查询全局 LLM 与向量设置及可用工具清单。
+	GetLLMSettings(ctx context.Context) (*entity.LLMSettingsView, error)
+	// UpdateLLMSettings 更新全局 LLM 与向量设置；改 timeout_seconds 热重载，改向量配置标记需重启。
+	UpdateLLMSettings(ctx context.Context, by string, in entity.LLMSettingsUpdate) (*entity.LLMSettingsUpdateResult, error)
+
+	// ── agents（P10-002）──
+	// ListAgents 列出全部 Agent 聚合视图及当前运行态信息（单条 LEFT JOIN 查询）。
+	ListAgents(ctx context.Context) (*entity.AgentList, error)
+	// GetAgent 查询指定 Agent 聚合视图；不存在返回 ErrNotFound。
+	GetAgent(ctx context.Context, name string) (*entity.AgentProfileView, error)
+	// CreateAgent 新增非活跃 Agent（单事务建 agents + persona + agent_platform）。
+	CreateAgent(ctx context.Context, by string, in entity.AgentProfile) (*entity.AgentProfileView, error)
+	// UpdateAgent 一站式更新 Agent 配置、人设与平台绑定；同平台活跃实例自动热重载。
+	UpdateAgent(ctx context.Context, by string, in entity.AgentProfile) (*entity.AgentMutationResult, error)
+	// ActivateAgent 切换当前唯一生效 Agent；同平台即时热切换，跨平台清理定时计划并标记需重启。
+	ActivateAgent(ctx context.Context, by, name string) (*entity.AgentMutationResult, error)
+	// DeleteAgent 删除指定非活跃 Agent；当前生效 Agent 禁删返回 ConflictError。
+	DeleteAgent(ctx context.Context, by, name string) error
+}
+
+// AgentRuntimeReloader 在管理端变更当前活跃 Agent 的模型、参数、工具或同平台切换 Agent 后，
+// 原子重建并热替换运行态推理与组装组件（先验构造，失败不污染线上实例）。
+type AgentRuntimeReloader interface {
+	ReloadActiveAgent(ctx context.Context) error
 }
 
 // SessionWindowReader 是 Admin 对「内存上下文窗口只读」的最小依赖面（消费侧接口，
