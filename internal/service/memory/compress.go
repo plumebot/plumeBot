@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -19,67 +20,167 @@ const CompressBatch = WindowCap - CompressionKeep
 // CompressCooldown 是压缩失败后的冷却时长，防止 LLM 故障时每条消息都触发重试风暴。
 const CompressCooldown = 60 * time.Second
 
+// defaultMaxCooldownEntries 是失败冷却表的最大驻留条目数，防止极端多群故障时无限增长。
+const defaultMaxCooldownEntries = 1024
+
+// CompressorOption 配置 Compressor 的时钟函数。
+type CompressorOption func(*Compressor)
+
+// WithCompressorClock 注入时钟函数（便于单测控制冷却过期）。
+func WithCompressorClock(nowFn func() time.Time) CompressorOption {
+	return func(c *Compressor) {
+		if nowFn != nil {
+			c.now = nowFn
+		}
+	}
+}
+
 // Compressor 编排窗口压缩（P3-003）：
 // 快照窗口最早批次 → LLM 一级压缩 → 入热链 → 超上限二级融合（全部→1）/ FIFO 淘汰兜底
-// → 按 MessageID 裁剪窗口批次。经 Trigger 异步执行，会话级防重入 + 失败冷却，不阻塞消息管线。
+// → 按 MessageID 裁剪窗口批次。经 Trigger 异步执行，会话级防重入 + 失败冷却，支持 Wait/Close 停机排空。
 type Compressor struct {
 	window     domain.Memory
 	summarizer domain.Summarizer
 	summaries  *SummaryStore
+	now        func() time.Time
 
+	wg          sync.WaitGroup
 	mu          sync.Mutex
+	closed      bool
 	inflight    map[string]bool      // chatID -> 压缩进行中（防并发重复压缩）
 	lastAttempt map[string]time.Time // chatID -> 最近一次压缩失败时刻（冷却用）
 }
 
 // NewCompressor 创建压缩编排器，注入窗口、摘要器与摘要存储。
-func NewCompressor(window domain.Memory, summarizer domain.Summarizer, summaries *SummaryStore) *Compressor {
-	return &Compressor{
+func NewCompressor(window domain.Memory, summarizer domain.Summarizer, summaries *SummaryStore, opts ...CompressorOption) *Compressor {
+	c := &Compressor{
 		window:      window,
 		summarizer:  summarizer,
 		summaries:   summaries,
+		now:         time.Now,
 		inflight:    make(map[string]bool),
 		lastAttempt: make(map[string]time.Time),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
-// Trigger 触发一次该会话的异步压缩。会话压缩中或处于失败冷却期时直接跳过。
+// Trigger 触发一次该会话的异步压缩。已关闭、未配置摘要器、会话压缩中或处于失败冷却期时直接跳过。
 func (c *Compressor) Trigger(ctx context.Context, chatID string) {
+	if c.summarizer == nil {
+		return
+	}
+	now := c.now()
 	c.mu.Lock()
+	c.purgeExpiredCooldownsLocked(now)
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	if c.inflight[chatID] {
 		c.mu.Unlock()
 		logger.Debug("跳过压缩：会话压缩中", logger.S("chat_id", chatID))
 		return
 	}
-	if t, ok := c.lastAttempt[chatID]; ok && time.Since(t) < CompressCooldown {
+	if t, ok := c.lastAttempt[chatID]; ok && now.Sub(t) < CompressCooldown {
 		c.mu.Unlock()
 		logger.Debug("跳过压缩：失败冷却期", logger.S("chat_id", chatID))
 		return
 	}
 	c.inflight[chatID] = true
+	if c.summaries != nil {
+		c.summaries.Pin(chatID)
+	}
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	go c.run(ctx, chatID)
 }
 
-// run 是异步压缩入口：执行压缩，负责释放防重入锁并记录失败冷却。
+// Wait 阻塞等待所有在途异步压缩协程完成。
+func (c *Compressor) Wait() {
+	c.wg.Wait()
+}
+
+// Close 阻止新的异步压缩启动，并等待全部在途异步压缩协程排空退出。
+func (c *Compressor) Close() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.wg.Wait()
+}
+
+// CooldownCount 返回当前失败冷却表中记录的会话数。
+func (c *Compressor) CooldownCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.lastAttempt)
+}
+
+// run 是异步压缩入口：执行压缩，负责释放防重入锁、压缩保护与记录失败冷却。
 func (c *Compressor) run(ctx context.Context, chatID string) {
+	defer c.wg.Done()
 	defer func() {
+		if c.summaries != nil {
+			c.summaries.Unpin(chatID)
+		}
 		c.mu.Lock()
 		delete(c.inflight, chatID)
 		c.mu.Unlock()
 	}()
 	if err := c.compress(ctx, chatID); err != nil {
+		now := c.now()
 		c.mu.Lock()
-		c.lastAttempt[chatID] = time.Now()
+		c.purgeExpiredCooldownsLocked(now)
+		c.evictOldestCooldownIfFullLocked(chatID)
+		c.lastAttempt[chatID] = now
 		c.mu.Unlock()
 		logger.Warn("窗口压缩失败，进入冷却",
 			logger.S("chat_id", chatID), logger.Err(err))
 	}
 }
 
+func (c *Compressor) purgeExpiredCooldownsLocked(now time.Time) {
+	for id, failedAt := range c.lastAttempt {
+		if now.Sub(failedAt) >= CompressCooldown {
+			delete(c.lastAttempt, id)
+		}
+	}
+}
+
+func (c *Compressor) evictOldestCooldownIfFullLocked(incomingID string) {
+	if _, exists := c.lastAttempt[incomingID]; exists || len(c.lastAttempt) < defaultMaxCooldownEntries {
+		return
+	}
+	var oldestID string
+	var oldestTime time.Time
+	first := true
+	for id, t := range c.lastAttempt {
+		if first || t.Before(oldestTime) {
+			oldestID = id
+			oldestTime = t
+			first = false
+		}
+	}
+	if !first {
+		delete(c.lastAttempt, oldestID)
+	}
+}
+
 // compress 同步执行一次压缩。返回 error 表示压缩未完成（不裁剪窗口，数据不丢，冷却后重试）。
 func (c *Compressor) compress(ctx context.Context, chatID string) error {
+	if c.summarizer == nil {
+		return errors.New("未配置摘要器")
+	}
+	if c.summaries != nil {
+		c.summaries.Pin(chatID)
+		defer c.summaries.Unpin(chatID)
+	}
+
 	// 1. 快照窗口最早批次（保留最新 CompressionKeep 条继续容纳新消息）。
 	msgs, err := c.window.GetWindow(ctx, chatID)
 	if err != nil {
@@ -93,6 +194,9 @@ func (c *Compressor) compress(ctx context.Context, chatID string) error {
 	}
 	if batchEnd <= 0 {
 		logger.Debug("窗口不足一个压缩批次，跳过", logger.S("chat_id", chatID))
+		c.mu.Lock()
+		delete(c.lastAttempt, chatID)
+		c.mu.Unlock()
 		return nil // 窗口不足一个压缩批次（防御：触发时窗口应已满）
 	}
 	batch := msgs[:batchEnd]
@@ -119,6 +223,11 @@ func (c *Compressor) compress(ctx context.Context, chatID string) error {
 	if _, err := c.window.RemoveByIDs(ctx, chatID, ids); err != nil {
 		return fmt.Errorf("裁剪窗口失败: %w", err)
 	}
+
+	c.mu.Lock()
+	delete(c.lastAttempt, chatID)
+	c.mu.Unlock()
+
 	logger.Info("窗口压缩完成",
 		logger.S("chat_id", chatID),
 		logger.I("batch", len(batch)),

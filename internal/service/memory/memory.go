@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"sync"
+	"time"
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
@@ -19,6 +20,44 @@ type BuilderConfig struct {
 	Prompt         config.PromptConfig // 上限/预算（B-014/B-027）；字段 ≤0 → config 默认常量
 	AgentName      string              // persona 查询键（GetPersonaByAgent）；空 → config.DefaultAgentName
 	DefaultPersona string              // persona 未命中/空 时的兜底人设；空 → config.DefaultSystemPrompt
+}
+
+// ServiceOption 配置 MemoryService 内部缓存边界与可控时钟（供测试与稳定性压测使用）。
+type ServiceOption func(*serviceOptions)
+
+type serviceOptions struct {
+	nowFn              func() time.Time
+	hasProfileBounds   bool
+	profileIdleTTL     time.Duration
+	profileMaxEntries  int
+	hasSummaryBounds   bool
+	summaryIdleTTL     time.Duration
+	summaryMaxSessions int
+}
+
+// WithServiceClock 为 ProfileCache、SummaryStore 与 Compressor 统一注入时钟函数。
+func WithServiceClock(nowFn func() time.Time) ServiceOption {
+	return func(o *serviceOptions) {
+		o.nowFn = nowFn
+	}
+}
+
+// WithProfileBounds 设置群画像缓存的 IdleTTL 与容量上限。
+func WithProfileBounds(idleTTL time.Duration, maxEntries int) ServiceOption {
+	return func(o *serviceOptions) {
+		o.hasProfileBounds = true
+		o.profileIdleTTL = idleTTL
+		o.profileMaxEntries = maxEntries
+	}
+}
+
+// WithSummaryBounds 设置摘要热链的 IdleTTL 与最大驻留会话数。
+func WithSummaryBounds(idleTTL time.Duration, maxSessions int) ServiceOption {
+	return func(o *serviceOptions) {
+		o.hasSummaryBounds = true
+		o.summaryIdleTTL = idleTTL
+		o.summaryMaxSessions = maxSessions
+	}
 }
 
 // MemoryService 负责上下文窗口维护、画像缓存编排、窗口压缩（P3-003）与 prompt 组装（P6-001）。
@@ -66,19 +105,48 @@ func (s *MemoryService) runtimeSnapshot() builderRuntime {
 // domain.Summarizer（窗口压缩的 LLM 摘要器）、builder（组装预算与 persona 兜底）与
 // 可选 domain.MediaDescriber（图片描述器，变参，nil = 描述关闭）。
 func NewMemoryService(memory domain.Memory, store domain.Storage, summarizer domain.Summarizer, builder BuilderConfig, describer ...domain.MediaDescriber) *MemoryService {
-	s := &MemoryService{
+	var desc domain.MediaDescriber
+	if len(describer) > 0 {
+		desc = describer[0]
+	}
+	return NewMemoryServiceWithOptions(memory, store, summarizer, builder, desc)
+}
+
+// NewMemoryServiceWithOptions 创建带扩展治理选项的 MemoryService。
+func NewMemoryServiceWithOptions(memory domain.Memory, store domain.Storage, summarizer domain.Summarizer, builder BuilderConfig, describer domain.MediaDescriber, opts ...ServiceOption) *MemoryService {
+	var cfg serviceOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	var profOpts []ProfileCacheOption
+	var sumOpts []SummaryStoreOption
+	var compOpts []CompressorOption
+	if cfg.nowFn != nil {
+		profOpts = append(profOpts, WithProfileCacheClock(cfg.nowFn))
+		sumOpts = append(sumOpts, WithSummaryStoreClock(cfg.nowFn))
+		compOpts = append(compOpts, WithCompressorClock(cfg.nowFn))
+	}
+	if cfg.hasProfileBounds {
+		profOpts = append(profOpts, WithProfileCacheBounds(cfg.profileIdleTTL, cfg.profileMaxEntries))
+	}
+	if cfg.hasSummaryBounds {
+		sumOpts = append(sumOpts, WithSummaryStoreBounds(cfg.summaryIdleTTL, cfg.summaryMaxSessions))
+	}
+
+	summaries := NewSummaryStore(store, sumOpts...)
+	return &MemoryService{
 		memory:         memory,
 		store:          store,
-		profiles:       NewProfileCache(store),
-		compressor:     NewCompressor(memory, summarizer, NewSummaryStore(store)),
+		profiles:       NewProfileCache(store, profOpts...),
+		compressor:     NewCompressor(memory, summarizer, summaries, compOpts...),
+		describer:      describer,
 		prompt:         builder.Prompt,
 		agentName:      builder.AgentName,
 		defaultPersona: builder.DefaultPersona,
 	}
-	if len(describer) > 0 {
-		s.describer = describer[0]
-	}
-	return s
 }
 
 // PersistMessage 持久化一条消息到其自身会话：写入上下文窗口（内存 ring buffer）+ SQLite messages 表，
@@ -143,4 +211,34 @@ func (s *MemoryService) Compress(ctx context.Context, msg entity.Message) {
 // GetSummaries 返回会话摘要热链（P6-001 拼 prompt 时拼接，位于人格之后、窗口之前），旧→新。
 func (s *MemoryService) GetSummaries(ctx context.Context, chatID string) []entity.Summary {
 	return s.compressor.summaries.GetAll(ctx, chatID)
+}
+
+// WaitCompression 阻塞等待当前在途异步窗口压缩协程完成。
+func (s *MemoryService) WaitCompression() {
+	s.compressor.Wait()
+}
+
+// Close 停止接受新的异步压缩、排空所有在途压缩协程并将热链中尚未归档的摘要安全刷盘。
+func (s *MemoryService) Close() error {
+	s.compressor.Close()
+	return s.compressor.summaries.Flush(context.Background())
+}
+
+// PurgeExpired 主动清理窗口、群画像缓存与摘要热链中的闲置/超限条目。
+func (s *MemoryService) PurgeExpired(ctx context.Context) {
+	if p, ok := s.memory.(interface{ PurgeExpired() int }); ok {
+		p.PurgeExpired()
+	}
+	s.profiles.PurgeExpired()
+	s.compressor.summaries.PurgeExpired(ctx)
+}
+
+// ProfileCacheLen 返回群画像缓存当前驻留条目数。
+func (s *MemoryService) ProfileCacheLen() int {
+	return s.profiles.Len()
+}
+
+// SummarySessionCount 返回摘要热链当前在内存中驻留的会话数。
+func (s *MemoryService) SummarySessionCount() int {
+	return s.compressor.summaries.SessionCount()
 }

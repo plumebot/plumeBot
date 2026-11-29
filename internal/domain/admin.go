@@ -149,6 +149,12 @@ type GroupProfileInvalidator interface {
 	InvalidateGroupProfile(groupID string)
 }
 
+// GroupConfigInvalidator 是 Admin 对「群配置缓存失效」的最小依赖面（消费侧接口，
+// 定义在 domain 层，P6-003-2 / B-036）。*control.ControlService 实现了该接口；测试可注入假实现断言失效被触发。
+type GroupConfigInvalidator interface {
+	InvalidateGroupConfig(groupID string)
+}
+
 // SessionSummaryReader 是 Admin 对「会话摘要热链只读」的最小依赖面（消费侧接口，
 // 定义在 domain 层）。*memory.MemoryService 实现了该接口（GetSummaries 转发 SummaryStore 内存热链）。
 type SessionSummaryReader interface {

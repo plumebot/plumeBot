@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -12,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"plumebot/internal/domain/entity"
+	"plumebot/internal/infra/sqlite"
+	"plumebot/internal/service/control"
+	"plumebot/internal/service/memory"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
 )
@@ -269,5 +274,101 @@ func TestPingWebServerAndEffectivePort(t *testing.T) {
 		if err := srv.Shutdown(ctx); err != nil {
 			t.Fatalf("startPingWeb Shutdown 失败: %v", err)
 		}
+	}
+}
+
+func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
+	logDir := t.TempDir()
+	logger.Init(logger.Config{Level: "error", Dir: logDir})
+	defer logger.Sync()
+
+	dataDir := t.TempDir()
+	store, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	memSvc := memory.NewMemoryService(memory.NewWindow(), store, nil, memory.BuilderConfig{AgentName: "PlumeBot"})
+
+	port := config.DefaultAdminPort + 200
+	cfg := config.Config{
+		Admin: config.AdminConfig{
+			Enabled:         true,
+			Port:            port,
+			JWTSecret:       "test-secret-key-for-admin-web-wiring",
+			TokenTTLSeconds: 3600,
+			WebDir:          t.TempDir(),
+		},
+	}
+
+	srv := startAdminWeb(
+		cfg,
+		cfg,
+		entity.PlatformOneBot,
+		dataDir,
+		filepath.Join(t.TempDir(), "bot.exe"),
+		store,
+		memSvc,
+		ctrlSvc,
+		nil,
+		nil,
+		nil,
+	)
+	if srv == nil {
+		t.Fatal("startAdminWeb 返回 nil")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	// 1. 注册管理员拿 token。
+	regBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "password123"})
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
+	regReq.Header.Set("Content-Type", "application/json")
+	regW := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(regW, regReq)
+	if regW.Code != http.StatusOK {
+		t.Fatalf("注册失败 status=%d body=%s", regW.Code, regW.Body.String())
+	}
+	var regResp struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(regW.Body.Bytes(), &regResp); err != nil || regResp.Data.Token == "" {
+		t.Fatalf("解析 token 失败: err=%v body=%s", err, regW.Body.String())
+	}
+
+	// 2. 先让 ControlService 缓存 g1=mention。
+	ctx := context.Background()
+	msg := entity.Message{
+		MessageID:   "m1",
+		GroupID:     "g1",
+		UserID:      "u1",
+		MessageType: "group",
+		Parts:       []entity.ContentPart{{Type: entity.PartTypeText, Text: "这是一条足够长的测试群消息"}},
+	}
+	if dec, err := ctrlSvc.ShouldReply(ctx, msg); err != nil || dec.Reply {
+		t.Fatalf("初始应为 mention 拦截, dec=%+v err=%v", dec, err)
+	}
+
+	// 3. 通过管理 HTTP 接口修改 g1 为 auto，验证主装配已注入 GroupConfigInvalidator 且 0ms 生效。
+	putBody, _ := json.Marshal(map[string]any{"mode": "auto", "group_mgmt_enabled": 1})
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/groups/g1/config", bytes.NewReader(putBody))
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("Authorization", "Bearer "+regResp.Data.Token)
+	putW := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(putW, putReq)
+	if putW.Code != http.StatusOK {
+		t.Fatalf("PUT 群配置失败 status=%d body=%s", putW.Code, putW.Body.String())
+	}
+
+	dec, err := ctrlSvc.ShouldReply(ctx, msg)
+	if err != nil || !dec.Reply || dec.Reason != entity.DecisionReasonAutoPass {
+		t.Fatalf("管理端修改配置后应即时失效缓存并切为 auto, dec=%+v err=%v", dec, err)
 	}
 }

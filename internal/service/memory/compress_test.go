@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain/entity"
 )
@@ -157,5 +158,42 @@ func TestCompressFuseFailureEvictsOldest(t *testing.T) {
 	}
 	if len(store.archived) != 1 {
 		t.Errorf("被淘汰的最旧摘要应归档 1 条, 实际 %d", len(store.archived))
+	}
+}
+
+func TestCompressorCooldownCleanup(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store := &fakeStorage{}
+	w := NewWindow(WithWindowClock(func() time.Time { return now }))
+	fillWindow(t, w, "g1", 1, WindowCap)
+
+	sum := &fakeSummarizer{errAt: 1, err: errors.New("temporary error")}
+	c := NewCompressor(w, sum, NewSummaryStore(store), WithCompressorClock(func() time.Time { return now }))
+
+	// 1. Trigger 首次失败 → 记录 g1 冷却。
+	c.Trigger(context.Background(), "g1")
+	c.Wait()
+	if c.CooldownCount() != 1 {
+		t.Fatalf("失败后应记录冷却条目, CooldownCount=%d", c.CooldownCount())
+	}
+
+	// 2. 冷却期内再次 Trigger 被跳过。
+	now = now.Add(CompressCooldown / 2)
+	c.Trigger(context.Background(), "g1")
+	c.Wait()
+	if sum.calls != 1 {
+		t.Fatalf("冷却期内不应重试, calls=%d", sum.calls)
+	}
+
+	// 3. 越过冷却期再 Trigger 成功 → 主动删除 g1 冷却记录；同时预置一条过期冷却 g2 应被顺带清扫。
+	c.mu.Lock()
+	c.lastAttempt["g2"] = now.Add(-CompressCooldown - time.Second)
+	c.mu.Unlock()
+
+	now = now.Add(CompressCooldown)
+	c.Trigger(context.Background(), "g1")
+	c.Wait()
+	if c.CooldownCount() != 0 {
+		t.Fatalf("压缩成功及新触发后应清扫过期冷却记录, CooldownCount=%d", c.CooldownCount())
 	}
 }

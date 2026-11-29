@@ -2,7 +2,9 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain/entity"
 )
@@ -94,5 +96,96 @@ func TestSummaryStoreSeedsFromArchive(t *testing.T) {
 	appended := ss.Append(context.Background(), "g1", "重启后", nil, nil, nil, nil)
 	if appended.Seq != 5 {
 		t.Errorf("重启后 seq 应从 5 续号, 实际 %d", appended.Seq)
+	}
+}
+
+func TestSummaryStoreIdleAndLRUEvictionArchivesAndReloads(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store := &fakeStorage{}
+	ss := NewSummaryStore(
+		store,
+		WithSummaryStoreBounds(10*time.Second, 2),
+		WithSummaryStoreClock(func() time.Time { return now }),
+	)
+	ctx := context.Background()
+
+	ss.Append(ctx, "g1", "g1-s1", nil, nil, nil, nil)
+	ss.Append(ctx, "g1", "g1-s2", nil, nil, nil, nil)
+	if len(store.archived) != 0 {
+		t.Fatalf("正常 Append 不应立即写 DB, archived=%d", len(store.archived))
+	}
+
+	ss.Append(ctx, "g2", "g2-s1", nil, nil, nil, nil)
+	// 访问 g1 使其保持 MRU，此时写入 g3 触发 MaxSessions=2 淘汰最旧的 g2。
+	_ = ss.GetAll(ctx, "g1")
+	ss.Append(ctx, "g3", "g3-s1", nil, nil, nil, nil)
+
+	if ss.SessionCount() != 2 {
+		t.Fatalf("超限淘汰后 SessionCount 应=2, 实际=%d", ss.SessionCount())
+	}
+	if len(store.archived) != 1 || store.archived[0].ChatID != "g2" || store.archived[0].Text != "g2-s1" {
+		t.Fatalf("被 LRU 淘汰的 g2 应提前归档落库, 实际=%+v", store.archived)
+	}
+
+	// 推进时钟超出 IdleTTL，PurgeExpired 应先归档 g1、g3 再移除内存。
+	now = now.Add(15 * time.Second)
+	if purged := ss.PurgeExpired(ctx); purged != 2 {
+		t.Fatalf("PurgeExpired 应淘汰 2 个会话, 实际=%d", purged)
+	}
+	if ss.SessionCount() != 0 {
+		t.Fatalf("全量淘汰后 SessionCount 应=0, 实际=%d", ss.SessionCount())
+	}
+
+	// 再次唤醒 g1：应从归档恢复热链 seq 1,2 并续号为 3。
+	reloaded := ss.GetAll(ctx, "g1")
+	if len(reloaded) != 2 || reloaded[0].Seq != 1 || reloaded[1].Seq != 2 {
+		t.Fatalf("唤醒被淘汰会话应完整恢复归档热链, 实际=%+v", reloaded)
+	}
+	next := ss.Append(ctx, "g1", "g1-s3", nil, nil, nil, nil)
+	if next.Seq != 3 {
+		t.Fatalf("唤醒后 seq 应从 3 单调续号, 实际=%d", next.Seq)
+	}
+}
+
+func TestSummaryStoreEvictAbortsOnArchiveErrorAndRespectsPin(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store := &fakeStorage{}
+	ss := NewSummaryStore(
+		store,
+		WithSummaryStoreBounds(10*time.Second, 10),
+		WithSummaryStoreClock(func() time.Time { return now }),
+	)
+	ctx := context.Background()
+
+	ss.Append(ctx, "g1", "待归档", nil, nil, nil, nil)
+	now = now.Add(15 * time.Second)
+
+	// 1. 归档写库失败 → 中止淘汰，保留在内存中不丢数据。
+	store.mu.Lock()
+	store.saveErr = errors.New("db write error")
+	store.mu.Unlock()
+	if purged := ss.PurgeExpired(ctx); purged != 0 {
+		t.Fatalf("归档失败时不应淘汰会话, purged=%d", purged)
+	}
+	if ss.SessionCount() != 1 {
+		t.Fatalf("归档失败后应保留在内存, SessionCount=%d", ss.SessionCount())
+	}
+
+	// 2. 恢复写库但处于压缩保护 Pin 中 → 跳过淘汰。
+	store.mu.Lock()
+	store.saveErr = nil
+	store.mu.Unlock()
+	ss.Pin("g1")
+	if purged := ss.PurgeExpired(ctx); purged != 0 {
+		t.Fatalf("Pin 保护期间不应淘汰会话, purged=%d", purged)
+	}
+
+	// 3. Unpin 后成功归档并淘汰。
+	ss.Unpin("g1")
+	if purged := ss.PurgeExpired(ctx); purged != 1 {
+		t.Fatalf("Unpin 后应成功归档淘汰, purged=%d", purged)
+	}
+	if len(store.archived) != 1 || store.archived[0].Text != "待归档" {
+		t.Fatalf("淘汰后应已落库归档, archived=%+v", store.archived)
 	}
 }

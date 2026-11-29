@@ -26,6 +26,9 @@ func (s *Service) UpsertGroupConfig(ctx context.Context, by string, cfg entity.G
 	if err := s.store.UpsertGroupConfig(ctx, cfg); err != nil {
 		return nil, err
 	}
+	if s.groupCfgInv != nil {
+		s.groupCfgInv.InvalidateGroupConfig(cfg.GroupID)
+	}
 	s.audit(ctx, by, "group_config", cfg.GroupID)
 	return &cfg, nil
 }
@@ -34,6 +37,9 @@ func (s *Service) UpsertGroupConfig(ctx context.Context, by string, cfg entity.G
 func (s *Service) DeleteGroupConfig(ctx context.Context, by, groupID string) error {
 	if err := s.store.DeleteGroupConfig(ctx, groupID); err != nil {
 		return err
+	}
+	if s.groupCfgInv != nil {
+		s.groupCfgInv.InvalidateGroupConfig(groupID)
 	}
 	s.audit(ctx, by, "group_config", groupID)
 	return nil

@@ -12,6 +12,8 @@ import (
 
 	"plumebot/internal/domain/entity"
 	"plumebot/internal/infra/sqlite"
+	"plumebot/internal/service/control"
+	"plumebot/pkg/config"
 )
 
 // fakeInvalidator 记录 InvalidateGroupProfile 的调用，断言缓存失效触发。
@@ -265,5 +267,106 @@ func TestGetBotStateReadOnly(t *testing.T) {
 	}
 	if _, err := svc.GetBotState(ctx, "g-nope"); !errors.Is(err, entity.ErrNotFound) {
 		t.Fatalf("不存在应 ErrNotFound, 实际: %v", err)
+	}
+}
+
+type fakeGroupConfigInvalidator struct {
+	mu     sync.Mutex
+	called map[string]int
+}
+
+func (f *fakeGroupConfigInvalidator) InvalidateGroupConfig(groupID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.called == nil {
+		f.called = make(map[string]int)
+	}
+	f.called[groupID]++
+}
+
+func (f *fakeGroupConfigInvalidator) got(groupID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.called[groupID]
+}
+
+// TestUpsertDeleteGroupConfigInvalidatesCache 验证管理面改/删 group_config 后即时触发缓存失效，
+// 并与 ControlService 联动验证「改模式 0ms 生效」及「删行后下条消息重新自动建行」语义（B-036）。
+func TestUpsertDeleteGroupConfigInvalidatesCache(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	// 1. 假失效器：写/删成功必触发，校验失败或删不存在群不误触发。
+	inv := &fakeGroupConfigInvalidator{}
+	svcFake := NewService(store, nil, nil, WithGroupConfigInvalidator(inv))
+	ctx := context.Background()
+
+	if _, err := svcFake.UpsertGroupConfig(ctx, "admin", entity.GroupConfig{GroupID: "g-bad", Mode: "invalid"}); !isValidation(err) {
+		t.Fatalf("非法配置应校验失败, err=%v", err)
+	}
+	if inv.got("g-bad") != 0 {
+		t.Fatalf("校验失败不应触发缓存失效, got=%d", inv.got("g-bad"))
+	}
+	if _, err := svcFake.UpsertGroupConfig(ctx, "admin", entity.GroupConfig{GroupID: "g1", Mode: "auto", GroupMgmtEnabled: 1}); err != nil {
+		t.Fatalf("UpsertGroupConfig 失败: %v", err)
+	}
+	if inv.got("g1") != 1 {
+		t.Fatalf("写库成功后应触发 1 次失效, got=%d", inv.got("g1"))
+	}
+	if err := svcFake.DeleteGroupConfig(ctx, "admin", "g-missing"); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("删不存在群应返回 ErrNotFound, err=%v", err)
+	}
+	if inv.got("g-missing") != 0 {
+		t.Fatalf("删除失败不应触发失效, got=%d", inv.got("g-missing"))
+	}
+	if err := svcFake.DeleteGroupConfig(ctx, "admin", "g1"); err != nil {
+		t.Fatalf("DeleteGroupConfig 失败: %v", err)
+	}
+	if inv.got("g1") != 2 {
+		t.Fatalf("删除成功后应再次触发失效, got=%d", inv.got("g1"))
+	}
+
+	// 2. 真实 ControlService 联动：命中缓存 → 管理面切换 mention→auto 0ms 生效 → 删行后重走全局自动建行。
+	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	svcReal := NewService(store, nil, nil, WithGroupConfigInvalidator(ctrlSvc))
+	msg := entity.Message{
+		MessageID:   "m1",
+		GroupID:     "g-live",
+		UserID:      "u1",
+		MessageType: "group",
+		Parts:       []entity.ContentPart{{Type: entity.PartTypeText, Text: "这是一条足够长的测试群消息"}},
+	}
+
+	// 首次触达自动建行 mention 并缓存。
+	dec, err := ctrlSvc.ShouldReply(ctx, msg)
+	if err != nil || dec.Reply {
+		t.Fatalf("首次应按全局 mention 拦截, dec=%+v err=%v", dec, err)
+	}
+
+	// 管理面改写为 auto，不等待 TTL 立即生效。
+	if _, err := svcReal.UpsertGroupConfig(ctx, "admin", entity.GroupConfig{
+		GroupID: "g-live", Mode: "auto", GroupMgmtEnabled: 1,
+	}); err != nil {
+		t.Fatalf("管理面切 auto 失败: %v", err)
+	}
+	dec, err = ctrlSvc.ShouldReply(ctx, msg)
+	if err != nil || !dec.Reply || dec.Reason != entity.DecisionReasonAutoPass {
+		t.Fatalf("UpsertGroupConfig 后应 0ms 生效 auto, dec=%+v err=%v", dec, err)
+	}
+
+	// 管理面删除配置后即时失效；下条群消息重新触发 ErrNotFound 按全局 mention 自动建行。
+	if err := svcReal.DeleteGroupConfig(ctx, "admin", "g-live"); err != nil {
+		t.Fatalf("管理面删配置失败: %v", err)
+	}
+	dec, err = ctrlSvc.ShouldReply(ctx, msg)
+	if err != nil || dec.Reply {
+		t.Fatalf("DeleteGroupConfig 后应恢复全局 mention 并拦截, dec=%+v err=%v", dec, err)
+	}
+	recreated, err := store.GetGroupConfig(ctx, "g-live")
+	if err != nil || recreated.Mode != "mention" {
+		t.Fatalf("删行后下条消息应按全局 mention 自动建行, got=%+v err=%v", recreated, err)
 	}
 }

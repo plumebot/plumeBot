@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain/entity"
 )
@@ -311,5 +312,147 @@ func TestWindowListSessions(t *testing.T) {
 		if keys[i] != want[i] {
 			t.Fatalf("会话键顺序错误, got %v want %v", keys, want)
 		}
+	}
+}
+
+func TestWindowIdleTTLExpiration(t *testing.T) {
+	var clkMu sync.Mutex
+	cur := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	w := NewWindow(
+		WithWindowBounds(10*time.Second, 0),
+		WithWindowClock(func() time.Time {
+			clkMu.Lock()
+			defer clkMu.Unlock()
+			return cur
+		}),
+	)
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		cur = cur.Add(d)
+	}
+
+	ctx := context.Background()
+	_, _ = w.AppendMessage(ctx, groupMsg("g1", "old-1"))
+	_, _ = w.AppendMessage(ctx, groupMsg("g2", "keep-1"))
+
+	advance(5 * time.Second)
+	if got, _ := w.GetWindow(ctx, "g2"); len(got) != 1 {
+		t.Fatalf("g2 未过期前应可读, got=%+v", got)
+	}
+
+	advance(6 * time.Second) // g1 距写入已 11s（过期），g2 距读取仅 6s（存活）
+	keys, _ := w.ListSessions()
+	if len(keys) != 1 || keys[0] != "g2" {
+		t.Fatalf("ListSessions 应仅返回未过期会话 g2, 实际=%v", keys)
+	}
+	if removed := w.PurgeExpired(); removed != 1 {
+		t.Fatalf("PurgeExpired 应淘汰 1 个过期会话, 实际=%d", removed)
+	}
+	if w.SessionCount() != 1 {
+		t.Fatalf("淘汰后 SessionCount 应=1, 实际=%d", w.SessionCount())
+	}
+	if got, _ := w.GetWindow(ctx, "g1"); len(got) != 0 {
+		t.Fatalf("g1 淘汰后应为空窗, 实际=%+v", got)
+	}
+
+	// 再次写入 g1 应重建全新窗口，不包含过期旧消息。
+	_, _ = w.AppendMessage(ctx, groupMsg("g1", "new-1"))
+	got, _ := w.GetWindow(ctx, "g1")
+	if len(got) != 1 || got[0].PlainText() != "new-1" {
+		t.Fatalf("重新写入 g1 不应包含旧消息, 实际=%+v", got)
+	}
+}
+
+func TestWindowMaxSessionsLRU(t *testing.T) {
+	fixed := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	w := NewWindow(
+		WithWindowBounds(0, 3),
+		WithWindowClock(func() time.Time { return fixed }),
+	)
+	ctx := context.Background()
+	_, _ = w.AppendMessage(ctx, groupMsg("g1", "1"))
+	_, _ = w.AppendMessage(ctx, groupMsg("g2", "2"))
+	_, _ = w.AppendMessage(ctx, groupMsg("g3", "3"))
+	// 读一次 g1 提升其活跃序，此时最旧为 g2。
+	_, _ = w.GetWindow(ctx, "g1")
+
+	_, _ = w.AppendMessage(ctx, groupMsg("g4", "4"))
+	if w.SessionCount() != 3 {
+		t.Fatalf("超限淘汰后 SessionCount 应=3, 实际=%d", w.SessionCount())
+	}
+	if g2, _ := w.GetWindow(ctx, "g2"); len(g2) != 0 {
+		t.Fatalf("最久未活跃的 g2 应被 LRU 淘汰, 实际=%+v", g2)
+	}
+	keys, _ := w.ListSessions()
+	want := []string{"g1", "g3", "g4"}
+	if len(keys) != len(want) {
+		t.Fatalf("活跃会话数量不符: got=%v want=%v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("活跃会话不符: got=%v want=%v", keys, want)
+		}
+	}
+}
+
+// TestWindowConcurrentTombstoneEviction 验证高并发读写、回填、裁剪与淘汰同时进行时，
+// 墓碑重试机制保证零竞态且最新写入的消息绝不落入被删孤立切片而丢失。
+func TestWindowConcurrentTombstoneEviction(t *testing.T) {
+	w := NewWindow(WithWindowBounds(25*time.Millisecond, 4))
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				sid := "s" + strconv.Itoa((id+i)%10)
+				msg := groupMsg(sid, "msg")
+				msg.MessageID = strconv.Itoa(id) + "-" + strconv.Itoa(i)
+				if _, err := w.AppendToSession(ctx, sid, msg); err != nil {
+					t.Errorf("AppendToSession 失败: %v", err)
+					return
+				}
+				_, _ = w.GetWindow(ctx, sid)
+				w.BackfillParts(ctx, sid, msg.MessageID, []entity.ContentPart{{Type: entity.PartTypeText, Text: "updated"}})
+				if i%5 == 0 {
+					_, _ = w.RemoveByIDs(ctx, sid, []string{msg.MessageID})
+				}
+			}
+		}(g)
+	}
+	for p := 0; p < 2; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				w.PurgeExpired()
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+
+	w.PurgeExpired()
+	if w.SessionCount() > 4 {
+		t.Fatalf("并发淘汰后 SessionCount 应 <= 4, 实际=%d", w.SessionCount())
+	}
+
+	// 推进/等待超过 IdleTTL 清理全部会话后，再次追加同一会话键必须成功保留，不能写入墓碑孤立切片。
+	time.Sleep(35 * time.Millisecond)
+	w.PurgeExpired()
+	if w.SessionCount() != 0 {
+		t.Fatalf("全部闲置过期后 SessionCount 应=0, 实际=%d", w.SessionCount())
+	}
+	finalMsg := groupMsg("s0", "fresh-after-evict")
+	finalMsg.MessageID = "final-1"
+	if _, err := w.AppendToSession(ctx, "s0", finalMsg); err != nil {
+		t.Fatalf("淘汰后重建写入失败: %v", err)
+	}
+	got, _ := w.GetWindow(ctx, "s0")
+	if len(got) != 1 || got[0].MessageID != "final-1" {
+		t.Fatalf("淘汰后重建写入消息丢失: %+v", got)
 	}
 }

@@ -13,15 +13,50 @@ import (
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
+	"plumebot/pkg/ttlcache"
 )
 
 // 触发模式合法值（service 侧唯一；空/未知在归一化时兜底 mention，B-005）。
 const (
 	ModeMention = "mention"
 	ModeAuto    = "auto"
+
+	// DefaultGroupConfigCacheTTL per-group 配置缓存固定 TTL（B-036：即使高频活跃也有 <=30s 兜底刷新）。
+	DefaultGroupConfigCacheTTL = 30 * time.Second
+	// DefaultGroupConfigCacheMaxEntries per-group 配置缓存最大条目数（B-036）。
+	DefaultGroupConfigCacheMaxEntries = 1024
 )
 
-var _ domain.Control = (*ControlService)(nil)
+var (
+	_ domain.Control                = (*ControlService)(nil)
+	_ domain.GroupConfigInvalidator = (*ControlService)(nil)
+)
+
+// Option 配置 ControlService 的时钟与群配置缓存边界。
+type Option func(*ControlService)
+
+// WithClock 注入时钟函数（用于单测与压测推进时间）。
+func WithClock(nowFn func() time.Time) Option {
+	return func(s *ControlService) {
+		if nowFn != nil {
+			s.now = nowFn
+		}
+	}
+}
+
+// WithGroupConfigCacheBounds 设置 group_config 缓存的固定 TTL 与最大条目数（<= 0 表示不限制对应维度）。
+func WithGroupConfigCacheBounds(ttl time.Duration, maxEntries int) Option {
+	return func(s *ControlService) {
+		s.cfgCacheTTL = ttl
+		s.cfgCacheMax = maxEntries
+	}
+}
+
+// refLock 是带引用计数的会话互斥锁，空闲（refs == 0）即从锁表删除，消除 B-004 内存泄漏。
+type refLock struct {
+	mu   sync.Mutex
+	refs int
+}
 
 // ControlService 负责触发判断：P5-001 模式判定（mention/auto）+ P5-002 状态规则
 // （精力/冷却/连续/时段/短消息，纯规则层不调 LLM，架构 §9.2）。
@@ -30,7 +65,15 @@ type ControlService struct {
 	defaults    ruleConfig     // 全局状态规则参数（cfg.Control.state + 代码默认兜底）
 	store       domain.Storage // 读 per-group group_config（P5-002 起同时读 bot_state 运行态）
 	now         func() time.Time
-	locks       sync.Map // sessionKey → *sync.Mutex：串行化同会话状态读改写（M1，防并发丢更新）
+
+	lockMu sync.Mutex
+	locks  map[string]*refLock // sessionKey → *refLock：按需分配、空闲释放，串行化同会话状态读改写
+
+	cfgCacheTTL   time.Duration
+	cfgCacheMax   int
+	cfgFillMu     sync.Mutex // 仅保护 cfgGen 与缓存写/删顺序，绝不包裹 DB IO
+	cfgGen        uint64
+	groupCfgCache *ttlcache.Cache[string, entity.GroupConfig]
 }
 
 // ruleConfig 是状态规则参数（已合并 per-group 覆盖后的生效值）。
@@ -60,13 +103,61 @@ type groupState struct {
 // NewControlService 创建 ControlService。
 // 模式解析优先级：per-group group_config.mode（非空）→ 全局 cfg.Control.Mode → "mention"。
 // 状态参数解析优先级：per-group group_config 列（非 0/非空）→ 全局 cfg.Control.state → 代码默认。
-func NewControlService(cfg config.ControlConfig, store domain.Storage) *ControlService {
-	return &ControlService{
+func NewControlService(cfg config.ControlConfig, store domain.Storage, opts ...Option) *ControlService {
+	s := &ControlService{
 		defaultMode: cfg.Mode,
 		defaults:    newRuleConfig(cfg.State),
 		store:       store,
 		now:         time.Now,
+		locks:       make(map[string]*refLock),
+		cfgCacheTTL: DefaultGroupConfigCacheTTL,
+		cfgCacheMax: DefaultGroupConfigCacheMaxEntries,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	// 使用闭包动态读取 s.now()，兼容测试中在构造后覆写 svc.now 的既有模式。
+	s.groupCfgCache = ttlcache.New[string, entity.GroupConfig](ttlcache.Options[string, entity.GroupConfig]{
+		MaxEntries: s.cfgCacheMax,
+		TTL:        s.cfgCacheTTL,
+		Now: func() time.Time {
+			if s.now != nil {
+				return s.now()
+			}
+			return time.Now()
+		},
+	})
+	return s
+}
+
+// ActiveLockCount 返回当前锁表中活跃的会话锁数量（全部并发释放后应归零）。
+func (s *ControlService) ActiveLockCount() int {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	return len(s.locks)
+}
+
+// InvalidateGroupConfig 立即失效指定群的配置缓存并递增代数，防止并发在途查询回填旧值（B-036）。
+func (s *ControlService) InvalidateGroupConfig(groupID string) {
+	if groupID == "" {
+		return
+	}
+	s.cfgFillMu.Lock()
+	s.cfgGen++
+	s.groupCfgCache.Delete(groupID)
+	s.cfgFillMu.Unlock()
+}
+
+// GroupConfigCacheLen 返回当前 group_config 缓存条目数。
+func (s *ControlService) GroupConfigCacheLen() int {
+	return s.groupCfgCache.Len()
+}
+
+// PurgeExpiredGroupConfigs 主动清理已过期的 group_config 缓存条目。
+func (s *ControlService) PurgeExpiredGroupConfigs() int {
+	return s.groupCfgCache.PurgeExpired()
 }
 
 // ShouldReply 判断 bot 在当前消息下是否应回复（P5-001 模式 + P5-002 状态规则）。
@@ -120,12 +211,11 @@ func (s *ControlService) shouldReplyAuto(ctx context.Context, msg entity.Message
 
 // OnReplied 在 bot 决定回复后回调，维护运行态（P5-002）：消耗精力、记冷却、连续计数，
 // 连续达上限进入强制休息。被 @/私聊 强制回复同样消耗（规则不拦，但状态照记）。
-// 同一会话的状态「读-改-写」以 per-session 锁串行化（M1），防并发触发丢更新/绕过冷却。
+// 同一会话的状态「读-改-写」以引用计数 per-session 锁串行化，空闲即删。
 func (s *ControlService) OnReplied(ctx context.Context, msg entity.Message) error {
 	key := msg.SessionKey()
-	l := s.lock(key)
-	l.Lock()
-	defer l.Unlock()
+	rl := s.lockSession(key)
+	defer s.unlockSession(key, rl)
 
 	mode, p, err := s.resolveParams(ctx, msg.GroupID)
 	if err != nil {
@@ -166,13 +256,32 @@ func (s *ControlService) OnReplied(ctx context.Context, msg entity.Message) erro
 }
 
 // resolveParams 解析消息应使用的触发模式与生效参数。私聊 GroupID 为空 → 无 per-group，直接落全局。
+// 热路径先查固定短 TTL 有界缓存（B-036）；未命中时回源 DB 并以代数防并发失效脏回填。
 func (s *ControlService) resolveParams(ctx context.Context, groupID string) (string, ruleConfig, error) {
 	if groupID == "" {
 		return s.defaultMode, s.defaults, nil
 	}
+	if cached, ok := s.groupCfgCache.Get(groupID); ok {
+		mode := s.defaultMode
+		if cached.Mode != "" {
+			mode = cached.Mode
+		}
+		return normalizeMode(mode), mergeOverrides(s.defaults, cached), nil
+	}
+
+	s.cfgFillMu.Lock()
+	genBefore := s.cfgGen
+	s.cfgFillMu.Unlock()
+
 	gc, err := s.store.GetGroupConfig(ctx, groupID)
 	switch {
 	case err == nil:
+		s.cfgFillMu.Lock()
+		if s.cfgGen == genBefore {
+			s.groupCfgCache.Set(groupID, *gc)
+		}
+		s.cfgFillMu.Unlock()
+
 		mode := s.defaultMode
 		if gc.Mode != "" {
 			mode = gc.Mode
@@ -180,9 +289,16 @@ func (s *ControlService) resolveParams(ctx context.Context, groupID string) (str
 		return normalizeMode(mode), mergeOverrides(s.defaults, *gc), nil
 	case errors.Is(err, entity.ErrNotFound):
 		// 群首次出现：快照当前全局生效值落一行（方案 A），供管理面编排与后续 per-group 微调。
-		// 建行是管理面副作用，失败不阻断判定——回复链路不应因配置行写入失败而中断，仅告警。
-		if uerr := s.store.UpsertGroupConfig(ctx, s.defaultGroupConfig(groupID)); uerr != nil {
+		// 仅当建行落库成功且期间未发生失效时写缓存；写库失败仅告警不写缓存（保证下条消息可重试建行）。
+		defaultGC := s.defaultGroupConfig(groupID)
+		if uerr := s.store.UpsertGroupConfig(ctx, defaultGC); uerr != nil {
 			logger.Warn("群配置自动建行失败", logger.S("group_id", groupID), logger.Err(uerr))
+		} else {
+			s.cfgFillMu.Lock()
+			if s.cfgGen == genBefore {
+				s.groupCfgCache.Set(groupID, defaultGC)
+			}
+			s.cfgFillMu.Unlock()
 		}
 		return normalizeMode(s.defaultMode), s.defaults, nil
 	default:
@@ -324,10 +440,31 @@ func inQuietHours(p ruleConfig, now time.Time) bool {
 	return cur >= p.quietHoursStart && cur < p.quietHoursEnd
 }
 
-// lock 返回该会话的互斥锁（并发安全，per-session 只增不删，规模 = 会话数，见 B-004）。
-func (s *ControlService) lock(key string) *sync.Mutex {
-	v, _ := s.locks.LoadOrStore(key, &sync.Mutex{})
-	return v.(*sync.Mutex)
+// lockSession 获取并加锁该会话的引用计数互斥锁（不持 lockMu 等待 rl.mu）。
+func (s *ControlService) lockSession(key string) *refLock {
+	s.lockMu.Lock()
+	rl, ok := s.locks[key]
+	if !ok {
+		rl = &refLock{}
+		s.locks[key] = rl
+	}
+	rl.refs++
+	s.lockMu.Unlock()
+
+	rl.mu.Lock()
+	return rl
+}
+
+// unlockSession 释放会话互斥锁并在无并发持有者（refs == 0）时立即从锁表回收。
+func (s *ControlService) unlockSession(key string, rl *refLock) {
+	rl.mu.Unlock()
+
+	s.lockMu.Lock()
+	rl.refs--
+	if rl.refs <= 0 && s.locks[key] == rl {
+		delete(s.locks, key)
+	}
+	s.lockMu.Unlock()
 }
 
 // loadState 读取运行态；不存在（ErrNotFound）→ 零值新状态。

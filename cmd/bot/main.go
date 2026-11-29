@@ -381,7 +381,7 @@ func run() (bool, string) {
 	// ListenAndServe/Serve 放 goroutine，运行错误（非主动关闭）仅告警——web 是辅助服务，不拖垮 bot 核心。
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
+		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
 	} else {
 		web = startPingWeb(cfg.Admin.Port)
 	}
@@ -443,6 +443,7 @@ func startAdminWeb(
 	runtimePlatform, dataDir, exePath string,
 	store domain.Storage,
 	memSvc *memory.MemoryService,
+	groupCfgInv domain.GroupConfigInvalidator,
 	updateSvc domain.UpdateService,
 	reloader domain.AgentRuntimeReloader,
 	availableTools []entity.AvailableTool,
@@ -475,6 +476,7 @@ func startAdminWeb(
 		memSvc,
 		mgr,
 		admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform),
+		admin.WithGroupConfigInvalidator(groupCfgInv),
 		admin.WithRuntimeReloader(reloader),
 		admin.WithAvailableTools(availableTools),
 	)

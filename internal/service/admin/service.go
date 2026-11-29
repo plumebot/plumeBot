@@ -59,6 +59,14 @@ func WithRuntimeReloader(reloader domain.AgentRuntimeReloader) Option {
 	}
 }
 
+// WithGroupConfigInvalidator 注入群配置缓存失效器（P6-003-2 / B-036），
+// 使管理面写/删 group_config 后即时失效 ControlService 内存缓存。
+func WithGroupConfigInvalidator(inv domain.GroupConfigInvalidator) Option {
+	return func(s *Service) {
+		s.groupCfgInv = inv
+	}
+}
+
 // WithAvailableTools 注入已注册的可用 AI 工具清单（用于 /api/v1/llm/settings 展示与工具白名单校验）。
 func WithAvailableTools(tools []entity.AvailableTool) Option {
 	return func(s *Service) {
@@ -75,6 +83,7 @@ func WithAvailableTools(tools []entity.AvailableTool) Option {
 type Service struct {
 	store            domain.Storage
 	mem              domain.GroupProfileInvalidator
+	groupCfgInv      domain.GroupConfigInvalidator
 	win              domain.SessionWindowReader
 	sum              domain.SessionSummaryReader
 	reloader         domain.AgentRuntimeReloader

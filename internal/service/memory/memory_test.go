@@ -3,7 +3,9 @@ package memory
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
@@ -21,23 +23,29 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// fakeStorage 嵌入 domain.Storage 接口，实现 PersistMessage / ProfileCache 用到的几个方法。
+// fakeStorage 嵌入 domain.Storage 接口，实现 PersistMessage / ProfileCache / SummaryStore 用到的几个方法。
 // 其余方法嵌入 nil 接口，调用即 panic（但本测试不会调用）。
 type fakeStorage struct {
 	domain.Storage
+	mu        sync.Mutex
 	saved     []entity.Message
 	groupProf map[string]*entity.GroupProfile
 	groupGets int // 群画像查询次数
 
 	archived []entity.Summary // SaveSummary 落库的归档摘要
+	saveErr  error
 }
 
 func (f *fakeStorage) SaveMessage(_ context.Context, _ string, msg entity.Message) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.saved = append(f.saved, msg)
 	return nil
 }
 
 func (f *fakeStorage) GetGroupProfile(_ context.Context, groupID string) (*entity.GroupProfile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.groupGets++
 	if p, ok := f.groupProf[groupID]; ok {
 		return p, nil
@@ -46,11 +54,24 @@ func (f *fakeStorage) GetGroupProfile(_ context.Context, groupID string) (*entit
 }
 
 func (f *fakeStorage) SaveSummary(_ context.Context, sum entity.Summary) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	for i := range f.archived {
+		if f.archived[i].ChatID == sum.ChatID && f.archived[i].Seq == sum.Seq {
+			f.archived[i] = sum
+			return nil
+		}
+	}
 	f.archived = append(f.archived, sum)
 	return nil
 }
 
 func (f *fakeStorage) ListSummaries(_ context.Context, chatID string, limit int) ([]entity.Summary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []entity.Summary
 	for i := len(f.archived) - 1; i >= 0; i-- {
 		if f.archived[i].ChatID == chatID {
@@ -70,16 +91,37 @@ func (f *fakeStorage) ListSummaries(_ context.Context, chatID string, limit int)
 // fakeSummarizer 返回预设输出的假摘要器；results 耗尽后返回默认 JSON。
 // errAt 指定在第 N 次调用时返回 err；errAt=0 时若设置了 err，则每次调用都返回 err。
 type fakeSummarizer struct {
-	results []string // 依次返回的模型输出
-	calls   int
-	err     error
-	errAt   int // 第 N 次调用时返回 err（0 = 不按次数触发）
+	mu        sync.Mutex
+	results   []string // 依次返回的模型输出
+	calls     int
+	err       error
+	errAt     int           // 第 N 次调用时返回 err（0 = 不按次数触发）
+	startedCh chan struct{} // 非空时在进入 Summarize 时关闭（仅首次）或发信号
+	blockCh   chan struct{} // 非空时阻塞等待其关闭
 }
 
 func (f *fakeSummarizer) Summarize(_ context.Context, _ string, _ string) (string, error) {
+	f.mu.Lock()
 	f.calls++
+	callNo := f.calls
+	startedCh := f.startedCh
+	blockCh := f.blockCh
+	f.mu.Unlock()
+
+	if startedCh != nil {
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+	}
+	if blockCh != nil {
+		<-blockCh
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.errAt > 0 {
-		if f.calls == f.errAt {
+		if callNo == f.errAt {
 			return "", f.err
 		}
 	} else if f.err != nil {
@@ -159,5 +201,75 @@ func TestPersistMessageToSessionExplicitSession(t *testing.T) {
 	}
 	if len(store.saved) != 1 || store.saved[0].MessageID != "self:1" {
 		t.Errorf("SQLite 应持久化 bot 回复: %+v", store.saved)
+	}
+}
+
+// TestMemoryServiceCloseDrainsCompressionAndFlushesSummaries 验证 MemoryService.Close 会阻塞等待在途异步压缩完成，
+// 并将未归档的热链摘要安全刷盘，同时拒绝关闭后的新压缩触发。
+func TestMemoryServiceCloseDrainsCompressionAndFlushesSummaries(t *testing.T) {
+	store := &fakeStorage{}
+	started := make(chan struct{}, 1)
+	block := make(chan struct{})
+	sum := &fakeSummarizer{
+		startedCh: started,
+		blockCh:   block,
+		results:   []string{`{"summary":"排空摘要","keywords":["drain"],"decisions":[]}`},
+	}
+
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	w := NewWindow(WithWindowBounds(time.Hour, 10), WithWindowClock(func() time.Time { return now }))
+	svc := NewMemoryServiceWithOptions(
+		w,
+		store,
+		sum,
+		BuilderConfig{},
+		nil,
+		WithServiceClock(func() time.Time { return now }),
+		WithProfileBounds(time.Hour, 10),
+		WithSummaryBounds(time.Hour, 10),
+	)
+
+	for i := 1; i <= WindowCap; i++ {
+		m := groupMsg("g1", "m")
+		m.MessageID = string(rune('a' + (i % 26))) + "-" + string(rune('0'+(i/26)))
+		if _, err := svc.PersistMessage(context.Background(), m); err != nil {
+			t.Fatalf("持久化失败: %v", err)
+		}
+	}
+
+	svc.Compress(context.Background(), groupMsg("g1", "trigger"))
+	<-started
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- svc.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("在途压缩未完成前 Close 不应提前返回: err=%v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(block)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close 返回失败: %v", err)
+	}
+
+	store.mu.Lock()
+	archivedLen := len(store.archived)
+	store.mu.Unlock()
+	if archivedLen != 1 || store.archived[0].Text != "排空摘要" {
+		t.Fatalf("Close 应等待压缩完成并刷盘摘要, 实际 archived=%+v", store.archived)
+	}
+
+	// 关闭后再触发压缩应被静默忽略，不再调用摘要器。
+	svc.Compress(context.Background(), groupMsg("g1", "after-close"))
+	svc.WaitCompression()
+	sum.mu.Lock()
+	calls := sum.calls
+	sum.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("Close 后不应再触发新压缩, calls=%d", calls)
 	}
 }

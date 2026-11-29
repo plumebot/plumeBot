@@ -22,22 +22,27 @@ var noon = time.Date(2026, 1, 1, 12, 0, 0, 0, time.Local)
 // states 访问带锁（并发测试安全）；upserts 记录自动建行落库的快照供断言。
 type fakeStore struct {
 	domain.Storage
-	mu           sync.Mutex
-	cfgs         map[string]*entity.GroupConfig
-	states       map[string]*entity.BotState
-	upserts      map[string]entity.GroupConfig
-	getErr       error
-	setConfigErr error
-	getStateErr  error
-	setStateErr  error
+	mu             sync.Mutex
+	cfgs           map[string]*entity.GroupConfig
+	states         map[string]*entity.BotState
+	upserts        map[string]entity.GroupConfig
+	getConfigCalls int
+	getErr         error
+	setConfigErr   error
+	getStateErr    error
+	setStateErr    error
 }
 
 func (f *fakeStore) GetGroupConfig(_ context.Context, groupID string) (*entity.GroupConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getConfigCalls++
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
 	if c, ok := f.cfgs[groupID]; ok {
-		return c, nil
+		copied := *c
+		return &copied, nil
 	}
 	return nil, entity.ErrNotFound
 }
@@ -658,5 +663,120 @@ func TestOnRepliedConcurrent(t *testing.T) {
 	}
 	if want := config.DefaultEnergyMax - n*config.DefaultEnergyCost; gs.Energy != want {
 		t.Errorf("并发 %d 次回复后 Energy 应 = %d（无丢更新）, got %d", n, want, gs.Energy)
+	}
+}
+
+// TestControlRefLockReclaimedAfterConcurrentOnReplied 验证引用计数会话互斥锁在并发回复结束后自动回收（B-004）。
+func TestControlRefLockReclaimedAfterConcurrentOnReplied(t *testing.T) {
+	st := &fakeStore{}
+	svc, _ := newTest(config.ControlConfig{Mode: "auto"}, st)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				msg := groupMsg(false)
+				msg.GroupID = "g-" + string(rune('a'+(id+i)%20))
+				if err := svc.OnReplied(context.Background(), msg); err != nil {
+					t.Errorf("并发 OnReplied 失败: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if got := svc.ActiveLockCount(); got != 0 {
+		t.Fatalf("全部并发退出后会话锁表应清空归零, 实际 ActiveLockCount=%d", got)
+	}
+}
+
+// TestControlGroupConfigCacheHitAndFixedTTLExpiry 验证 group_config 短 TTL 缓存：
+// 命中期内零 DB 查询，活跃访问下到达固定 TTL 仍会刷新，自动建行仅成功落库时写入缓存（B-036）。
+func TestControlGroupConfigCacheHitAndFixedTTLExpiry(t *testing.T) {
+	st := &fakeStore{
+		cfgs: map[string]*entity.GroupConfig{
+			"g1": {GroupID: "g1", Mode: "auto"},
+		},
+	}
+	now := noon
+	svc := NewControlService(
+		config.ControlConfig{Mode: "mention"},
+		st,
+		WithClock(func() time.Time { return now }),
+		WithGroupConfigCacheBounds(30*time.Second, 8),
+	)
+	ctx := context.Background()
+
+	// 1. 首次查库并缓存；20s 内连续活跃访问均命中缓存（即使反复 Get 也不续命固定 TTL）。
+	for i := 0; i < 4; i++ {
+		got, err := svc.ShouldReply(ctx, groupMsg(false))
+		if err != nil || !got.Reply {
+			t.Fatalf("第 %d 次 ShouldReply 异常: got=%+v err=%v", i, got, err)
+		}
+		now = now.Add(6 * time.Second)
+	}
+	if st.getConfigCalls != 1 {
+		t.Fatalf("TTL 内连续查询应仅查库 1 次, 实际=%d", st.getConfigCalls)
+	}
+
+	// 2. 越过固定 30s TTL（累计 +24s 再 +7s = +31s），即使刚才一直活跃仍强制过期回源。
+	now = now.Add(7 * time.Second)
+	st.mu.Lock()
+	st.cfgs["g1"].Mode = "mention"
+	st.mu.Unlock()
+	got, err := svc.ShouldReply(ctx, groupMsg(false))
+	if err != nil {
+		t.Fatalf("过期重查失败: %v", err)
+	}
+	if got.Reply {
+		t.Fatalf("固定 TTL 过期重查后应感知最新 mention 模式, got=%+v", got)
+	}
+	if st.getConfigCalls != 2 {
+		t.Fatalf("固定 TTL 过期后应重新查库, 实际=%d", st.getConfigCalls)
+	}
+
+	// 3. ErrNotFound 自动建行：写库失败时不写缓存以便下次重试；写库成功时写入缓存。
+	failStore := &fakeStore{setConfigErr: errors.New("write error")}
+	svcFail := NewControlService(config.ControlConfig{Mode: "auto"}, failStore, WithClock(func() time.Time { return now }))
+	_, _ = svcFail.ShouldReply(ctx, groupMsg(false))
+	_, _ = svcFail.ShouldReply(ctx, groupMsg(false))
+	if failStore.getConfigCalls != 2 {
+		t.Fatalf("自动建行写库失败时不应写缓存（下条消息需重试）, getConfigCalls=%d", failStore.getConfigCalls)
+	}
+
+	okStore := &fakeStore{}
+	svcOK := NewControlService(config.ControlConfig{Mode: "auto"}, okStore, WithClock(func() time.Time { return now }))
+	_, _ = svcOK.ShouldReply(ctx, groupMsg(false))
+	_, _ = svcOK.ShouldReply(ctx, groupMsg(false))
+	if okStore.getConfigCalls != 1 || len(okStore.upserts) != 1 {
+		t.Fatalf("自动建行成功后应写入缓存避免重复建行, gets=%d upserts=%d", okStore.getConfigCalls, len(okStore.upserts))
+	}
+}
+
+func TestControlGroupConfigCacheInvalidation(t *testing.T) {
+	st := &fakeStore{
+		cfgs: map[string]*entity.GroupConfig{
+			"g1": {GroupID: "g1", Mode: "mention"},
+		},
+	}
+	svc, _ := newTest(config.ControlConfig{Mode: "mention"}, st)
+	ctx := context.Background()
+
+	got, err := svc.ShouldReply(ctx, groupMsg(false))
+	if err != nil || got.Reply {
+		t.Fatalf("初始 mention 模式不应触发: got=%+v err=%v", got, err)
+	}
+
+	st.mu.Lock()
+	st.cfgs["g1"].Mode = "auto"
+	st.mu.Unlock()
+	svc.InvalidateGroupConfig("g1")
+
+	got, err = svc.ShouldReply(ctx, groupMsg(false))
+	if err != nil || !got.Reply || got.Reason != entity.DecisionReasonAutoPass {
+		t.Fatalf("InvalidateGroupConfig 后应即时切换为 auto 模式, got=%+v err=%v", got, err)
 	}
 }
