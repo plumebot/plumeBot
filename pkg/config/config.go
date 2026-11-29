@@ -43,6 +43,49 @@ func ModelAPIKeyEnvVar(name string) string {
 	return EnvModelAPIKeyPrefix + strings.ToUpper(name)
 }
 
+// SanitizedModelAPIKeyEnvVar 返回将非 [A-Z0-9_] 字符归一化为下划线后的模型 api_key 环境变量名，
+// 供 POSIX shell 等不支持连字符（-）变量名的环境作兼容读取（name 为空时返回空串）。
+func SanitizedModelAPIKeyEnvVar(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(EnvModelAPIKeyPrefix) + len(upper))
+	sb.WriteString(EnvModelAPIKeyPrefix)
+	for _, r := range upper {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	return sb.String()
+}
+
+// LookupModelAPIKeyEnv 按优先级查找模型条目的 api_key 环境变量覆盖值及实际命中的变量名：
+// 优先精确匹配 ModelAPIKeyEnvVar(name)，未命中再回退兼容 POSIX 的 SanitizedModelAPIKeyEnvVar(name)。
+func LookupModelAPIKeyEnv(name string, lookup func(string) string) (val string, envVar string) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", ""
+	}
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	exact := ModelAPIKeyEnvVar(trimmed)
+	if v := lookup(exact); v != "" {
+		return v, exact
+	}
+	sanitized := SanitizedModelAPIKeyEnvVar(trimmed)
+	if sanitized != "" && sanitized != exact {
+		if v := lookup(sanitized); v != "" {
+			return v, sanitized
+		}
+	}
+	return "", ""
+}
+
 // 默认值常量：供各消费包在字段为空时兜底，避免默认值字符串在多处漂移。
 const (
 	DefaultBotName     = "PlumeBot"
@@ -402,13 +445,10 @@ func cloneConfig(c Config) Config {
 func applyEnvOverrides(cfg *Config, logChanges bool) {
 	for i := range cfg.LLM.Models {
 		m := &cfg.LLM.Models[i]
-		if m.Name == "" {
-			continue
-		}
-		if key := os.Getenv(ModelAPIKeyEnvVar(m.Name)); key != "" {
+		if key, envName := LookupModelAPIKeyEnv(m.Name, os.Getenv); key != "" {
 			m.APIKey = key
 			if logChanges {
-				logger.Info("api_key 已被环境变量覆盖", logger.S("env", ModelAPIKeyEnvVar(m.Name)),
+				logger.Info("api_key 已被环境变量覆盖", logger.S("env", envName),
 					logger.S("model", m.Name))
 			}
 		}

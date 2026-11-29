@@ -17,18 +17,39 @@ import (
 // buildSeedFromRawConfig 从未叠加环境变量的原始 config.yaml 快照构建首启数据库种子，
 // 确保 PLUMEBOT_APIKEY_* 等环境变量覆盖密钥绝不会写入 SQLite。
 func buildSeedFromRawConfig(raw config.Config) entity.LLMAndAgentSeed {
+	reservedNames := make(map[string]struct{}, len(raw.LLM.Models))
+	for _, m := range raw.LLM.Models {
+		if strings.TrimSpace(m.Model) == "" {
+			continue
+		}
+		if name := strings.TrimSpace(m.Name); name != "" {
+			reservedNames[name] = struct{}{}
+		}
+	}
+
 	models := make([]entity.LLMModel, 0, len(raw.LLM.Models))
 	usedNames := make(map[string]struct{}, len(raw.LLM.Models))
-	for i, m := range raw.LLM.Models {
+	autoIdx := 1
+	for _, m := range raw.LLM.Models {
 		modelID := strings.TrimSpace(m.Model)
 		if modelID == "" {
 			continue
 		}
 		name := strings.TrimSpace(m.Name)
 		if name == "" {
-			name = fmt.Sprintf("model_%d", i+1)
-		}
-		if _, dup := usedNames[name]; dup {
+			for {
+				cand := fmt.Sprintf("model_%d", autoIdx)
+				autoIdx++
+				if _, res := reservedNames[cand]; res {
+					continue
+				}
+				if _, used := usedNames[cand]; used {
+					continue
+				}
+				name = cand
+				break
+			}
+		} else if _, dup := usedNames[name]; dup {
 			continue
 		}
 		usedNames[name] = struct{}{}
@@ -121,13 +142,14 @@ func buildSeedFromRawConfig(raw config.Config) entity.LLMAndAgentSeed {
 // seedAndLoadLLMAndAgent 在启动期完成：
 //  1. 首次空表从原始 YAML 无感导入模型池、全局设置与默认 Agent（不覆写既有 persona/agent_platform）；
 //  2. 读取 DB 模型池、全局设置与当前活跃 Agent；
-//  3. 在内存中叠加 PLUMEBOT_APIKEY_* 环境变量并生成生效的运行期配置与独立视觉模型配置。
+//  3. 在内存中叠加 PLUMEBOT_APIKEY_* 环境变量并生成生效的运行期配置与基础模型配置（供摘要器与视觉描述器隔离使用）。
 func seedAndLoadLLMAndAgent(ctx context.Context, store domain.Storage, cfg *config.Config) (*entity.AgentProfile, config.Config, error) {
 	if store == nil || cfg == nil {
 		return nil, config.Config{}, errors.New("存储与配置不能为空")
 	}
 
-	seedRes, err := store.SeedLLMAndAgentIfEmpty(ctx, buildSeedFromRawConfig(cfg.RawWithoutEnv()))
+	raw := cfg.RawWithoutEnv()
+	seedRes, err := store.SeedLLMAndAgentIfEmpty(ctx, buildSeedFromRawConfig(raw))
 	if err != nil {
 		return nil, config.Config{}, fmt.Errorf("导入 LLM 与 Agent 初始配置失败: %w", err)
 	}
@@ -141,6 +163,9 @@ func seedAndLoadLLMAndAgent(ctx context.Context, store domain.Storage, cfg *conf
 	models, err := store.ListLLMModels(ctx)
 	if err != nil {
 		return nil, config.Config{}, fmt.Errorf("读取 DB 模型池失败: %w", err)
+	}
+	if len(models) == 0 {
+		return nil, config.Config{}, errors.New("未配置任何可用 LLM 模型，请在 config.yaml 的 llm.models 中补充模型配置后重新启动")
 	}
 
 	settingsPtr, err := store.GetLLMSettings(ctx)
@@ -174,13 +199,26 @@ func seedAndLoadLLMAndAgent(ctx context.Context, store domain.Storage, cfg *conf
 		return nil, config.Config{}, fmt.Errorf("读取当前活跃 Agent 失败: %w", err)
 	}
 
-	effectiveCfg, visionCfg := applyRuntimeLLMAndAgent(*cfg, models, *settingsPtr, *active, os.Getenv)
+	if seedRes.SeededModels == 0 && !seedRes.SeededSettings && !seedRes.SeededAgent {
+		logger.Info("LLM 与 Agent 配置来自 DB（修改模型与智能体请使用管理端；config.yaml 仅作首启种子）",
+			logger.S("active_agent", active.Name),
+			logger.I("models", len(models)))
+	}
+
+	effectiveCfg, baseModelCfg := applyRuntimeLLMAndAgent(*cfg, models, *settingsPtr, *active, os.Getenv)
+	if chatEntry, ok := effectiveCfg.LLM.ChatEntry(); ok && strings.TrimSpace(chatEntry.APIKey) == "" {
+		if rawChat, rawOK := raw.LLM.ChatEntry(); rawOK && strings.TrimSpace(rawChat.APIKey) != "" {
+			logger.Warn("当前活跃对话模型在 DB 中的 api_key 为空，config.yaml 中的密钥不会覆盖已有 DB 记录（请通过管理端更新或设置环境变量）",
+				logger.S("model", chatEntry.Name),
+				logger.S("env", config.SanitizedModelAPIKeyEnvVar(chatEntry.Name)))
+		}
+	}
 	*cfg = effectiveCfg
-	return active, visionCfg, nil
+	return active, baseModelCfg, nil
 }
 
 // applyRuntimeLLMAndAgent 将 DB 持久化模型池、全局设置与活跃 Agent 组装为运行期 config.Config，
-// 返回主装配配置（含对话模型专属参数覆盖）及视觉模型配置（保留视觉模型自身采样参数，不被对话覆盖污染）。
+// 返回主装配配置（含对话模型专属参数覆盖）及基础模型配置（保留模型池自身采样参数，不被对话覆盖污染，供摘要器与视觉描述器使用）。
 func applyRuntimeLLMAndAgent(
 	base config.Config,
 	models []entity.LLMModel,
@@ -196,10 +234,8 @@ func applyRuntimeLLMAndAgent(
 		out := make([]config.LLMModelConfig, 0, len(models))
 		for _, m := range models {
 			apiKey := m.APIKey
-			if m.Name != "" {
-				if envKey := envLookup(config.ModelAPIKeyEnvVar(m.Name)); envKey != "" {
-					apiKey = envKey
-				}
+			if envKey, _ := config.LookupModelAPIKeyEnv(m.Name, envLookup); envKey != "" {
+				apiKey = envKey
 			}
 			var temp *float64
 			if m.Temperature != nil {
@@ -221,7 +257,7 @@ func applyRuntimeLLMAndAgent(
 
 	effective := base
 	effectiveModels := toConfigModels()
-	visionModels := toConfigModels()
+	baseModels := toConfigModels()
 
 	sim := settings.RecallMinSimilarity
 	timeout := settings.TimeoutSeconds
@@ -259,9 +295,9 @@ func applyRuntimeLLMAndAgent(
 		}
 	}
 
-	visionCfg := effective
-	visionCfg.LLM.Models = visionModels
-	return effective, visionCfg
+	baseModelCfg := effective
+	baseModelCfg.LLM.Models = baseModels
+	return effective, baseModelCfg
 }
 
 func resolveChatModelIndex(models []config.LLMModelConfig, chatModel string) int {

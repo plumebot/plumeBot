@@ -409,6 +409,10 @@ ORDER BY timestamp, id LIMIT ?`
 
 	sqlExistsAgent = `SELECT EXISTS(SELECT 1 FROM agents WHERE name = ?)`
 
+	sqlGetAgentIsActive = `SELECT is_active FROM agents WHERE name = ?`
+
+	sqlListAgentsWithEmptyChatModel = `SELECT name FROM agents WHERE trim(chat_model) = '' ORDER BY name ASC`
+
 	sqlGetActiveAgentName = `SELECT name FROM agents WHERE is_active = 1 LIMIT 1`
 
 	sqlSelectAgentProfileBase = `SELECT

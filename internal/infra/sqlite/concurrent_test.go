@@ -89,3 +89,84 @@ func TestConcurrentReadWriteNoBusy(t *testing.T) {
 		t.Fatalf("出现 %d 次非锁类错误", other)
 	}
 }
+
+// TestConcurrentReadThenWriteTransactions 验证 WAL + _txlock=immediate 下，
+// 含先读后写事务（UpsertLLMModel / UpdateAgent）与高频 SaveMessage 并发执行时不会触发 SQLITE_BUSY_SNAPSHOT。
+func TestConcurrentReadThenWriteTransactions(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if err := st.CreateLLMModel(ctx, entity.LLMModel{Name: "chat", Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAgent(ctx, entity.AgentProfile{
+		Name:      "PlumeBot",
+		IsActive:  true,
+		Platform:  entity.PlatformOneBot,
+		ChatModel: "chat",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const goroutines, rounds = 6, 40
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		busy  int
+		other int
+	)
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if strings.Contains(strings.ToLower(err.Error()), "database is locked") || strings.Contains(strings.ToLower(err.Error()), "sqlite_busy") {
+			busy++
+		} else {
+			other++
+		}
+		mu.Unlock()
+	}
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			for j := 0; j < rounds; j++ {
+				record(st.SaveMessage(ctx, fmt.Sprintf("g%d", n%2), entity.Message{
+					MessageID:   fmt.Sprintf("txm-%d-%d", n, j),
+					GroupID:     fmt.Sprintf("g%d", n%2),
+					UserID:      "u1",
+					Parts:       []entity.ContentPart{{Type: entity.PartTypeText, Text: "hi"}},
+					Timestamp:   int64(j),
+					MessageType: "group",
+				}))
+				record(st.UpsertLLMModel(ctx, entity.LLMModel{
+					Name:  "chat",
+					Model: fmt.Sprintf("m-%d", j%3),
+				}))
+				if _, err := st.UpdateAgent(ctx, entity.AgentProfile{
+					Name:         "PlumeBot",
+					Description:  fmt.Sprintf("desc-%d-%d", n, j),
+					Platform:     entity.PlatformOneBot,
+					ChatModel:    "chat",
+					SystemPrompt: "prompt",
+				}); err != nil {
+					record(err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if busy > 0 {
+		t.Fatalf("出现 %d 次 SQLITE_BUSY/SNAPSHOT 锁冲突", busy)
+	}
+	if other > 0 {
+		t.Fatalf("出现 %d 次非锁类并发错误", other)
+	}
+}

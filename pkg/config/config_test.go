@@ -560,3 +560,38 @@ func TestRawWithoutEnvPreservesFileValues(t *testing.T) {
 		t.Fatalf("再次调用 RawWithoutEnv 仍应返回原始文件值, 实际: %q", again.LLM.Models[0].APIKey)
 	}
 }
+
+// 含连字符等非 [A-Z0-9_] 字符的模型名支持 POSIX 兼容下划线变量名（PLUMEBOT_APIKEY_PRO_CHAT），
+// 且精确变量名（PLUMEBOT_APIKEY_PRO-CHAT）同时存在时优先。
+func TestLookupModelAPIKeyEnvPOSIXFallback(t *testing.T) {
+	if got := SanitizedModelAPIKeyEnvVar("pro-chat.v1"); got != "PLUMEBOT_APIKEY_PRO_CHAT_V1" {
+		t.Fatalf("SanitizedModelAPIKeyEnvVar 不符, got=%q", got)
+	}
+	if got := SanitizedModelAPIKeyEnvVar("  "); got != "" {
+		t.Fatalf("空白模型名应返回空串, got=%q", got)
+	}
+
+	path := writeTempConfig(t,
+		"llm:\n  models:\n    - name: pro-chat\n      api_key: file-key\n      model: deepseek-reasoner\n  chat_model: pro-chat\n")
+
+	t.Setenv("PLUMEBOT_APIKEY_PRO-CHAT", "")
+	t.Setenv("PLUMEBOT_APIKEY_PRO_CHAT", "posix-env-key")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load 失败: %v", err)
+	}
+	if got := cfg.LLM.Models[0].APIKey; got != "posix-env-key" {
+		t.Fatalf("应回退命中 POSIX 兼容变量 PLUMEBOT_APIKEY_PRO_CHAT, 实际 %q", got)
+	}
+
+	// 精确变量名与下划线变量名同时存在时，精确变量名优先。
+	t.Setenv("PLUMEBOT_APIKEY_PRO-CHAT", "exact-env-key")
+	cfgExact, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load 失败: %v", err)
+	}
+	if got := cfgExact.LLM.Models[0].APIKey; got != "exact-env-key" {
+		t.Fatalf("精确变量名应优先于下划线兼容变量, 实际 %q", got)
+	}
+}

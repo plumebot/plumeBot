@@ -966,3 +966,41 @@ func TestSessionEndpoints(t *testing.T) {
 		t.Fatalf("未知会话应 200 空 items/summaries, 实际 %d %v", status, env)
 	}
 }
+
+func TestHandleErrorConflictMessage(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantMsg string
+	}{
+		{
+			name:    "ConflictError 透传具体中文提示",
+			err:     entity.ConflictErrorf("模型 %q 正被引用", "chat"),
+			wantMsg: `模型 "chat" 正被引用`,
+		},
+		{
+			name:    "裸 ErrConflict 兜底通用冲突提示",
+			err:     entity.ErrConflict,
+			wantMsg: "资源冲突，请刷新后重试",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			handleError(c, tc.err)
+
+			if w.Code != http.StatusConflict {
+				t.Fatalf("HTTP 状态码应为 409, 实际 %d", w.Code)
+			}
+			var env map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("解析响应失败: %v", err)
+			}
+			if env["code"] != float64(response.CodeConflict) || env["message"] != tc.wantMsg {
+				t.Fatalf("响应不符: wantMsg=%q got=%v", tc.wantMsg, env)
+			}
+		})
+	}
+}

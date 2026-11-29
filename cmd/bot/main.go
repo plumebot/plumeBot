@@ -105,7 +105,7 @@ func run() (bool, string) {
 		logger.Fatal("初始化平台连接配置失败", logger.Err(err))
 	}
 	// P10-001 LLM 模型池与多 Agent 配置入库：首启从原始 YAML 无感 Seed，再以 DB 活跃 Agent + 模型池装配运行态。
-	activeAgent, visionCfg, err := seedAndLoadLLMAndAgent(ctx, storageInfra, cfg)
+	activeAgent, baseModelCfg, err := seedAndLoadLLMAndAgent(ctx, storageInfra, cfg)
 	if err != nil {
 		logger.Fatal("初始化 LLM 与 Agent 配置失败", logger.Err(err))
 	}
@@ -219,6 +219,7 @@ func run() (bool, string) {
 		defaultPersona = config.DefaultSystemPrompt
 	}
 	cfg.Agent.SystemPrompt = ""
+	baseModelCfg.Agent.SystemPrompt = ""
 
 	agentInfra, err := llmRegistry.NewAgent(ctx, *cfg)
 	if err != nil {
@@ -226,8 +227,8 @@ func run() (bool, string) {
 	}
 	chat, _ := cfg.LLM.ChatEntry() // 已由 NewAgent 校验过非空；兜底空条目避免日志 panic
 	logger.Info("对话 Agent 已构建", logger.S("agent", agentName), logger.S("model", chat.Model))
-	// 窗口压缩摘要器：与对话 Agent 分离（无人设、无工具，单次模型调用）。
-	summarizerInfra, err := ai.NewSummarizer(ctx, *cfg)
+	// 窗口压缩摘要器：与对话 Agent 分离（无人设、无工具，单次模型调用；使用未叠加 Agent 覆盖的基础模型配置）。
+	summarizerInfra, err := ai.NewSummarizer(ctx, baseModelCfg)
 	if err != nil {
 		logger.Fatal("初始化摘要器失败", logger.Err(err))
 	}
@@ -235,16 +236,16 @@ func run() (bool, string) {
 	// 阶段2 图片描述器：vision_model 配置时启用，P6-001 组装经 BuildMessages 惰性调用；
 	// vision_model 为空 → 描述关闭（nil），图片只落 [图片] 占位。
 	var describerInfra domain.MediaDescriber
-	if vision, ok := visionCfg.LLM.VisionEntry(); ok {
-		describerInfra, err = ai.NewMediaDescriber(ctx, visionCfg)
+	if vision, ok := baseModelCfg.LLM.VisionEntry(); ok {
+		describerInfra, err = ai.NewMediaDescriber(ctx, baseModelCfg)
 		if err != nil {
 			logger.Fatal("初始化图片描述器失败", logger.Err(err))
 		}
 		logger.Info("图片描述器已构建", logger.S("model", vision.Model))
-	} else if visionCfg.LLM.VisionModel != "" {
-		// P6-001 审查 BUG-5：vision_model 填了但未命中 models 条目 → 描述静默关闭，显式告警。
+	} else if baseModelCfg.LLM.VisionModel != "" {
+		// P6-001 审查 BUG-5：vision_model 填了但未指向任何 models 条目 → 描述静默关闭，显式告警。
 		logger.Warn("llm.vision_model 已配置但未指向任何 models 条目，图片描述关闭（检查 models 列表的 name）",
-			logger.S("vision_model", visionCfg.LLM.VisionModel))
+			logger.S("vision_model", baseModelCfg.LLM.VisionModel))
 	}
 	// P4-002 插件系统：go-plugin 子进程（stdio）。service/plugin 经注入的工厂拉起插件进程，
 	// 避免 service 直接依赖 SDK；接线来自 plugin-sdk（方案 A：宿主与插件共用独立 SDK module）。

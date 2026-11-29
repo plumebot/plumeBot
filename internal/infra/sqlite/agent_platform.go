@@ -83,8 +83,23 @@ func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, platform strin
 	}
 
 	changed := platform != prevPlatform
+	shouldClear := changed
+	if shouldClear && activePlatform == "" {
+		var agentCount int
+		if err := tx.QueryRowContext(ctx, sqlCountAgents).Scan(&agentCount); err != nil {
+			return entity.AgentPlatformSwitch{}, err
+		}
+		if agentCount > 0 {
+			var isActive int
+			if qErr := tx.QueryRowContext(ctx, sqlGetAgentIsActive, agent).Scan(&isActive); errors.Is(qErr, sql.ErrNoRows) || (qErr == nil && isActive != 1) {
+				shouldClear = false
+			} else if qErr != nil {
+				return entity.AgentPlatformSwitch{}, qErr
+			}
+		}
+	}
 	var cleared int64
-	if changed {
+	if shouldClear {
 		res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
 		if err != nil {
 			return entity.AgentPlatformSwitch{}, err

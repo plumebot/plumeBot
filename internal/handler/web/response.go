@@ -31,9 +31,12 @@ func fail(c *gin.Context, httpStatus, code int, msg string) {
 // handleError 把 service 层错误映射为「HTTP 状态 + 业务码 + 中文消息」。
 func handleError(c *gin.Context, err error) {
 	var ve *entity.ValidationError
+	var ce *entity.ConflictError
 	switch {
 	case errors.Is(err, entity.ErrNotFound):
 		fail(c, http.StatusNotFound, response.CodeNotFound, "目标不存在")
+	case errors.As(err, &ce) && strings.TrimSpace(ce.Error()) != "":
+		fail(c, http.StatusConflict, response.CodeConflict, ce.Error())
 	case errors.Is(err, entity.ErrConflict):
 		fail(c, http.StatusConflict, response.CodeConflict, "资源冲突，请刷新后重试")
 	case errors.As(err, &ve):

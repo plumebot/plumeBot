@@ -369,3 +369,61 @@ func TestSwitchAndActivateAgentPlatformClosesLiveWindow(t *testing.T) {
 		t.Fatalf("常规同平台重启应保留既有计划: %+v", rem)
 	}
 }
+
+func TestSwitchAgentPlatformMultiAgentPreservesActiveSchedules(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if err := s.CreateAgent(ctx, entity.AgentProfile{
+		Name:     "Alpha",
+		IsActive: true,
+		Platform: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateAgent(ctx, entity.AgentProfile{
+		Name:     "Beta",
+		IsActive: false,
+		Platform: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ActivateAgentPlatform(ctx, "Alpha", entity.PlatformOneBot); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertPluginSchedule(ctx, entity.PluginSchedule{
+		Plugin: "remind", ID: "alpha-job", FireAt: 3000, GroupID: "123456", UserID: "10001", CreatedAt: 1000,
+	}, 10, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// 修改非活跃 Agent Beta 的平台：不应清理当前活跃 Alpha 的定时计划。
+	swInactive, err := s.SwitchAgentPlatform(ctx, "Beta", entity.PlatformQQBot)
+	if err != nil {
+		t.Fatalf("SwitchAgentPlatform(Beta) 失败: %v", err)
+	}
+	if !swInactive.Changed || swInactive.ClearedSchedules != 0 || swInactive.Binding.Platform != entity.PlatformQQBot {
+		t.Fatalf("切换非活跃 Agent 平台不应清理定时计划, 实际 %+v", swInactive)
+	}
+	rem, err := s.ListPluginSchedules(ctx)
+	if err != nil || len(rem) != 1 || rem[0].ID != "alpha-job" {
+		t.Fatalf("活跃 Agent 定时计划应完好保留, 实际 %+v err=%v", rem, err)
+	}
+
+	// 修改活跃 Agent Alpha 的平台：应清理 1 条定时计划。
+	swActive, err := s.SwitchAgentPlatform(ctx, "Alpha", entity.PlatformQQBot)
+	if err != nil {
+		t.Fatalf("SwitchAgentPlatform(Alpha) 失败: %v", err)
+	}
+	if !swActive.Changed || swActive.ClearedSchedules != 1 {
+		t.Fatalf("切换活跃 Agent 平台应清理 1 条计划, 实际 %+v", swActive)
+	}
+	rem, _ = s.ListPluginSchedules(ctx)
+	if len(rem) != 0 {
+		t.Fatalf("活跃 Agent 跨平台后计划应清空, 实际 %+v", rem)
+	}
+}

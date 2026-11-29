@@ -73,6 +73,9 @@ func (s *Storage) CreateLLMModel(ctx context.Context, model entity.LLMModel) err
 		norm.Name, norm.Provider, norm.BaseURL, norm.APIKey, norm.Model,
 		nullFloat64(norm.Temperature), norm.MaxTokens, norm.UpdatedAt,
 	); err != nil {
+		if isUniqueConstraint(err) {
+			return entity.ConflictErrorf("模型 %q 已存在", norm.Name)
+		}
 		return err
 	}
 	return tx.Commit()
@@ -170,6 +173,28 @@ func collectModelReferences(ctx context.Context, tx *sql.Tx, modelName string) (
 		refs = append(refs, "全局向量模型(embedding_model)")
 	} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return nil, qErr
+	}
+
+	var totalModels int
+	if err := tx.QueryRowContext(ctx, sqlCountLLMModels).Scan(&totalModels); err != nil {
+		return nil, err
+	}
+	if totalModels <= 1 {
+		emptyRows, err := tx.QueryContext(ctx, sqlListAgentsWithEmptyChatModel)
+		if err != nil {
+			return nil, err
+		}
+		defer emptyRows.Close()
+		for emptyRows.Next() {
+			var agentName string
+			if err := emptyRows.Scan(&agentName); err != nil {
+				return nil, err
+			}
+			refs = append(refs, fmt.Sprintf("Agent %s(默认首条对话模型兜底)", agentName))
+		}
+		if err := emptyRows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return refs, nil
 }
@@ -286,6 +311,9 @@ func (s *Storage) CreateAgent(ctx context.Context, profile entity.AgentProfile) 
 		norm.Prompt.FactsPerMember, norm.Prompt.JargonCap, norm.Prompt.DescribeRecentRounds, norm.Prompt.DescribePerTurnCap,
 		createdAt, updatedAt,
 	); err != nil {
+		if isUniqueConstraint(err) {
+			return entity.ConflictErrorf("Agent %q 已存在或活跃状态冲突", norm.Name)
+		}
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, sqlUpsertPersona, norm.Name, norm.DisplayName, norm.SystemPrompt); err != nil {
@@ -369,7 +397,7 @@ func (s *Storage) UpdateAgent(ctx context.Context, profile entity.AgentProfile) 
 func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentActivateResult, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return entity.AgentActivateResult{}, errors.New("sqlite: agent 名称不能为空")
+		return entity.AgentActivateResult{}, entity.ErrNotFound
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -499,15 +527,22 @@ func (s *Storage) SeedLLMAndAgentIfEmpty(ctx context.Context, seed entity.LLMAnd
 	if err := tx.QueryRowContext(ctx, sqlCountLLMModels).Scan(&modelCount); err != nil {
 		return entity.LLMAndAgentSeedResult{}, err
 	}
+	validModels := make([]entity.LLMModel, 0, len(seed.Models))
+	for _, m := range seed.Models {
+		norm, err := normalizeLLMModel(m)
+		if err != nil {
+			continue
+		}
+		if m.UpdatedAt <= 0 {
+			norm.UpdatedAt = now
+		}
+		validModels = append(validModels, norm)
+	}
+	if modelCount == 0 && len(validModels) == 0 {
+		return entity.LLMAndAgentSeedResult{}, nil
+	}
 	if modelCount == 0 {
-		for _, m := range seed.Models {
-			norm, err := normalizeLLMModel(m)
-			if err != nil {
-				continue
-			}
-			if m.UpdatedAt <= 0 {
-				norm.UpdatedAt = now
-			}
+		for _, norm := range validModels {
 			if _, err := tx.ExecContext(ctx, sqlInsertLLMModel,
 				norm.Name, norm.Provider, norm.BaseURL, norm.APIKey, norm.Model,
 				nullFloat64(norm.Temperature), norm.MaxTokens, norm.UpdatedAt,

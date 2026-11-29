@@ -171,6 +171,11 @@ func (s *Service) SetAgentPlatform(ctx context.Context, by, agent, platform stri
 	s.audit(ctx, by, "agent_platform", agent)
 
 	restartRequired := sw.Changed || sw.Binding.ActivePlatform != sw.Binding.Platform
+	if sw.Binding.ActivePlatform == "" {
+		if activeAg, actErr := s.store.GetActiveAgent(ctx); actErr == nil && activeAg.Name != agent {
+			restartRequired = false
+		}
+	}
 	return &entity.AgentPlatformSetResult{
 		Binding:          sw.Binding,
 		ClearedSchedules: sw.ClearedSchedules,

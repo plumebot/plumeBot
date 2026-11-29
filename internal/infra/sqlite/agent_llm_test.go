@@ -238,6 +238,28 @@ func TestLLMModelsAndSettingsCRUDAndRefGuard(t *testing.T) {
 	if err := s.DeleteLLMModel(ctx, "embed"); err != nil {
 		t.Fatalf("解除引用后删除 embed 失败: %v", err)
 	}
+
+	// 空 chat_model 兜底引用保护：当存在 chat_model="" 的 Agent 时，剩多于 1 个模型可删，剩最后 1 个模型禁删。
+	if _, err := s.UpdateAgent(ctx, entity.AgentProfile{
+		Name:        "PlumeBot",
+		ChatModel:   "",
+		VisionModel: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateAgent(ctx, entity.AgentProfile{
+		Name:      "FallbackChatAgent",
+		ChatModel: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteLLMModel(ctx, "vision"); err != nil {
+		t.Fatalf("存在其他模型且无显式引用时删除 vision 应成功, 实际: %v", err)
+	}
+	err = s.DeleteLLMModel(ctx, "chat")
+	if !errors.Is(err, entity.ErrConflict) || !strings.Contains(err.Error(), "默认首条对话模型兜底") {
+		t.Fatalf("剩最后 1 个模型且存在空 chat_model Agent 时应禁删, 实际: %v", err)
+	}
 }
 
 func TestAgentsLeftJoinAndSingleTxLifecycle(t *testing.T) {
@@ -478,5 +500,72 @@ func TestSeedLLMAndAgentPreservesExistingPersonaAndPlatform(t *testing.T) {
 	}
 	if res2.SeededModels != 0 || res2.SeededSettings || res2.SeededAgent {
 		t.Fatalf("非空表二次 Seed 应全部跳过, 实际: %+v", res2)
+	}
+}
+
+func TestSeedLLMAndAgentSkipsEmptyModelsAndActivateEmptyName(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	// 1. ActivateAgent 空名称应返回 ErrNotFound（与其他接口哨兵对齐）。
+	for _, blank := range []string{"", "   "} {
+		if _, err := s.ActivateAgent(ctx, blank); !errors.Is(err, entity.ErrNotFound) {
+			t.Fatalf("ActivateAgent(%q) 应返回 ErrNotFound, 实际 %v", blank, err)
+		}
+	}
+
+	// 2. 空库 + 空 Models 时，Seed 不应提前写入半成品 settings/agents/persona/agent_platform。
+	resEmpty, err := s.SeedLLMAndAgentIfEmpty(ctx, entity.LLMAndAgentSeed{
+		Models:   nil,
+		Settings: entity.LLMSettings{TimeoutSeconds: 60, RecallMinSimilarity: 0.45},
+		Agent: entity.AgentProfile{
+			Name:         "CustomAgent",
+			SystemPrompt: "自定义人设",
+			Platform:     entity.PlatformQQBot,
+		},
+	})
+	if err != nil {
+		t.Fatalf("空模型 Seed 不应返回错误: %v", err)
+	}
+	if resEmpty.SeededModels != 0 || resEmpty.SeededSettings || resEmpty.SeededAgent {
+		t.Fatalf("空模型 Seed 统计应全零, 实际: %+v", resEmpty)
+	}
+	if _, err := s.GetLLMSettings(ctx); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("空模型 Seed 后 llm_settings 应仍为空, 实际 %v", err)
+	}
+	if list, err := s.ListAgents(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("空模型 Seed 后 agents 应仍为空, 实际 %+v err=%v", list, err)
+	}
+	if _, err := s.GetPersonaByAgent(ctx, "CustomAgent"); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("空模型 Seed 后 persona 应仍为空, 实际 %v", err)
+	}
+	if _, err := s.GetAgentPlatform(ctx, "CustomAgent"); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("空模型 Seed 后 agent_platform 应仍为空, 实际 %v", err)
+	}
+
+	// 3. 补齐有效模型后再次 Seed，应完整导入全套配置。
+	resFull, err := s.SeedLLMAndAgentIfEmpty(ctx, entity.LLMAndAgentSeed{
+		Models:   []entity.LLMModel{{Name: "chat", Model: "deepseek-chat"}},
+		Settings: entity.LLMSettings{TimeoutSeconds: 90, RecallMinSimilarity: 0.55},
+		Agent: entity.AgentProfile{
+			Name:         "CustomAgent",
+			SystemPrompt: "自定义人设",
+			Platform:     entity.PlatformQQBot,
+			ChatModel:    "chat",
+		},
+	})
+	if err != nil {
+		t.Fatalf("补全模型后 Seed 失败: %v", err)
+	}
+	if resFull.SeededModels != 1 || !resFull.SeededSettings || !resFull.SeededAgent {
+		t.Fatalf("补全模型后 Seed 统计不符: %+v", resFull)
+	}
+	got, err := s.GetActiveAgent(ctx)
+	if err != nil || got.Name != "CustomAgent" || got.SystemPrompt != "自定义人设" || got.Platform != entity.PlatformQQBot {
+		t.Fatalf("补全模型后活跃 Agent 不符: %+v err=%v", got, err)
 	}
 }

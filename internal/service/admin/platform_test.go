@@ -245,3 +245,64 @@ func TestAgentPlatformsService(t *testing.T) {
 		t.Fatalf("ListAgentPlatforms 聚合结果不符: %+v", list)
 	}
 }
+
+func TestSetAgentPlatformMultiAgentIsolation(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:     "Alpha",
+		IsActive: true,
+		Platform: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:     "Beta",
+		IsActive: false,
+		Platform: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ActivateAgentPlatform(ctx, "Alpha", entity.PlatformOneBot); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPluginSchedule(ctx, entity.PluginSchedule{
+		Plugin: "remind", ID: "alpha-keep", FireAt: 3500, GroupID: "123456", UserID: "10001", CreatedAt: 1000,
+	}, 10, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(
+		store,
+		nil,
+		jwt.NewManager("test-secret", time.Hour),
+		WithEnvLookup(func(string) string { return "" }),
+	)
+
+	// 改非活跃 Beta 的绑定平台：ClearedSchedules == 0 且 RestartRequired == false。
+	betaRes, err := svc.SetAgentPlatform(ctx, "admin", "Beta", entity.PlatformQQBot)
+	if err != nil {
+		t.Fatalf("SetAgentPlatform(Beta) 失败: %v", err)
+	}
+	if betaRes.ClearedSchedules != 0 || betaRes.RestartRequired {
+		t.Fatalf("修改非活跃 Agent 平台不应清计划或标重启, 实际 %+v", betaRes)
+	}
+	rem, _ := store.ListPluginSchedules(ctx)
+	if len(rem) != 1 || rem[0].ID != "alpha-keep" {
+		t.Fatalf("Alpha 的定时计划应完好保留, 实际 %+v", rem)
+	}
+
+	// 改活跃 Alpha 的绑定平台：ClearedSchedules == 1 且 RestartRequired == true。
+	alphaRes, err := svc.SetAgentPlatform(ctx, "admin", "Alpha", entity.PlatformQQBot)
+	if err != nil {
+		t.Fatalf("SetAgentPlatform(Alpha) 失败: %v", err)
+	}
+	if alphaRes.ClearedSchedules != 1 || !alphaRes.RestartRequired {
+		t.Fatalf("修改活跃 Agent 平台应清计划并标重启, 实际 %+v", alphaRes)
+	}
+}
