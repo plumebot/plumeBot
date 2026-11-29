@@ -289,15 +289,12 @@ func TestValidateAndCheckFile(t *testing.T) {
 		mutate func(*Config)
 	}{
 		{"nil配置", func(c *Config) {}},
-		{"无models", func(c *Config) { c.LLM.Models = nil }},
 		{"chat_model未命中", func(c *Config) { c.LLM.ChatModel = "missing" }},
 		{"model为空", func(c *Config) { c.LLM.Models[0].Model = "  " }},
 		{"非法ws_url协议", func(c *Config) { c.Onebot.WsURL = "http://127.0.0.1:3001" }},
 		{"非法ws_url无host", func(c *Config) { c.Onebot.WsURL = "ws://" }},
 		{"非法bot.platform枚举", func(c *Config) { c.Bot.Platform = "wechat" }},
 		{"非法bot.platform纯空白", func(c *Config) { c.Bot.Platform = "   " }},
-		{"qqbot缺少app_id", func(c *Config) { c.Bot.Platform = "qqbot"; c.QQBot.ClientSecret = "sec" }},
-		{"qqbot缺少client_secret", func(c *Config) { c.Bot.Platform = "qqbot"; c.QQBot.AppID = "1020" }},
 		{"非法log.level", func(c *Config) { c.Log.Level = "trace" }},
 		{"非法control.mode", func(c *Config) { c.Control.Mode = "always" }},
 		{"非法quiet_hours_start", func(c *Config) { c.Control.State.QuietHoursStart = "25:00" }},
@@ -338,32 +335,21 @@ func TestValidateAndCheckFile(t *testing.T) {
 		}
 	})
 
-	t.Run("两阶段Validate允许onebot留空qqbot但qqbot必填密钥", func(t *testing.T) {
-		cfgOneBot := baseValid()
-		cfgOneBot.Bot.Platform = "onebot"
-		if err := Validate(cfgOneBot); err != nil {
-			t.Fatalf("onebot 模式应允许 qqbot 段留空: %v", err)
+	t.Run("纯DB托管模式允许models与qqbot静态凭证留空_但有models时仍强校验", func(t *testing.T) {
+		cfgNoModels := &Config{
+			Bot: BotConfig{Platform: "qqbot"},
+		}
+		if err := Validate(cfgNoModels); err != nil {
+			t.Fatalf("纯 DB 托管模式下空 models 与无 YAML qqbot 凭证应通过静态 Validate: %v", err)
 		}
 
-		cfgQQBot := baseValid()
-		cfgQQBot.Bot.Platform = "qqbot"
-		cfgQQBot.QQBot = QQBotConfig{AppID: "102030", ClientSecret: "sec-xyz", Sandbox: true}
-		if err := Validate(cfgQQBot); err != nil {
-			t.Fatalf("填齐凭证的 qqbot 模式应通过 Validate: %v", err)
-		}
-
-		// CheckFile 支持经环境变量注入 qqbot 凭证通过校验
-		qqYAML := "bot:\n  platform: qqbot\nllm:\n  models:\n    - name: chat\n      model: deepseek-chat\n  chat_model: chat\n"
+		// 即使 YAML 中 bot.platform=qqbot 且未写凭证（凭证存于 DB platform_configs 或 env），CheckFile 也应放行。
+		qqYAML := "bot:\n  platform: qqbot\n"
 		qqPath := writeTempConfig(t, qqYAML)
 		t.Setenv(EnvQQBotAppID, "")
 		t.Setenv(EnvQQBotSecret, "")
-		if err := CheckFile(qqPath); err == nil {
-			t.Fatal("bot.platform=qqbot 且无凭证时 CheckFile 应报错")
-		}
-		t.Setenv(EnvQQBotAppID, "env-id")
-		t.Setenv(EnvQQBotSecret, "env-sec")
 		if err := CheckFile(qqPath); err != nil {
-			t.Fatalf("环境变量提供凭证后 CheckFile 应通过: %v", err)
+			t.Fatalf("纯 DB 托管 qqbot 配置应通过 CheckFile: %v", err)
 		}
 	})
 
@@ -376,8 +362,8 @@ func TestValidateAndCheckFile(t *testing.T) {
 		// 模拟新版本在 requiredKeys 新增必填字段时，仅在内存补全即可通过预检，且磁盘文件零改动。
 		minimalOld := "bot:\n  name: OldBot\n"
 		oldPath := writeTempConfig(t, minimalOld)
-		if err := CheckFile(oldPath); err == nil {
-			t.Fatal("缺少 llm.models 且未列入 requiredKeys 时 CheckFile 应报错")
+		if err := CheckFile(oldPath); err != nil {
+			t.Fatalf("纯 DB 托管下最小旧配置应通过 CheckFile: %v", err)
 		}
 		if err := checkConfigWithRequiredKeys(oldPath, [][]string{
 			{"llm", "models"},

@@ -131,15 +131,16 @@ func checkConfigReadOnly(path string) error {
 	return config.CheckFile(path)
 }
 
-// runBindPlatformCLI 读取配置文件中的 agent.name（文件不存在或为空时兜底 DefaultAgentName），
-// 打开主库执行平台绑定切换并输出提示。
+// runBindPlatformCLI 优先从主库读取当前活跃 Agent（agents WHERE is_active = 1）；
+// 若尚无 DB 记录（全新库或未迁库），回退读取配置文件中的 agent.name（文件不存在或为空时兜底 DefaultAgentName），
+// 执行平台绑定切换并输出提示。
 func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Writer) error {
 	target := strings.TrimSpace(targetPlatform)
 	if !isSupportedPlatform(target) {
 		return fmt.Errorf("不支持的平台 %q（仅允许 %s）", targetPlatform, strings.Join(supportedPlatforms, " 或 "))
 	}
 
-	agentName, cfgBotPlatform, err := readBindConfigContext(configPath)
+	cfgAgentName, cfgBotPlatform, err := readBindConfigContext(configPath)
 	if err != nil {
 		return err
 	}
@@ -150,7 +151,17 @@ func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Wr
 	}
 	defer store.Close()
 
-	res, err := switchAgentPlatform(context.Background(), store, agentName, target)
+	ctx := context.Background()
+	agentName := cfgAgentName
+	if active, err := store.GetActiveAgent(ctx); err == nil {
+		if trimmed := strings.TrimSpace(active.Name); trimmed != "" {
+			agentName = trimmed
+		}
+	} else if !errors.Is(err, entity.ErrNotFound) {
+		return fmt.Errorf("查询当前活跃 Agent 失败: %w", err)
+	}
+
+	res, err := switchAgentPlatform(ctx, store, agentName, target)
 	if err != nil {
 		return err
 	}

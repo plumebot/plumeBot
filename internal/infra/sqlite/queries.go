@@ -345,4 +345,104 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlSeedPlatformConfig = `INSERT OR IGNORE INTO platform_configs (platform, config_json, updated_at) VALUES (?, ?, ?)`
 
 	sqlListPlatformConfigs = `SELECT platform, config_json, updated_at FROM platform_configs ORDER BY platform`
+
+	// ── agent_platform 跨 Agent 运行平台辅助 ──
+
+	sqlGetAnyActivePlatform = `SELECT active_platform FROM agent_platform WHERE active_platform <> '' ORDER BY updated_at DESC, agent ASC LIMIT 1`
+
+	sqlClearOtherActivePlatforms = `UPDATE agent_platform SET active_platform = '' WHERE agent <> ? AND active_platform <> ''`
+
+	sqlDeleteAgentPlatformByAgent = `DELETE FROM agent_platform WHERE agent = ?`
+
+	sqlSeedAgentPlatformIfNotExists = `INSERT OR IGNORE INTO agent_platform (agent, platform, active_platform, updated_at) VALUES (?, ?, '', ?)`
+
+	// ── persona 辅助（P10-001）──
+
+	sqlDeletePersonaByAgent = `DELETE FROM persona WHERE agent = ?`
+
+	sqlSeedPersonaIfNotExists = `INSERT OR IGNORE INTO persona (agent, name, system_prompt) VALUES (?, ?, ?)`
+
+	// ── llm_models（P10-001）──
+
+	sqlCountLLMModels = `SELECT COUNT(*) FROM llm_models`
+
+	sqlExistsLLMModel = `SELECT EXISTS(SELECT 1 FROM llm_models WHERE name = ?)`
+
+	sqlGetLLMModel = `SELECT name, provider, base_url, api_key, model, temperature, max_tokens, updated_at FROM llm_models WHERE name = ?`
+
+	sqlListLLMModels = `SELECT name, provider, base_url, api_key, model, temperature, max_tokens, updated_at FROM llm_models ORDER BY name ASC`
+
+	sqlInsertLLMModel = `INSERT INTO llm_models (name, provider, base_url, api_key, model, temperature, max_tokens, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+
+	sqlUpsertLLMModel = `INSERT INTO llm_models (name, provider, base_url, api_key, model, temperature, max_tokens, updated_at)
+	 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	 ON CONFLICT(name) DO UPDATE SET
+	 provider=excluded.provider,
+	 base_url=excluded.base_url,
+	 api_key=excluded.api_key,
+	 model=excluded.model,
+	 temperature=excluded.temperature,
+	 max_tokens=excluded.max_tokens,
+	 updated_at=excluded.updated_at`
+
+	sqlDeleteLLMModel = `DELETE FROM llm_models WHERE name = ?`
+
+	sqlListAgentsReferencingModel = `SELECT name, chat_model, vision_model FROM agents WHERE chat_model = ? OR vision_model = ? ORDER BY name ASC`
+
+	// ── llm_settings（P10-001）──
+
+	sqlCountLLMSettings = `SELECT COUNT(*) FROM llm_settings WHERE id = 1`
+
+	sqlGetLLMSettings = `SELECT timeout_seconds, embedding_model, recall_min_similarity, updated_at FROM llm_settings WHERE id = 1`
+
+	sqlUpsertLLMSettings = `INSERT INTO llm_settings (id, timeout_seconds, embedding_model, recall_min_similarity, updated_at)
+	 VALUES (1, ?, ?, ?, ?)
+	 ON CONFLICT(id) DO UPDATE SET
+	 timeout_seconds=excluded.timeout_seconds,
+	 embedding_model=excluded.embedding_model,
+	 recall_min_similarity=excluded.recall_min_similarity,
+	 updated_at=excluded.updated_at`
+
+	// ── agents（P10-001，单条 LEFT JOIN 聚合查询 + 单事务 CRUD）──
+
+	sqlCountAgents = `SELECT COUNT(*) FROM agents`
+
+	sqlExistsAgent = `SELECT EXISTS(SELECT 1 FROM agents WHERE name = ?)`
+
+	sqlGetActiveAgentName = `SELECT name FROM agents WHERE is_active = 1 LIMIT 1`
+
+	sqlSelectAgentProfileBase = `SELECT
+	 a.name, a.description, a.is_active,
+	 a.chat_model, a.vision_model, a.temperature, a.max_tokens, a.tools_enabled,
+	 a.facts_per_member, a.jargon_cap, a.describe_recent_rounds, a.describe_per_turn_cap,
+	 a.created_at, a.updated_at,
+	 COALESCE(NULLIF(trim(p.name), ''), a.name) AS display_name,
+	 COALESCE(p.system_prompt, '') AS system_prompt,
+	 COALESCE(NULLIF(trim(ap.platform), ''), 'onebot') AS platform,
+	 COALESCE(ap.active_platform, '') AS active_platform
+	 FROM agents a
+	 LEFT JOIN persona p ON p.agent = a.name
+	 LEFT JOIN agent_platform ap ON ap.agent = a.name`
+
+	sqlGetAgentProfile = sqlSelectAgentProfileBase + ` WHERE a.name = ?`
+
+	sqlGetActiveAgentProfile = sqlSelectAgentProfileBase + ` WHERE a.is_active = 1 LIMIT 1`
+
+	sqlListAgentProfiles = sqlSelectAgentProfileBase + ` ORDER BY a.is_active DESC, a.created_at ASC, a.name ASC`
+
+	sqlInsertAgent = `INSERT INTO agents (
+	 name, description, is_active, chat_model, vision_model, temperature, max_tokens, tools_enabled,
+	 facts_per_member, jargon_cap, describe_recent_rounds, describe_per_turn_cap, created_at, updated_at
+	 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+	sqlUpdateAgent = `UPDATE agents SET
+	 description=?, chat_model=?, vision_model=?, temperature=?, max_tokens=?, tools_enabled=?,
+	 facts_per_member=?, jargon_cap=?, describe_recent_rounds=?, describe_per_turn_cap=?, updated_at=?
+	 WHERE name=?`
+
+	sqlDeactivateAllAgents = `UPDATE agents SET is_active = 0 WHERE is_active = 1`
+
+	sqlActivateAgentByName = `UPDATE agents SET is_active = 1, updated_at = ? WHERE name = ?`
+
+	sqlDeleteAgent = `DELETE FROM agents WHERE name = ?`
 )

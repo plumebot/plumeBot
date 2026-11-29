@@ -19,26 +19,18 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("配置不能为空")
 	}
 
-	chat, ok := cfg.LLM.ChatEntry()
-	if !ok {
-		if len(cfg.LLM.Models) == 0 {
-			return fmt.Errorf("llm.models 不能为空")
+	if len(cfg.LLM.Models) > 0 {
+		chat, ok := cfg.LLM.ChatEntry()
+		if !ok {
+			return fmt.Errorf("llm.chat_model(%q) 未命中任何模型条目", cfg.LLM.ChatModel)
 		}
-		return fmt.Errorf("llm.chat_model(%q) 未命中任何模型条目", cfg.LLM.ChatModel)
-	}
-	if strings.TrimSpace(chat.Model) == "" {
-		return fmt.Errorf("对话模型条目 %q 的 model 字段不能为空", chat.Name)
+		if strings.TrimSpace(chat.Model) == "" {
+			return fmt.Errorf("对话模型条目 %q 的 model 字段不能为空", chat.Name)
+		}
 	}
 
 	switch cfg.Bot.Platform {
-	case "", "onebot":
-	case "qqbot":
-		if strings.TrimSpace(cfg.QQBot.AppID) == "" {
-			return fmt.Errorf("bot.platform 为 qqbot 时 qqbot.app_id 不能为空（可配置 qqbot.app_id 或环境变量 %s）", EnvQQBotAppID)
-		}
-		if strings.TrimSpace(cfg.QQBot.ClientSecret) == "" {
-			return fmt.Errorf("bot.platform 为 qqbot 时 qqbot.client_secret 不能为空（可配置 qqbot.client_secret 或环境变量 %s）", EnvQQBotSecret)
-		}
+	case "", "onebot", "qqbot":
 	default:
 		return fmt.Errorf("bot.platform 非法 %q（仅允许 onebot 或 qqbot）", cfg.Bot.Platform)
 	}

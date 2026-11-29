@@ -143,8 +143,12 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 		&existing.Agent, &existing.Platform, &existing.ActivePlatform, &existing.UpdatedAt,
 	)
 	if errors.Is(qErr, sql.ErrNoRows) {
+		effectivePrevActive := lookupAnyActivePlatform(ctx, tx)
+		if effectivePrevActive == "" {
+			effectivePrevActive = entity.PlatformOneBot
+		}
 		var cleared int64
-		if platform != entity.PlatformOneBot {
+		if effectivePrevActive != platform {
 			res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
 			if err != nil {
 				return false, 0, err
@@ -158,6 +162,9 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 		if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, platform, now); err != nil {
 			return false, 0, err
 		}
+		if _, err := tx.ExecContext(ctx, sqlClearOtherActivePlatforms, agent); err != nil {
+			return false, 0, err
+		}
 		if err := tx.Commit(); err != nil {
 			return false, 0, err
 		}
@@ -169,6 +176,9 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 
 	prevActive := strings.TrimSpace(existing.ActivePlatform)
 	effectivePrevActive := prevActive
+	if effectivePrevActive == "" {
+		effectivePrevActive = lookupAnyActivePlatform(ctx, tx)
+	}
 	if effectivePrevActive == "" {
 		effectivePrevActive = entity.PlatformOneBot
 	}
@@ -195,11 +205,22 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 			return false, 0, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, sqlClearOtherActivePlatforms, agent); err != nil {
+		return false, 0, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return false, 0, err
 	}
 	return false, cleared, nil
+}
+
+func lookupAnyActivePlatform(ctx context.Context, tx *sql.Tx) string {
+	var p string
+	if err := tx.QueryRowContext(ctx, sqlGetAnyActivePlatform).Scan(&p); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(p)
 }
 
 // ListAgentPlatforms 列出全部 Agent 平台绑定关系（按 agent 升序）。

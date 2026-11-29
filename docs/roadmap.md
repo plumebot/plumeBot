@@ -17,7 +17,7 @@
 | 第七阶段 | 管理后端 | 配置管理 Web 后端 + 简易前端页 | ✅（P7-001、P7-002、P7-003 已完成） |
 | 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | ✅（P8-001～P8-004 已完成） |
 | 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定与配置入库 + QQ 官方机器人 WebSocket 轻量接入 + 管理 API 与优雅重启 | ✅（P9-001～P9-005 已完成） |
-| 第十阶段 | 多 Agent 管理、LLM 配置入库与管理控制台 | LLM 模型池与多 Agent 入库 + 同平台热重载 + Angel White 一体化前端控制台 | 📝（P10-001～P10-003 待实现） |
+| 第十阶段 | 多 Agent 管理、LLM 配置入库与管理控制台 | LLM 模型池与多 Agent 入库 + 同平台热重载 + Angel White 一体化前端控制台 | 🔄（P10-001 ✅，P10-002～P10-003 待实现） |
 
 ---
 
@@ -168,7 +168,7 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 
 | 任务编号 | 任务名 | 内容 | 优先级 | 涉及模块 | 启动条件 | 验收标准 | 状态 |
 |---|---------|------|:---:|------|------|------|:--:|
-| P10-001 | LLM 模型池与多 Agent 存储底座 + 首启无感迁移 | ① 新增 `009_agents_and_llm.sql`（`llm_models`、`llm_settings` 单行全局表、`agents` 主表及 `idx_agents_single_active` 部分唯一索引）；② 实现单条 `LEFT JOIN` 聚合查询（一次查询取齐 `agents`+`persona`+`agent_platform`，无 N+1 查询）与单事务 CRUD（模型被引用禁删、活跃 Agent 禁删、激活切换跨平台清理 `plugin_schedules`）；③ 启动期从原始未叠加 env 的 `config.yaml` 自动 Seed（`PLUMEBOT_APIKEY_*` 绝不落库）、`cmd/bot` 按 DB 活跃 Agent 与模型池装配、`--bind-platform` 适配活跃 Agent、`pkg/config/validate.go` 兼容纯 DB 托管场景 | P0 | domain + infra/sqlite + pkg/config + cmd/bot | 第九阶段完成 | 迁移幂等且 `idx_agents_single_active` 强约束全局唯一活跃；老配置无感 Seed 且 env 密钥不落库；被引用模型与活跃 Agent 删除返回 `ErrConflict`；`LEFT JOIN` 聚合与 CLI/Validate 单测及全量检查通过 |  |
+| P10-001 | LLM 模型池与多 Agent 存储底座 + 首启无感迁移 | ① 新增 `009_agents_and_llm.sql`（`llm_models`、`llm_settings` 单行全局表、`agents` 主表及 `idx_agents_single_active` 部分唯一索引）；② 实现单条 `LEFT JOIN` 聚合查询（一次查询取齐 `agents`+`persona`+`agent_platform`，无 N+1 查询）与单事务 CRUD（模型被引用禁删、活跃 Agent 禁删、激活切换跨平台清理 `plugin_schedules`）；③ 启动期从原始未叠加 env 的 `config.yaml` 自动 Seed（`PLUMEBOT_APIKEY_*` 绝不落库）、`cmd/bot` 按 DB 活跃 Agent 与模型池装配、`--bind-platform` 适配活跃 Agent、`pkg/config/validate.go` 兼容纯 DB 托管场景 | P0 | domain + infra/sqlite + pkg/config + cmd/bot | 第九阶段完成 | 迁移幂等且 `idx_agents_single_active` 强约束全局唯一活跃；老配置无感 Seed 且 env 密钥不落库；被引用模型与活跃 Agent 删除返回 `ErrConflict`；`LEFT JOIN` 聚合与 CLI/Validate 单测及全量检查通过 | ✅ |
 | P10-002 | LLM 与多 Agent 管理 API + 同平台运行时热重载 | ① 在 `domain` 定义消费侧接口 `AgentRuntimeReloader`（`ReloadActiveAgent`），在 `cmd/bot` 以并发安全代理包装 `EinoAgent` / `EinoSummarizer` 及 `MemoryService.UpdateAgentRuntime`（视觉模型未变保留描述缓存；先验构建失败不污染线上实例）；② 扩展 `domain.Admin` / `service/admin` / `handler/web` 实现 `/api/v1/llm/models`（掩码脱敏与热重载联动）、`/api/v1/llm/settings`（附带 `available_tools` 清单，改 `timeout_seconds` 热重载、改向量配置返回 `restart_required`）及 `/api/v1/agents`（增删改与 `PUT /:name/activate`：同平台即时热切换免重启、跨平台清定时计划并返回 `restart_required: true`），保留 `/api/v1/personas` 兼容 | P0 | domain + service/admin + service/memory + handler/web + cmd/bot | P10-001 完成 | 密钥零明文泄露；改活跃 Agent 模型/温度/工具及同平台切 Agent 即时生效且构建失败自动回滚保护；跨平台切 Agent 清理定时计划并标 `restart_required: true`；`httptest` + `-race` 全绿 |  |
 | P10-003 | Angel White 前端控制台（智能体与人格 + 模型与平台 + 一键重启） | ① 严格延续 Angel White / Seraph Orrery 视觉风格与响应式规范（零外部 UI 库），在「行为与灵魂 · ANIMA」下将 `PersonaTab.vue` 升级为一体化「智能体与人格」页（Agent 卡片矩阵、当前生效标识、新建/激活/删除及四段式同页编辑：人设 + 模型预算 + 工具开关 + 平台绑定）；② 在「系统 · SYSTEMA」下新增「模型与平台」Tab（模型端点池管理、全局推理/向量设置、`OneBot` & `QQ 官方机器人` 连接凭证脱敏配置）；③ 接入全局需重启提示横幅与「立即优雅重启」闭环（复用 `/ping` 探活自动重连刷新），同步 `SystemTab.vue` 重启按钮、`OraclePalette` 神谕索引及文档台账 | P0 | web + docs | P10-002 完成 | `npm run build` 零错误；移动端 768px 布局与深浅天穹相位正常；前端完整走通新增/激活 Agent、配置模型/工具/平台凭证、热生效与一键重启重连刷新闭环；全量后端与文档校验通过 |  |
 

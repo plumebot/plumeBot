@@ -113,6 +113,42 @@ type Storage interface {
 	// ListPlatformConfigs 列出全部已持久化的平台连接配置（按 platform 升序）。
 	ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfig, error)
 
+	// ── llm_models（P10-001）──
+	// GetLLMModel 按名称查询模型端点配置；不存在返回 entity.ErrNotFound。
+	GetLLMModel(ctx context.Context, name string) (*entity.LLMModel, error)
+	// ListLLMModels 列出全部模型端点配置（按 name 升序）。
+	ListLLMModels(ctx context.Context) ([]entity.LLMModel, error)
+	// CreateLLMModel 新增模型端点配置；重名时返回 entity.ErrConflict。
+	CreateLLMModel(ctx context.Context, model entity.LLMModel) error
+	// UpsertLLMModel 幂等写入或更新指定模型端点配置。
+	UpsertLLMModel(ctx context.Context, model entity.LLMModel) error
+	// DeleteLLMModel 删除指定模型端点配置；不存在返回 entity.ErrNotFound，被引用时返回 entity.ErrConflict。
+	DeleteLLMModel(ctx context.Context, name string) error
+
+	// ── llm_settings（P10-001）──
+	// GetLLMSettings 读取全局 LLM 与向量底座设置；尚未初始化时返回 entity.ErrNotFound。
+	GetLLMSettings(ctx context.Context) (*entity.LLMSettings, error)
+	// UpsertLLMSettings 写入或更新全局 LLM 与向量底座设置（单行 id=1）。
+	UpsertLLMSettings(ctx context.Context, settings entity.LLMSettings) error
+
+	// ── agents（P10-001，单条 LEFT JOIN 聚合与单事务 CRUD）──
+	// GetAgent 按名称查询完整 Agent 聚合视图（agents + persona + agent_platform）；不存在返回 entity.ErrNotFound。
+	GetAgent(ctx context.Context, name string) (*entity.AgentProfile, error)
+	// GetActiveAgent 查询当前全局唯一生效（is_active=1）的 Agent 聚合视图；不存在返回 entity.ErrNotFound。
+	GetActiveAgent(ctx context.Context) (*entity.AgentProfile, error)
+	// ListAgents 列出全部 Agent 聚合视图（按 is_active DESC, created_at ASC, name ASC）。
+	ListAgents(ctx context.Context) ([]entity.AgentProfile, error)
+	// CreateAgent 单事务创建 Agent 主表、人设（persona）与平台绑定（agent_platform）；重名或活跃冲突返回 entity.ErrConflict。
+	CreateAgent(ctx context.Context, profile entity.AgentProfile) error
+	// UpdateAgent 单事务更新 Agent 主表、人设与平台绑定；若为活跃/待核销跨平台变更则清理未执行定时计划。
+	UpdateAgent(ctx context.Context, profile entity.AgentProfile) (entity.AgentUpdateResult, error)
+	// ActivateAgent 单事务切换全局唯一活跃 Agent，并在跨平台时清理未执行定时计划。
+	ActivateAgent(ctx context.Context, name string) (entity.AgentActivateResult, error)
+	// DeleteAgent 单事务级联删除指定非活跃 Agent（agents + persona + agent_platform）；活跃 Agent 禁删返回 entity.ErrConflict。
+	DeleteAgent(ctx context.Context, name string) error
+	// SeedLLMAndAgentIfEmpty 启动期在对应表为空时无感导入模型池、全局设置与默认 Agent（不覆盖已有 persona/agent_platform）。
+	SeedLLMAndAgentIfEmpty(ctx context.Context, seed entity.LLMAndAgentSeed) (entity.LLMAndAgentSeedResult, error)
+
 	// Close 关闭数据库连接。
 	Close() error
 }

@@ -75,3 +75,19 @@ func (e *ValidationError) Error() string { return e.msg }
 func ValidationErrorf(format string, args ...any) error {
 	return &ValidationError{msg: fmt.Sprintf(format, args...)}
 }
+
+// ConflictError 是携带具体冲突原因的冲突错误（如模型正被引用、活跃 Agent 禁删等，→409/4091）。
+// 通过 errors.Is(err, ErrConflict) 判断错误类型。
+type ConflictError struct {
+	msg string
+}
+
+func (e *ConflictError) Error() string { return e.msg }
+
+// Unwrap 使 errors.Is 能匹配到 ErrConflict 哨兵。
+func (e *ConflictError) Unwrap() error { return ErrConflict }
+
+// ConflictErrorf 构造带可读说明的 ConflictError。
+func ConflictErrorf(format string, args ...any) error {
+	return &ConflictError{msg: fmt.Sprintf(format, args...)}
+}

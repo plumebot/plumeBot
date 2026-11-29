@@ -104,6 +104,11 @@ func run() (bool, string) {
 	if err := seedAndLoadPlatformConfigs(ctx, storageInfra, cfg); err != nil {
 		logger.Fatal("初始化平台连接配置失败", logger.Err(err))
 	}
+	// P10-001 LLM 模型池与多 Agent 配置入库：首启从原始 YAML 无感 Seed，再以 DB 活跃 Agent + 模型池装配运行态。
+	activeAgent, visionCfg, err := seedAndLoadLLMAndAgent(ctx, storageInfra, cfg)
+	if err != nil {
+		logger.Fatal("初始化 LLM 与 Agent 配置失败", logger.Err(err))
+	}
 	// base64:// 入链图片缓存：内容级去重落盘，URL 存路径闭合（base64 不入库原则）。
 	imgCache := imagecache.New(dataDir)
 
@@ -175,22 +180,25 @@ func run() (bool, string) {
 		logger.I("enabled", len(cfg.Tools.Enabled)))
 
 	// P4-001 人格模板 + P6-001 运行时生效：
-	// persona 模板按 cfg.Agent.Name 由 service/memory BuildMessages 每次组装现查注入 system 消息
-	//（改 persona 表即时生效，无需重启）。此处仅启动 seed（默认 agent 无模板则固化当前生效人设）
+	// persona 模板按当前活跃 Agent 名由 service/memory BuildMessages 每次组装现查注入 system 消息
+	//（改 persona 表即时生效，无需重启）。此处仅启动兜底检查（无模板则固化当前生效人设）
 	// 与计算 defaultPersona（组装兜底）；cfg.Agent.SystemPrompt 置空使 Instruction 为空，
 	// 人格不再经 infra 注入（见 provider 工厂注释）。
-	agentName := strings.TrimSpace(cfg.Agent.Name)
+	agentName := strings.TrimSpace(activeAgent.Name)
 	if agentName == "" {
 		agentName = config.DefaultAgentName
 	}
 	personaFound := true
 	if _, err := storageInfra.GetPersonaByAgent(ctx, agentName); errors.Is(err, entity.ErrNotFound) {
 		personaFound = false
-		prompt := cfg.Agent.SystemPrompt
+		prompt := activeAgent.SystemPrompt
+		if prompt == "" {
+			prompt = rawSeedCfg.Agent.SystemPrompt
+		}
 		if prompt == "" {
 			prompt = config.DefaultSystemPrompt
 		}
-		if _, err := storageInfra.InsertPersona(ctx, entity.Persona{Agent: agentName, Name: agentName, SystemPrompt: prompt}); err != nil {
+		if _, err := storageInfra.InsertPersona(ctx, entity.Persona{Agent: agentName, Name: activeAgent.DisplayName, SystemPrompt: prompt}); err != nil {
 			logger.Fatal("seed 默认人格模板失败", logger.Err(err))
 		}
 	} else if err != nil {
@@ -206,7 +214,7 @@ func run() (bool, string) {
 	}
 
 	// P6-001：defaultPersona 作为组装兜底传给 NewMemoryService；Instruction 置空（人格走组装）。
-	defaultPersona := cfg.Agent.SystemPrompt
+	defaultPersona := rawSeedCfg.Agent.SystemPrompt
 	if defaultPersona == "" {
 		defaultPersona = config.DefaultSystemPrompt
 	}
@@ -227,16 +235,16 @@ func run() (bool, string) {
 	// 阶段2 图片描述器：vision_model 配置时启用，P6-001 组装经 BuildMessages 惰性调用；
 	// vision_model 为空 → 描述关闭（nil），图片只落 [图片] 占位。
 	var describerInfra domain.MediaDescriber
-	if vision, ok := cfg.LLM.VisionEntry(); ok {
-		describerInfra, err = ai.NewMediaDescriber(ctx, *cfg)
+	if vision, ok := visionCfg.LLM.VisionEntry(); ok {
+		describerInfra, err = ai.NewMediaDescriber(ctx, visionCfg)
 		if err != nil {
 			logger.Fatal("初始化图片描述器失败", logger.Err(err))
 		}
 		logger.Info("图片描述器已构建", logger.S("model", vision.Model))
-	} else if cfg.LLM.VisionModel != "" {
+	} else if visionCfg.LLM.VisionModel != "" {
 		// P6-001 审查 BUG-5：vision_model 填了但未命中 models 条目 → 描述静默关闭，显式告警。
 		logger.Warn("llm.vision_model 已配置但未指向任何 models 条目，图片描述关闭（检查 models 列表的 name）",
-			logger.S("vision_model", cfg.LLM.VisionModel))
+			logger.S("vision_model", visionCfg.LLM.VisionModel))
 	}
 	// P4-002 插件系统：go-plugin 子进程（stdio）。service/plugin 经注入的工厂拉起插件进程，
 	// 避免 service 直接依赖 SDK；接线来自 plugin-sdk（方案 A：宿主与插件共用独立 SDK module）。

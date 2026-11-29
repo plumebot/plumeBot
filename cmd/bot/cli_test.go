@@ -112,11 +112,11 @@ func TestHandleCLICheckConfig(t *testing.T) {
 			{"空文件", "   \n"},
 			{"损坏YAML", "llm:\n  models: [unclosed\n"},
 			{"错误类型", "llm: not-a-mapping\n"},
-			{"无模型列表", "bot:\n  name: x\n"},
 			{"chat_model未命中", "llm:\n  models:\n    - name: chat\n      model: m1\n  chat_model: nope\n"},
 			{"model为空", "llm:\n  models:\n    - name: chat\n      model: \"   \"\n  chat_model: chat\n"},
 			{"非法control.mode", "control:\n  mode: invalid\nllm:\n  models:\n    - name: chat\n      model: m1\n  chat_model: chat\n"},
 			{"非法log.level", "log:\n  level: verbose\nllm:\n  models:\n    - name: chat\n      model: m1\n  chat_model: chat\n"},
+			{"非法bot.platform", "bot:\n  platform: wechat\n"},
 		}
 
 		for _, tc := range invalidCases {
@@ -131,6 +131,18 @@ func TestHandleCLICheckConfig(t *testing.T) {
 					t.Fatalf("%s 期望 handled=true code=1，实际 %v/%d stderr=%q", tc.name, handled, code, errBuf.String())
 				}
 			})
+		}
+	})
+
+	t.Run("纯DB托管配置无models与qqbot凭证时CheckConfig放行", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db_only.yaml")
+		if err := os.WriteFile(path, []byte("bot:\n  name: TestBot\n  platform: qqbot\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLI([]string{"--check-config", path}, &out, &errBuf)
+		if !handled || code != 0 {
+			t.Fatalf("纯 DB 托管配置期望通过，实际 handled=%v code=%d stderr=%q", handled, code, errBuf.String())
 		}
 	})
 }
@@ -337,6 +349,48 @@ func TestHandleCLIBindPlatform(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "bot.platform=qqbot") {
 			t.Fatalf("切回 onebot 时应提示检查残留 bot.platform=qqbot 配置，实际输出: %q", out.String())
+		}
+	})
+
+	t.Run("存在DB活跃Agent时优先切换DB活跃Agent而非config.agent.name", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		dataDir := filepath.Join(dir, "data")
+		if err := os.WriteFile(cfgPath, []byte("agent:\n  name: LegacyYAMLAgent\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		s, err := sqlite.Open(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateAgent(context.Background(), entity.AgentProfile{
+			Name:     "DBActiveAgent",
+			IsActive: true,
+			Platform: entity.PlatformOneBot,
+		}); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		_ = s.Close()
+
+		var out, errBuf bytes.Buffer
+		handled, code := handleCLIWithPaths([]string{"--bind-platform", "qqbot"}, &out, &errBuf, cfgPath, dataDir)
+		if !handled || code != 0 {
+			t.Fatalf("绑定 DB 活跃 Agent 失败: handled=%v code=%d stderr=%q", handled, code, errBuf.String())
+		}
+
+		s2, err := sqlite.Open(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		ap, err := s2.GetAgentPlatform(context.Background(), "DBActiveAgent")
+		if err != nil || ap.Platform != entity.PlatformQQBot {
+			t.Fatalf("DBActiveAgent 应切换为 qqbot, 实际: %+v err=%v", ap, err)
+		}
+		if _, err := s2.GetAgentPlatform(context.Background(), "LegacyYAMLAgent"); err == nil {
+			t.Fatal("不应去修改未被激活的 LegacyYAMLAgent")
 		}
 	})
 
