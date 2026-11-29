@@ -174,7 +174,12 @@ func (c *Compressor) run(ctx context.Context, chatID string) {
 		delete(c.inflight, chatID)
 		c.mu.Unlock()
 	}()
-	runCtx, cancel := context.WithCancel(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 剥离入站请求或连接器 worker 的取消信号（保留 trace_id 等上下文值），
+	// 使在途异步压缩的停机排空与超时取消统一受 Compressor.stopCtx（MemoryService.Close）管控。
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stopUnreg := context.AfterFunc(c.stopCtx, cancel)
 	defer func() {
 		stopUnreg()

@@ -160,3 +160,63 @@ func TestRateLimiterIdleEvictionAndCapacityCap(t *testing.T) {
 		t.Fatalf("过期清理后 Len() = %d, 期望 0", got)
 	}
 }
+
+func TestEventServiceRateLimiterOptionsAndObservability(t *testing.T) {
+	var nilSvc *EventService
+	if got := nilSvc.RateLimiterLen(); got != 0 {
+		t.Fatalf("nil EventService.RateLimiterLen() = %d, 期望 0", got)
+	}
+	if got := nilSvc.PurgeExpiredRateLimiters(); got != 0 {
+		t.Fatalf("nil EventService.PurgeExpiredRateLimiters() = %d, 期望 0", got)
+	}
+
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	svc := NewEventService(
+		nil,
+		nil,
+		nil,
+		nil,
+		config.MiddlewareConfig{
+			RateLimit:      config.RateLimitConfig{Rate: 100, Burst: 10, MaxWaitSeconds: 1},
+			SensitiveWords: []string{"拦截词"},
+		},
+		"999001",
+		"PlumeBot",
+		WithRateLimiterBounds(10*time.Minute, 2),
+		WithRateLimiterClock(func() time.Time { return now }),
+	)
+
+	if got := svc.RateLimiterLen(); got != 0 {
+		t.Fatalf("初始 RateLimiterLen() = %d, 期望 0", got)
+	}
+
+	sendBlocked := func(gid string) {
+		t.Helper()
+		err := svc.HandleMessage(context.Background(), entity.Message{
+			MessageID:   "m-" + gid,
+			GroupID:     gid,
+			UserID:      "u1",
+			MessageType: "group",
+			Parts:       []entity.ContentPart{{Type: entity.PartTypeText, Text: "包含 拦截词 的消息"}},
+		})
+		if !errors.Is(err, entity.ErrSensitiveWord) {
+			t.Fatalf("期望穿过限流后命中敏感词返回 ErrSensitiveWord, 实际: %v", err)
+		}
+	}
+
+	sendBlocked("g1")
+	sendBlocked("g2")
+	sendBlocked("g3") // 容量上限 2 驱逐 g1
+
+	if got := svc.RateLimiterLen(); got != 2 {
+		t.Fatalf("容量上限 2 下 RateLimiterLen() = %d, 期望 2", got)
+	}
+
+	now = now.Add(11 * time.Minute)
+	if purged := svc.PurgeExpiredRateLimiters(); purged != 2 {
+		t.Fatalf("PurgeExpiredRateLimiters() = %d, 期望 2", purged)
+	}
+	if got := svc.RateLimiterLen(); got != 0 {
+		t.Fatalf("清扫后 RateLimiterLen() = %d, 期望 0", got)
+	}
+}

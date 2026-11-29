@@ -314,6 +314,61 @@ func TestMemoryServiceCloseDrainsCompressionAndFlushesSummaries(t *testing.T) {
 	}
 }
 
+// TestMemoryServiceCloseDrainsWhenCallerContextCanceled 验证入站请求/连接器 worker 的 ctx 提前取消时，
+// 在途异步压缩不会被误中断，仍能在 MemoryService.Close 中完整排空并刷盘摘要。
+func TestMemoryServiceCloseDrainsWhenCallerContextCanceled(t *testing.T) {
+	store := &fakeStorage{}
+	started := make(chan struct{}, 1)
+	block := make(chan struct{})
+	sum := &fakeSummarizer{
+		startedCh: started,
+		blockCh:   block,
+		waitCtx:   true,
+		results:   []string{`{"summary":"取消隔离摘要","keywords":["drain"],"decisions":[]}`},
+	}
+
+	svc := NewMemoryServiceWithOptions(
+		NewWindow(),
+		store,
+		sum,
+		BuilderConfig{},
+		nil,
+		WithServiceDrainTimeout(2*time.Second),
+	)
+
+	for i := 1; i <= WindowCap; i++ {
+		m := groupMsg("g-cancel", "m")
+		m.MessageID = string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)))
+		if _, err := svc.PersistMessage(context.Background(), m); err != nil {
+			t.Fatalf("持久化失败: %v", err)
+		}
+	}
+
+	reqCtx, reqCancel := context.WithCancel(logger.Context(context.Background(), logger.S("trace_id", "group:g-cancel")))
+	svc.Compress(reqCtx, groupMsg("g-cancel", "trigger"))
+	<-started
+
+	// 模拟入口/连接器在 MemoryService.Close 之前取消请求 ctx。
+	reqCancel()
+	time.Sleep(30 * time.Millisecond)
+
+	close(block)
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close 返回失败: %v", err)
+	}
+
+	store.mu.Lock()
+	archivedLen := len(store.archived)
+	var archivedText string
+	if archivedLen > 0 {
+		archivedText = store.archived[0].Text
+	}
+	store.mu.Unlock()
+	if archivedLen != 1 || archivedText != "取消隔离摘要" {
+		t.Fatalf("上游 ctx 取消不应中断异步压缩排空落盘, archived=%+v", store.archived)
+	}
+}
+
 // TestMemoryServiceCloseCancelsHungSummarizerOnDrainTimeout 验证当外部 LLM 摘要调用挂起超过排空超时时，
 // MemoryService.Close 会主动取消在途压缩请求并安全退出，且不裁剪窗口消息。
 func TestMemoryServiceCloseCancelsHungSummarizerOnDrainTimeout(t *testing.T) {

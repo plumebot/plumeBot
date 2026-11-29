@@ -138,6 +138,7 @@ type cachingMockDescriber struct {
 	mu         sync.Mutex
 	cache      *ttlcache.Cache[string, string]
 	fails      map[string]time.Time
+	maxEntries int
 	modelCalls atomic.Int64
 	cooldown   time.Duration
 }
@@ -149,8 +150,9 @@ func newCachingMockDescriber(maxEntries int, cooldown time.Duration, nowFn func(
 			MaxEntries: maxEntries,
 			Now:        nowFn,
 		}),
-		fails:    make(map[string]time.Time),
-		cooldown: cooldown,
+		fails:      make(map[string]time.Time),
+		maxEntries: maxEntries,
+		cooldown:   cooldown,
 	}
 }
 
@@ -182,7 +184,9 @@ func (d *cachingMockDescriber) Describe(_ context.Context, part entity.ContentPa
 		raw, err := os.ReadFile(part.URL)
 		if err != nil || len(raw) == 0 {
 			d.mu.Lock()
-			d.fails[key] = now.Add(d.cooldown)
+			if _, exists := d.fails[key]; exists || d.maxEntries <= 0 || len(d.fails) < d.maxEntries {
+				d.fails[key] = now.Add(d.cooldown)
+			}
 			d.mu.Unlock()
 			if err != nil {
 				return "", err
@@ -277,7 +281,7 @@ func waitGoroutineConverge(baseline int, slack int, timeout time.Duration) (int,
 
 func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 	logger.Init(logger.Config{Level: "error", Dir: t.TempDir()})
-	defer logger.Sync()
+	defer func() { _ = logger.Close() }()
 
 	// Part A: 启动期 pruneImageCacheOnStart 清理超龄/超限文件并保留最新图
 	clk := newVirtualClock(time.Date(2026, 11, 29, 10, 0, 0, 0, time.Local))
@@ -327,10 +331,14 @@ func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 	releaseComp := make(chan struct{})
 	sum := &countingSummarizer{
 		summary: "停机前未归档但已排空落盘的摘要",
-		onCall: func(_ context.Context) error {
+		onCall: func(callCtx context.Context) error {
 			close(compStarted)
-			<-releaseComp
-			return nil
+			select {
+			case <-releaseComp:
+				return nil
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
 		},
 	}
 
@@ -344,6 +352,7 @@ func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 	)
 
 	ctx := context.Background()
+	connCtx, connCancel := context.WithCancel(ctx)
 	for i := 0; i < memory.WindowCap; i++ {
 		msg := entity.Message{
 			MessageID:   fmt.Sprintf("drain-m-%d", i),
@@ -353,12 +362,12 @@ func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 			Parts:       []entity.ContentPart{{Type: entity.PartTypeText, Text: fmt.Sprintf("停机测试消息 %d", i)}},
 			Timestamp:   clk.Now().Unix() + int64(i),
 		}
-		full, perr := memSvc.PersistMessage(ctx, msg)
+		full, perr := memSvc.PersistMessage(connCtx, msg)
 		if perr != nil {
 			t.Fatalf("写入消息失败: %v", perr)
 		}
 		if full && i == memory.WindowCap-1 {
-			memSvc.Compress(ctx, msg)
+			memSvc.Compress(connCtx, msg)
 		}
 	}
 
@@ -368,8 +377,9 @@ func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 		t.Fatal("等待异步压缩协程进入摘要器超时")
 	}
 
-	// 先模拟入口停止（drainRuntimeWithWeb），再并发释放慢速压缩并调用 closeMemoryService → store.Close。
-	drainRuntimeWithWeb(nil, nil, nil, nil, true, nil)
+	// 先模拟入口停止（drainRuntimeWithWeb 取消连接器入口 connCtx），
+	// 验证在途异步压缩不被上游 ctx 取消中断，随后调用 closeMemoryService → store.Close 完成排空与刷盘。
+	drainRuntimeWithWeb(nil, nil, connCancel, nil, true, nil)
 
 	closeDone := make(chan struct{})
 	go func() {
@@ -411,7 +421,7 @@ func TestLifecycleStartupPruneAndShutdownDrainOrder(t *testing.T) {
 
 func TestStabilityHighConcurrencyDeterministic(t *testing.T) {
 	logger.Init(logger.Config{Level: "error", Dir: t.TempDir()})
-	defer logger.Sync()
+	defer func() { _ = logger.Close() }()
 
 	// 在启动测试自身后台组件前记录协程基线。
 	baseGoroutines := runtime.NumGoroutine()
@@ -1152,7 +1162,7 @@ func TestStabilitySoak(t *testing.T) {
 	}
 
 	logger.Init(logger.Config{Level: "error", Dir: t.TempDir()})
-	defer logger.Sync()
+	defer func() { _ = logger.Close() }()
 
 	baseGoroutines := runtime.NumGoroutine()
 	dataDir := t.TempDir()
@@ -1285,22 +1295,46 @@ func TestStabilitySoak(t *testing.T) {
 	ticker := time.NewTicker(sampleInterval)
 	defer ticker.Stop()
 
+	var heapObjSamples []uint64
+	var heapInuseSamples []uint64
+	sampleMem := func() {
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		heapObjSamples = append(heapObjSamples, ms.HeapObjects)
+		heapInuseSamples = append(heapInuseSamples, ms.HeapInuse)
+		f, b, empty, _ := measureImageCache(dataDir)
+		if empty != 0 {
+			t.Errorf("长稳浸泡期间检测到 0 字节损坏缓存文件: empty=%d", empty)
+		}
+		t.Logf("SOAK SAMPLE msgs=%d heap_inuse=%d heap_obj=%d goroutines=%d db_bytes=%d img_files=%d img_bytes=%d empty=%d agent=%d sum=%d",
+			totalMsgs.Load(), ms.HeapInuse, ms.HeapObjects, runtime.NumGoroutine(),
+			measureSQLiteFiles(dataDir), f, b, empty,
+			mockAgent.calls.Load(), mockSum.calls.Load())
+	}
+
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
 		case <-ticker.C:
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			f, b, empty, _ := measureImageCache(dataDir)
-			t.Logf("SOAK SAMPLE msgs=%d heap_inuse=%d heap_obj=%d goroutines=%d db_bytes=%d img_files=%d img_bytes=%d empty=%d agent=%d sum=%d",
-				totalMsgs.Load(), ms.HeapInuse, ms.HeapObjects, runtime.NumGoroutine(),
-				measureSQLiteFiles(dataDir), f, b, empty,
-				mockAgent.calls.Load(), mockSum.calls.Load())
+			sampleMem()
 		}
 	}
 	wg.Wait()
+	sampleMem()
+
+	if totalMsgs.Load() <= 0 {
+		t.Fatal("长稳浸泡期间应至少处理 1 条消息")
+	}
+	if len(heapObjSamples) >= 2 {
+		firstObj, lastObj := heapObjSamples[0], heapObjSamples[len(heapObjSamples)-1]
+		firstInuse, lastInuse := heapInuseSamples[0], heapInuseSamples[len(heapInuseSamples)-1]
+		if lastObj > firstObj*3+100000 || lastInuse > firstInuse*3+(64<<20) {
+			t.Fatalf("长稳浸泡堆内存疑似失控增长: heapObj=%v heapInuse=%v", heapObjSamples, heapInuseSamples)
+		}
+	}
 
 	// 校验有界不越界（收口 Prune 后严格不超容量/文件数上限）
 	if _, perr := imgCache.Prune(); perr != nil {

@@ -218,7 +218,7 @@ func TestResolveAdminWebDir(t *testing.T) {
 
 func TestPingWebServerAndEffectivePort(t *testing.T) {
 	logger.Init(logger.Config{Level: "error", Dir: t.TempDir()})
-	defer logger.Sync()
+	defer func() { _ = logger.Close() }()
 
 	if got := adminEffectivePort(0); got != config.DefaultAdminPort {
 		t.Fatalf("adminEffectivePort(0) = %d, want %d", got, config.DefaultAdminPort)
@@ -280,7 +280,7 @@ func TestPingWebServerAndEffectivePort(t *testing.T) {
 func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 	logDir := t.TempDir()
 	logger.Init(logger.Config{Level: "error", Dir: logDir})
-	defer logger.Sync()
+	defer func() { _ = logger.Close() }()
 
 	dataDir := t.TempDir()
 	store, err := sqlite.Open(dataDir)

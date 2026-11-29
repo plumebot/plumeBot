@@ -7,12 +7,14 @@ package logger
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -34,6 +36,14 @@ var zl *zap.Logger
 // fatal 核心不共用本门控（FatalLevel 恒开，见 Init）。
 var levelAtom zap.AtomicLevel
 
+var (
+	mu        sync.RWMutex
+	inited    bool
+	activeCfg Config
+	closers   []io.Closer
+	ginLogger *lumberjack.Logger
+)
+
 // defaultDirRel 是默认日志目录相对用户主目录的路径（~/.plumebot/logs）。
 // 常量字符串（.plumebot/logs，跨平台分隔符）——注意 filepath.Join 非常量不可用于 const。
 const defaultDirRel = ".plumebot/logs"
@@ -47,21 +57,42 @@ func Init(cfg Config) {
 	}
 
 	globalLevel := parseLevel(cfg.Level)
-	levelAtom = zap.NewAtomicLevelAt(globalLevel)
+	atom := zap.NewAtomicLevelAt(globalLevel)
 	encoder := zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
 
+	var newClosers []io.Closer
+	addLevelCore := func(name string, lvl zapcore.Level, coreAtom zap.AtomicLevel) zapcore.Core {
+		core, lj := newLevelCore(encoder, cfg, name, lvl, coreAtom)
+		newClosers = append(newClosers, lj)
+		return core
+	}
+
 	cores := []zapcore.Core{
-		newLevelCore(encoder, cfg, "debug", zapcore.DebugLevel, levelAtom),
-		newLevelCore(encoder, cfg, "info", zapcore.InfoLevel, levelAtom),
-		newLevelCore(encoder, cfg, "warn", zapcore.WarnLevel, levelAtom),
-		newLevelCore(encoder, cfg, "error", zapcore.ErrorLevel, levelAtom),
+		addLevelCore("debug", zapcore.DebugLevel, atom),
+		addLevelCore("info", zapcore.InfoLevel, atom),
+		addLevelCore("warn", zapcore.WarnLevel, atom),
+		addLevelCore("error", zapcore.ErrorLevel, atom),
 		// fatal 恒开：FatalLevel 始终 enabled（不随 log.level 门控），否则 16 处启动
 		// logger.Fatal 的失败原因不会出现在任何日志文件里（架构 §17.1 fatal.log）。
-		newLevelCore(encoder, cfg, "fatal", zapcore.FatalLevel, zap.NewAtomicLevelAt(zapcore.FatalLevel)),
+		addLevelCore("fatal", zapcore.FatalLevel, zap.NewAtomicLevelAt(zapcore.FatalLevel)),
 	}
 
 	tee := zapcore.NewTee(cores...)
-	zl = zap.New(tee, zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel))
+	newZL := zap.New(tee, zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel))
+
+	mu.Lock()
+	oldClosers := closers
+	activeCfg = cfg
+	inited = true
+	ginLogger = nil
+	closers = newClosers
+	levelAtom = atom
+	zl = newZL
+	mu.Unlock()
+
+	for _, c := range oldClosers {
+		_ = c.Close()
+	}
 }
 
 // SetLevel 动态调整全局日志级别（debug|info|warn|error，无效值降级 info）。
@@ -96,32 +127,51 @@ func withDefaults(cfg Config) Config {
 }
 
 // GinAccessWriter 返回 gin 每请求访问日志的写入器（架构 §17.1 gin.log）。
-// 与业务日志共用同一个日志目录与滚动策略（lumberjack 10MB/5 备份/30 天），
-// 使管理后端 /ping 健康轮询等请求日志落文件而非刷终端。调用方（gin.LoggerWithWriter）
-// 负责协议；初始化失败时写入器回退 os.Discard（gin 不 panic）。
+// 跟随当前 Init 生效的日志目录与滚动策略（未 Init 时回退 ~/.plumebot/logs，
+// 10MB/5 备份/30 天），使测试指定临时日志目录时不会写入宿主机用户目录。
+// 目录创建失败时写入回退丢弃（等同 io.Discard），gin 不 panic。
 func GinAccessWriter() io.Writer {
-	cfg := withDefaults(Config{})
-	if err := os.MkdirAll(cfg.Dir, 0755); err != nil {
-		return io.Discard
-	}
-	return &lumberjack.Logger{
-		Filename:   filepath.Join(cfg.Dir, "gin.log"),
-		MaxSize:    cfg.MaxSize,
-		MaxBackups: cfg.MaxBackups,
-		MaxAge:     cfg.MaxAge,
-		Compress:   false,
-	}
+	return ginAccessProxy{}
 }
 
-func newLevelCore(encoder zapcore.Encoder, cfg Config, name string, lvl zapcore.Level, atom zap.AtomicLevel) zapcore.Core {
-	writer := zapcore.AddSync(&lumberjack.Logger{
+type ginAccessProxy struct{}
+
+func (ginAccessProxy) Write(p []byte) (int, error) {
+	mu.Lock()
+	w := ginLogger
+	if w == nil {
+		cfg := withDefaults(Config{})
+		if inited {
+			cfg = activeCfg
+		}
+		if err := os.MkdirAll(cfg.Dir, 0755); err != nil {
+			mu.Unlock()
+			return len(p), nil
+		}
+		w = &lumberjack.Logger{
+			Filename:   filepath.Join(cfg.Dir, "gin.log"),
+			MaxSize:    cfg.MaxSize,
+			MaxBackups: cfg.MaxBackups,
+			MaxAge:     cfg.MaxAge,
+			Compress:   false,
+		}
+		ginLogger = w
+		closers = append(closers, w)
+	}
+	mu.Unlock()
+	return w.Write(p)
+}
+
+func newLevelCore(encoder zapcore.Encoder, cfg Config, name string, lvl zapcore.Level, atom zap.AtomicLevel) (zapcore.Core, *lumberjack.Logger) {
+	lj := &lumberjack.Logger{
 		Filename:   filepath.Join(cfg.Dir, name+".log"),
 		MaxSize:    cfg.MaxSize,
 		MaxBackups: cfg.MaxBackups,
 		MaxAge:     cfg.MaxAge,
 		Compress:   false,
-	})
-	return zapcore.NewCore(encoder, writer, &levelGate{level: lvl, atom: atom})
+	}
+	writer := zapcore.AddSync(lj)
+	return zapcore.NewCore(encoder, writer, &levelGate{level: lvl, atom: atom}), lj
 }
 
 type levelGate struct {
@@ -155,14 +205,48 @@ func Sync() {
 	}
 }
 
+// Close 刷新并关闭所有已打开的日志文件句柄（含 gin.log），重置为未初始化状态；
+// 主要供测试清理临时目录时释放 Windows 文件锁。
+func Close() error {
+	if zl != nil {
+		_ = zl.Sync()
+	}
+
+	mu.Lock()
+	toClose := closers
+	closers = nil
+	ginLogger = nil
+	inited = false
+	activeCfg = Config{}
+	zl = nil
+	mu.Unlock()
+
+	var errs []error
+	for _, c := range toClose {
+		if c != nil {
+			if err := c.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // L 返回底层 *zap.Logger，供需要直接使用 zap API 的场景。
 func L() *zap.Logger {
 	return zl
 }
 
-// Dir 返回实际生效的日志目录（Init 未显式指定 Dir 时为 ~/.plumebot/logs）。
+// Dir 返回实际生效的日志目录（已 Init 时返回 Init 配置目录，否则为 ~/.plumebot/logs）。
 // 供日志读取侧（infra/logfile）构造注入使用，避免各处重复解析默认目录。
 func Dir() string {
+	mu.RLock()
+	if inited && activeCfg.Dir != "" {
+		dir := activeCfg.Dir
+		mu.RUnlock()
+		return dir
+	}
+	mu.RUnlock()
 	return withDefaults(Config{}).Dir
 }
 

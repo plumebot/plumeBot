@@ -3,6 +3,7 @@ package logger
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,5 +84,43 @@ func TestDirMatchesDefaults(t *testing.T) {
 	}
 	if !strings.HasSuffix(filepath.ToSlash(want), ".plumebot/logs") {
 		t.Fatalf("默认日志目录不符：%q", want)
+	}
+}
+
+// TestInitCustomDirIsolatesGinAndCloseReleasesHandles 验证 Init 自定义目录时 Dir() 与 GinAccessWriter
+// 均跟随该目录，且 Close() 释放全部文件句柄后可正常删除目录（含 Windows）。
+func TestInitCustomDirIsolatesGinAndCloseReleasesHandles(t *testing.T) {
+	dir, err := os.MkdirTemp("", "plumebot-logger-close-*")
+	if err != nil {
+		t.Fatalf("创建临时目录失败: %v", err)
+	}
+	defer os.RemoveAll(dir)
+
+	Init(Config{Level: "info", Dir: dir})
+	if got := Dir(); got != dir {
+		t.Fatalf("Init 后 Dir()=%q，期望 %q", got, dir)
+	}
+
+	Info("测试业务日志", S("k", "v"))
+	if _, err := GinAccessWriter().Write([]byte("gin line\n")); err != nil {
+		t.Fatalf("GinAccessWriter 写入失败: %v", err)
+	}
+
+	for _, name := range []string{"info.log", "gin.log"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("期望日志文件 %s 落盘于自定义目录 %s: %v", name, dir, err)
+		}
+	}
+
+	if err := Close(); err != nil {
+		t.Fatalf("Close() 返回错误: %v", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("Close() 后删除临时日志目录失败（句柄未释放）: %v", err)
+	}
+
+	wantDefault := withDefaults(Config{}).Dir
+	if got := Dir(); got != wantDefault {
+		t.Fatalf("Close 后 Dir()=%q，期望回退默认 %q", got, wantDefault)
 	}
 }

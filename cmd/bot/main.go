@@ -65,7 +65,7 @@ func main() {
 }
 
 // run 执行主程序完整生命周期；通过返回值指示退出后是否需要拉起新版可执行文件，
-// 保证全部 defer 资源（插件子进程、召回索引、SQLite WAL）在重启前按 LIFO 顺序彻底释放。
+// 保证全部 defer 资源（记忆压缩排空、插件子进程、召回索引、SQLite WAL）在重启前按 LIFO 顺序彻底释放。
 func run() (bool, string) {
 
 	// 1. 加载并校验配置（数据根目录同时用于检查更新待补全标记）
@@ -401,7 +401,7 @@ func run() (bool, string) {
 
 	// 5.4 阻塞等待退出信号（Ctrl+C / SIGTERM）、自更新重启信号或连接器不可恢复退出，
 	// 收到后按严格逆序收敛（web.Shutdown → pluginScheduler.Close → cancel(runCtx)+<-runDone → connector.Close），
-	// 再由 return run() 触发既有 defer 链（pluginSvc.Close → recallIndexer.Close → storageInfra.Close → logger.Sync）。
+	// 再由 return run() 触发既有 defer 链（closeMemoryService → pluginSvc.Close → recallCtrl.Close → storageInfra.Close → logger.Sync）。
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(quit)
