@@ -197,3 +197,27 @@ func TestCompressorCooldownCleanup(t *testing.T) {
 		t.Fatalf("压缩成功及新触发后应清扫过期冷却记录, CooldownCount=%d", c.CooldownCount())
 	}
 }
+
+// TestCompressorCooldownEvictsOldestWhenFull 验证失败冷却表达到 defaultMaxCooldownEntries 上限时淘汰最旧冷却条目。
+func TestCompressorCooldownEvictsOldestWhenFull(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	c := NewCompressor(NewWindow(), &fakeSummarizer{}, NewSummaryStore(&fakeStorage{}), WithCompressorClock(func() time.Time { return now }))
+
+	c.mu.Lock()
+	c.lastAttempt["oldest-chat"] = now.Add(-10 * time.Second)
+	for i := 1; i < defaultMaxCooldownEntries; i++ {
+		c.lastAttempt["chat-"+strconv.Itoa(i)] = now.Add(-time.Duration(i%5) * time.Second)
+	}
+	c.evictOldestCooldownIfFullLocked("incoming-chat")
+	c.lastAttempt["incoming-chat"] = now
+	count := len(c.lastAttempt)
+	_, oldestStillPresent := c.lastAttempt["oldest-chat"]
+	c.mu.Unlock()
+
+	if count != defaultMaxCooldownEntries {
+		t.Fatalf("冷却表上限应保持为 %d, got=%d", defaultMaxCooldownEntries, count)
+	}
+	if oldestStillPresent {
+		t.Fatal("冷却表满载时应淘汰最旧的 oldest-chat")
+	}
+}

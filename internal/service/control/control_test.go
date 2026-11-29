@@ -22,21 +22,38 @@ var noon = time.Date(2026, 1, 1, 12, 0, 0, 0, time.Local)
 // states 访问带锁（并发测试安全）；upserts 记录自动建行落库的快照供断言。
 type fakeStore struct {
 	domain.Storage
-	mu             sync.Mutex
-	cfgs           map[string]*entity.GroupConfig
-	states         map[string]*entity.BotState
-	upserts        map[string]entity.GroupConfig
-	getConfigCalls int
-	getErr         error
-	setConfigErr   error
-	getStateErr    error
-	setStateErr    error
+	mu               sync.Mutex
+	cfgs             map[string]*entity.GroupConfig
+	states           map[string]*entity.BotState
+	upserts          map[string]entity.GroupConfig
+	getConfigCalls   int
+	getErr           error
+	setConfigErr     error
+	getStateErr      error
+	setStateErr      error
+	getCfgStartedCh  chan struct{}
+	getCfgBlockCh    chan struct{}
 }
 
 func (f *fakeStore) GetGroupConfig(_ context.Context, groupID string) (*entity.GroupConfig, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.getConfigCalls++
+	started := f.getCfgStartedCh
+	block := f.getCfgBlockCh
+	f.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		<-block
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -778,5 +795,94 @@ func TestControlGroupConfigCacheInvalidation(t *testing.T) {
 	got, err = svc.ShouldReply(ctx, groupMsg(false))
 	if err != nil || !got.Reply || got.Reason != entity.DecisionReasonAutoPass {
 		t.Fatalf("InvalidateGroupConfig 后应即时切换为 auto 模式, got=%+v err=%v", got, err)
+	}
+}
+
+// TestControlGroupConfigGenerationPreventsStaleBackfillAndOverwrite 验证慢查库期间发生管理面配置变更并触发
+// InvalidateGroupConfig 时，cfgGen 代数机制阻止旧值回填缓存且阻止首次触达自动建行覆盖新配置。
+func TestControlGroupConfigGenerationPreventsStaleBackfillAndOverwrite(t *testing.T) {
+	started := make(chan struct{}, 1)
+	block := make(chan struct{})
+	st := &fakeStore{
+		cfgs:            map[string]*entity.GroupConfig{},
+		getCfgStartedCh: started,
+		getCfgBlockCh:   block,
+	}
+	svc := NewControlService(
+		config.ControlConfig{Mode: "mention"},
+		st,
+		WithClock(func() time.Time { return noon }),
+	)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = svc.ShouldReply(ctx, groupMsg(false))
+	}()
+
+	// 等首次查库进入阻塞后，模拟管理面写入 auto 并触发 InvalidateGroupConfig。
+	<-started
+	st.mu.Lock()
+	st.cfgs["g1"] = &entity.GroupConfig{GroupID: "g1", Mode: "auto", GroupMgmtEnabled: 1}
+	st.getCfgBlockCh = nil
+	st.mu.Unlock()
+	svc.InvalidateGroupConfig("g1")
+	close(block)
+	wg.Wait()
+
+	st.mu.Lock()
+	upserted := len(st.upserts)
+	st.mu.Unlock()
+	if upserted != 0 {
+		t.Fatalf("期间发生失效后不应执行默认建行覆盖管理员配置, upserts=%d", upserted)
+	}
+
+	got, err := svc.ShouldReply(ctx, groupMsg(false))
+	if err != nil || !got.Reply || got.Reason != entity.DecisionReasonAutoPass {
+		t.Fatalf("后续请求应生效最新 auto 配置, got=%+v err=%v", got, err)
+	}
+}
+
+// TestControlGroupConfigCacheMaxEntriesLRUEviction 验证 group_config 缓存容量上限 LRU 驱逐行为。
+func TestControlGroupConfigCacheMaxEntriesLRUEviction(t *testing.T) {
+	st := &fakeStore{
+		cfgs: map[string]*entity.GroupConfig{
+			"g1": {GroupID: "g1", Mode: "auto"},
+			"g2": {GroupID: "g2", Mode: "auto"},
+			"g3": {GroupID: "g3", Mode: "auto"},
+		},
+	}
+	svc := NewControlService(
+		config.ControlConfig{Mode: "mention"},
+		st,
+		WithClock(func() time.Time { return noon }),
+		WithGroupConfigCacheBounds(time.Minute, 2),
+	)
+	ctx := context.Background()
+	msgFor := func(gid string) entity.Message {
+		m := groupMsg(false)
+		m.GroupID = gid
+		return m
+	}
+
+	_, _ = svc.ShouldReply(ctx, msgFor("g1"))
+	_, _ = svc.ShouldReply(ctx, msgFor("g2"))
+	// 命中 g1 提升至 MRU，此时 LRU 尾部为 g2。
+	_, _ = svc.ShouldReply(ctx, msgFor("g1"))
+	_, _ = svc.ShouldReply(ctx, msgFor("g3"))
+
+	if svc.GroupConfigCacheLen() != 2 {
+		t.Fatalf("缓存容量上限应保持为 2, got=%d", svc.GroupConfigCacheLen())
+	}
+	// g1 仍应命中缓存（getConfigCalls 维持 3）；g2 已被淘汰，再查需重新查库。
+	_, _ = svc.ShouldReply(ctx, msgFor("g1"))
+	if st.getConfigCalls != 3 {
+		t.Fatalf("g1 应命中缓存不回源, getConfigCalls=%d", st.getConfigCalls)
+	}
+	_, _ = svc.ShouldReply(ctx, msgFor("g2"))
+	if st.getConfigCalls != 4 {
+		t.Fatalf("g2 被容量驱逐后应重新查库, getConfigCalls=%d", st.getConfigCalls)
 	}
 }

@@ -105,13 +105,13 @@ func (w *Window) AppendToSession(_ context.Context, sessionID string, msg entity
 	var size int
 
 	for {
-		fresh := &sessionWindow{
-			lastActive: now,
-			lastSeq:    w.touchSeq.Add(1),
-		}
-		raw, loaded := w.sessions.LoadOrStore(sessionID, fresh)
+		raw, loaded := w.sessions.Load(sessionID)
 		if !loaded {
-			w.sessionCount.Add(1)
+			fresh := &sessionWindow{lastActive: now}
+			raw, loaded = w.sessions.LoadOrStore(sessionID, fresh)
+			if !loaded {
+				w.sessionCount.Add(1)
+			}
 		}
 		sw := raw.(*sessionWindow)
 		sw.mu.Lock()
@@ -293,6 +293,7 @@ func (w *Window) RemoveByIDs(_ context.Context, sessionID string, ids []string) 
 		}
 		kept = append(kept, m)
 	}
+	clear(buf[len(kept):])
 	sw.data = kept
 	logger.Debug("窗口移除（压缩批次）",
 		logger.S("session", sessionID), logger.I("removed", removed))

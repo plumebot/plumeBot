@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -197,5 +198,73 @@ func TestProfileCacheConcurrentTouchAndInvalidate(t *testing.T) {
 	gp, ok := p.GetGroupProfile("g0")
 	if !ok || gp == nil || gp.Culture != "updated" {
 		t.Fatalf("Invalidate 后应读到最新群画像, ok=%v gp=%+v", ok, gp)
+	}
+}
+
+// TestProfileCacheGenerationPreventsStaleFill 验证慢查库期间并发 Invalidate 时，代数机制阻止旧库结果回填缓存。
+func TestProfileCacheGenerationPreventsStaleFill(t *testing.T) {
+	started := make(chan struct{}, 1)
+	block := make(chan struct{})
+	store := &fakeStorage{
+		groupProf: map[string]*entity.GroupProfile{
+			"g1": {GroupID: "g1", Culture: "旧画像"},
+		},
+		getProfStarted: started,
+		getProfBlock:   block,
+	}
+	p := NewProfileCache(store)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.TouchMessage(ctx, groupMsgBy("g1", "u1", "hi"))
+	}()
+
+	<-started
+	store.mu.Lock()
+	store.groupProf["g1"] = &entity.GroupProfile{GroupID: "g1", Culture: "新画像"}
+	store.getProfBlock = nil
+	store.mu.Unlock()
+	p.Invalidate("g1")
+	close(block)
+	wg.Wait()
+
+	if _, ok := p.GetGroupProfile("g1"); ok {
+		t.Fatal("并发 Invalidate 后不应将旧库查询结果回填进缓存")
+	}
+	gp, ok := p.GetOrLoad(ctx, "g1")
+	if !ok || gp == nil || gp.Culture != "新画像" {
+		t.Fatalf("再次 GetOrLoad 应读取到最新画像, ok=%v gp=%+v", ok, gp)
+	}
+}
+
+// TestBuildMessagesReloadsProfileAfterInvalidate 验证管理面 Invalidate 后未再调用 TouchMessage 时，
+// BuildMessages 仍能通过 GetOrLoad 自动重载最新群画像。
+func TestBuildMessagesReloadsProfileAfterInvalidate(t *testing.T) {
+	store := &builderStorage{
+		groupProf: map[string]*entity.GroupProfile{
+			"g1": {GroupID: "g1", Culture: "旧文化"},
+		},
+		persona: map[string]string{"PlumeBot": "你是测试机器人"},
+	}
+	svc := NewMemoryService(NewWindow(), store, &fakeSummarizer{}, BuilderConfig{AgentName: "PlumeBot"})
+	ctx := context.Background()
+
+	cur := bMsg("g1", "u1", "m1", txt("你好"))
+	persist(t, svc, cur)
+	msgs1, err := svc.BuildMessages(ctx, cur, "")
+	if err != nil || !strings.Contains(msgs1[0].Parts[0].Text, "旧文化") {
+		t.Fatalf("首次组装应包含旧文化, err=%v msgs=%+v", err, msgs1)
+	}
+
+	// 管理面直接更新存储并失效缓存，随后不重新 PersistMessage 而直接 BuildMessages。
+	store.groupProf["g1"] = &entity.GroupProfile{GroupID: "g1", Culture: "新文化"}
+	svc.InvalidateGroupProfile("g1")
+
+	msgs2, err := svc.BuildMessages(ctx, cur, "")
+	if err != nil || !strings.Contains(msgs2[0].Parts[0].Text, "新文化") {
+		t.Fatalf("Invalidate 后 BuildMessages 应自动重载新画像, err=%v text=%s", err, msgs2[0].Parts[0].Text)
 	}
 }

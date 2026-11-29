@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"plumebot/internal/domain/entity"
 	"plumebot/internal/infra/sqlite"
@@ -330,7 +331,13 @@ func TestUpsertDeleteGroupConfigInvalidatesCache(t *testing.T) {
 	}
 
 	// 2. 真实 ControlService 联动：命中缓存 → 管理面切换 mention→auto 0ms 生效 → 删行后重走全局自动建行。
-	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	// 注入固定白天时钟，避免在默认静默时段（23:00-07:00）内运行测试触发 quiet_hours。
+	daytime := time.Date(2026, 11, 28, 12, 0, 0, 0, time.Local)
+	ctrlSvc := control.NewControlService(
+		config.ControlConfig{Mode: "mention"},
+		store,
+		control.WithClock(func() time.Time { return daytime }),
+	)
 	svcReal := NewService(store, nil, nil, WithGroupConfigInvalidator(ctrlSvc))
 	msg := entity.Message{
 		MessageID:   "m1",

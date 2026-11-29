@@ -448,6 +448,25 @@ func startAdminWeb(
 	reloader domain.AgentRuntimeReloader,
 	availableTools []entity.AvailableTool,
 ) *http.Server {
+	handler := buildAdminWebHandler(
+		cfg, rawSeedCfg, runtimePlatform, dataDir, exePath,
+		store, memSvc, groupCfgInv, updateSvc, reloader, availableTools,
+	)
+	return newAdminWebServer(handler, adminEffectivePort(cfg.Admin.Port))
+}
+
+// buildAdminWebHandler 装配管理后端完整服务依赖与 HTTP 路由处理器（供启动与测试复用，不绑定端口）。
+func buildAdminWebHandler(
+	cfg config.Config,
+	rawSeedCfg config.Config,
+	runtimePlatform, dataDir, exePath string,
+	store domain.Storage,
+	memSvc *memory.MemoryService,
+	groupCfgInv domain.GroupConfigInvalidator,
+	updateSvc domain.UpdateService,
+	reloader domain.AgentRuntimeReloader,
+	availableTools []entity.AvailableTool,
+) http.Handler {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
 		logger.Fatal("解析 admin JWT 密钥失败", logger.Err(err))
@@ -456,7 +475,6 @@ func startAdminWeb(
 	if ttl <= 0 {
 		ttl = time.Duration(config.DefaultAdminTokenTTLSeconds) * time.Second
 	}
-	port := adminEffectivePort(cfg.Admin.Port)
 	mgr := jwt.NewManager(secret, ttl)
 	seedOneBot := entity.OneBotPlatformConfig{
 		SelfID:      strings.TrimSpace(rawSeedCfg.Bot.SelfID),
@@ -490,7 +508,7 @@ func startAdminWeb(
 	} else {
 		logger.Warn("未找到前端入口 index.html，管理页面暂不可访问（放置前端文件后刷新即生效，API 不受影响）", logger.S("web_dir", webDir))
 	}
-	return newAdminWebServer(web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir), port)
+	return web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir)
 }
 
 // adminEffectivePort 返回管理/探针 web 服务生效起始端口（≤0 回退 DefaultAdminPort）。

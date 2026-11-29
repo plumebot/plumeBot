@@ -23,7 +23,10 @@ const CompressCooldown = 60 * time.Second
 // defaultMaxCooldownEntries 是失败冷却表的最大驻留条目数，防止极端多群故障时无限增长。
 const defaultMaxCooldownEntries = 1024
 
-// CompressorOption 配置 Compressor 的时钟函数。
+// DefaultCloseDrainTimeout 是 Compressor.Close 等待在途异步压缩自然排空的默认超时上限。
+const DefaultCloseDrainTimeout = 10 * time.Second
+
+// CompressorOption 配置 Compressor 的时钟函数与停机排空超时。
 type CompressorOption func(*Compressor)
 
 // WithCompressorClock 注入时钟函数（便于单测控制冷却过期）。
@@ -35,14 +38,26 @@ func WithCompressorClock(nowFn func() time.Time) CompressorOption {
 	}
 }
 
+// WithCompressorDrainTimeout 设置停机排空等待在途压缩的超时时长（>0 生效）。
+func WithCompressorDrainTimeout(d time.Duration) CompressorOption {
+	return func(c *Compressor) {
+		if d > 0 {
+			c.drainTimeout = d
+		}
+	}
+}
+
 // Compressor 编排窗口压缩（P3-003）：
 // 快照窗口最早批次 → LLM 一级压缩 → 入热链 → 超上限二级融合（全部→1）/ FIFO 淘汰兜底
 // → 按 MessageID 裁剪窗口批次。经 Trigger 异步执行，会话级防重入 + 失败冷却，支持 Wait/Close 停机排空。
 type Compressor struct {
-	window     domain.Memory
-	summarizer domain.Summarizer
-	summaries  *SummaryStore
-	now        func() time.Time
+	window       domain.Memory
+	summarizer   domain.Summarizer
+	summaries    *SummaryStore
+	now          func() time.Time
+	drainTimeout time.Duration
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
 
 	wg          sync.WaitGroup
 	mu          sync.Mutex
@@ -53,13 +68,17 @@ type Compressor struct {
 
 // NewCompressor 创建压缩编排器，注入窗口、摘要器与摘要存储。
 func NewCompressor(window domain.Memory, summarizer domain.Summarizer, summaries *SummaryStore, opts ...CompressorOption) *Compressor {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	c := &Compressor{
-		window:      window,
-		summarizer:  summarizer,
-		summaries:   summaries,
-		now:         time.Now,
-		inflight:    make(map[string]bool),
-		lastAttempt: make(map[string]time.Time),
+		window:       window,
+		summarizer:   summarizer,
+		summaries:    summaries,
+		now:          time.Now,
+		drainTimeout: DefaultCloseDrainTimeout,
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
+		inflight:     make(map[string]bool),
+		lastAttempt:  make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -106,12 +125,35 @@ func (c *Compressor) Wait() {
 	c.wg.Wait()
 }
 
-// Close 阻止新的异步压缩启动，并等待全部在途异步压缩协程排空退出。
+// Close 阻止新的异步压缩启动，并在默认排空超时内等待在途压缩协程完成；超时则取消在途 LLM 请求并等待收尾。
 func (c *Compressor) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), c.drainTimeout)
+	defer cancel()
+	_ = c.CloseContext(ctx)
+}
+
+// CloseContext 阻止新的异步压缩启动，并在 ctx 超时前等待在途异步压缩协程完成；
+// 若 ctx 先到期则取消在途压缩请求并等待协程退出，避免慢外部 LLM 拖住优雅停机。
+func (c *Compressor) CloseContext(ctx context.Context) error {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
-	c.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		c.stopCancel()
+		return nil
+	case <-ctx.Done():
+		c.stopCancel()
+		<-done
+		return ctx.Err()
+	}
 }
 
 // CooldownCount 返回当前失败冷却表中记录的会话数。
@@ -132,7 +174,14 @@ func (c *Compressor) run(ctx context.Context, chatID string) {
 		delete(c.inflight, chatID)
 		c.mu.Unlock()
 	}()
-	if err := c.compress(ctx, chatID); err != nil {
+	runCtx, cancel := context.WithCancel(ctx)
+	stopUnreg := context.AfterFunc(c.stopCtx, cancel)
+	defer func() {
+		stopUnreg()
+		cancel()
+	}()
+
+	if err := c.compress(runCtx, chatID); err != nil {
 		now := c.now()
 		c.mu.Lock()
 		c.purgeExpiredCooldownsLocked(now)
@@ -198,6 +247,12 @@ func (c *Compressor) compress(ctx context.Context, chatID string) error {
 		delete(c.lastAttempt, chatID)
 		c.mu.Unlock()
 		return nil // 窗口不足一个压缩批次（防御：触发时窗口应已满）
+	}
+	if c.summaries != nil {
+		// 调 LLM 前先确认历史摘要可正常加载，避免存储故障导致白耗模型调用并污染 nextSeq。
+		if err := c.summaries.EnsureLoaded(ctx, chatID); err != nil {
+			return fmt.Errorf("加载历史摘要失败: %w", err)
+		}
 	}
 	batch := msgs[:batchEnd]
 

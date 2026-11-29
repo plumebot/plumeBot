@@ -13,13 +13,14 @@ const (
 
 	// ── conversation_summary ──
 
-	sqlSaveSummary = `INSERT INTO conversation_summary (chat_id, seq, text, keywords, decisions, created_at, event_from, event_to)
-	 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	sqlSaveSummary = `INSERT INTO conversation_summary (chat_id, seq, text, keywords, decisions, created_at, event_from, event_to, is_fused)
+	 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	 ON CONFLICT(chat_id, seq) DO UPDATE SET
 	 text=excluded.text, keywords=excluded.keywords, decisions=excluded.decisions, created_at=excluded.created_at,
-	 event_from=excluded.event_from, event_to=excluded.event_to, content_version=conversation_summary.content_version+1`
+	 event_from=excluded.event_from, event_to=excluded.event_to, is_fused=excluded.is_fused,
+	 content_version=conversation_summary.content_version+1`
 
-	sqlListSummaries = `SELECT chat_id, seq, text, keywords, decisions, created_at, event_from, event_to
+	sqlListSummaries = `SELECT chat_id, seq, text, keywords, decisions, created_at, event_from, event_to, is_fused
 	 FROM conversation_summary WHERE chat_id = ? ORDER BY seq DESC LIMIT ?`
 
 	// ── group_profile ──

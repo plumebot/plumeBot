@@ -288,6 +288,31 @@ func (s *ControlService) resolveParams(ctx context.Context, groupID string) (str
 		}
 		return normalizeMode(mode), mergeOverrides(s.defaults, *gc), nil
 	case errors.Is(err, entity.ErrNotFound):
+		// 若查库与自动建行之间管理面已变更配置，跳过默认建行避免覆盖管理员新配置，转而重查一次最新配置。
+		s.cfgFillMu.Lock()
+		changedDuringLookup := s.cfgGen != genBefore
+		s.cfgFillMu.Unlock()
+		if changedDuringLookup {
+			s.cfgFillMu.Lock()
+			genRetry := s.cfgGen
+			s.cfgFillMu.Unlock()
+			if latest, rerr := s.store.GetGroupConfig(ctx, groupID); rerr == nil {
+				s.cfgFillMu.Lock()
+				if s.cfgGen == genRetry {
+					s.groupCfgCache.Set(groupID, *latest)
+				}
+				s.cfgFillMu.Unlock()
+				mode := s.defaultMode
+				if latest.Mode != "" {
+					mode = latest.Mode
+				}
+				return normalizeMode(mode), mergeOverrides(s.defaults, *latest), nil
+			} else if !errors.Is(rerr, entity.ErrNotFound) {
+				return "", ruleConfig{}, rerr
+			}
+			return normalizeMode(s.defaultMode), s.defaults, nil
+		}
+
 		// 群首次出现：快照当前全局生效值落一行（方案 A），供管理面编排与后续 per-group 微调。
 		// 仅当建行落库成功且期间未发生失效时写缓存；写库失败仅告警不写缓存（保证下条消息可重试建行）。
 		defaultGC := s.defaultGroupConfig(groupID)

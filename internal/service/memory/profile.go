@@ -47,7 +47,8 @@ type ProfileCache struct {
 	idleTTL    time.Duration
 	maxEntries int
 	now        func() time.Time
-	loadMu     sync.Mutex // 串行化未命中回源与 Invalidate，避免旧查库结果覆盖管理面新写入
+	genMu      sync.Mutex // 仅保护 gen 与 cache 写/删顺序，绝不包裹 DB IO
+	gen        uint64
 	cache      *ttlcache.Cache[string, *entity.GroupProfile]
 }
 
@@ -74,26 +75,10 @@ func NewProfileCache(store domain.Storage, opts ...ProfileCacheOption) *ProfileC
 
 // TouchMessage 在每条群聊消息到达时加载群画像（群首次出现时加载一次）。私聊消息直接忽略。
 func (p *ProfileCache) TouchMessage(ctx context.Context, msg entity.Message) {
-	if msg.MessageType != "group" {
+	if msg.MessageType != "group" || msg.GroupID == "" {
 		return
 	}
-	gid := msg.GroupID
-	if _, ok := p.cache.Get(gid); ok {
-		return
-	}
-
-	p.loadMu.Lock()
-	defer p.loadMu.Unlock()
-	if _, ok := p.cache.Get(gid); ok {
-		return
-	}
-
-	// 群画像：群首次出现时加载一次；加载失败（非 NotFound）不缓存，下条消息重试。
-	if prof, cached := p.loadGroupProfile(ctx, gid); cached {
-		p.cache.Set(gid, prof)
-		logger.Debug("群画像已加载（缓存 miss）",
-			logger.S("group_id", gid), logger.B("has_profile", prof != nil))
-	}
+	_, _ = p.ensureLoaded(ctx, msg.GroupID)
 }
 
 // GetGroupProfile 返回缓存的群画像；ok=false 表示尚未缓存或已过期淘汰。ok=true 时可能为 nil（已确认无画像）。
@@ -101,12 +86,54 @@ func (p *ProfileCache) GetGroupProfile(groupID string) (*entity.GroupProfile, bo
 	return p.cache.Get(groupID)
 }
 
-// Invalidate 删除指定群的缓存条目（含「已确认无画像」的 nil 占位）。
-// P7-001 管理面写/删 group_profile 后调用，下一条群消息触达时重新加载。
+// GetOrLoad 获取群画像；缓存未命中或已被淘汰/失效时回源加载并按代数安全回填缓存。
+func (p *ProfileCache) GetOrLoad(ctx context.Context, groupID string) (*entity.GroupProfile, bool) {
+	return p.ensureLoaded(ctx, groupID)
+}
+
+func (p *ProfileCache) ensureLoaded(ctx context.Context, groupID string) (*entity.GroupProfile, bool) {
+	if groupID == "" {
+		return nil, false
+	}
+	if prof, ok := p.cache.Get(groupID); ok {
+		return prof, true
+	}
+
+	p.genMu.Lock()
+	genBefore := p.gen
+	p.genMu.Unlock()
+
+	// 群画像：锁外查库；加载失败（非 ErrNotFound）不缓存，下条消息重试。
+	prof, cached := p.loadGroupProfile(ctx, groupID)
+	if !cached {
+		return nil, false
+	}
+
+	wrote := false
+	p.genMu.Lock()
+	if p.gen == genBefore {
+		p.cache.Set(groupID, prof)
+		wrote = true
+	}
+	p.genMu.Unlock()
+
+	if wrote {
+		logger.Debug("群画像已加载（缓存 miss）",
+			logger.S("group_id", groupID), logger.B("has_profile", prof != nil))
+	}
+	return prof, true
+}
+
+// Invalidate 删除指定群的缓存条目（含「已确认无画像」的 nil 占位）并递增代数，防止在途查库回填旧值。
+// P7-001 管理面写/删 group_profile 后调用，下一条群消息触达或组装时重新加载。
 func (p *ProfileCache) Invalidate(groupID string) {
-	p.loadMu.Lock()
+	if groupID == "" {
+		return
+	}
+	p.genMu.Lock()
+	p.gen++
 	p.cache.Delete(groupID)
-	p.loadMu.Unlock()
+	p.genMu.Unlock()
 	logger.Debug("群画像缓存失效", logger.S("group_id", groupID))
 }
 

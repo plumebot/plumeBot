@@ -189,3 +189,112 @@ func TestSummaryStoreEvictAbortsOnArchiveErrorAndRespectsPin(t *testing.T) {
 		t.Fatalf("淘汰后应已落库归档, archived=%+v", store.archived)
 	}
 }
+
+// TestSummaryStoreFusedBarrierPreventsOldReload 验证二级融合（Fused=true）后经闲置淘汰或 Flush 刷盘，
+// 再次唤醒回灌时仅加载融合摘要（截断已被融合覆盖的旧一级原件），不膨胀热链且不回退 seq。
+func TestSummaryStoreFusedBarrierPreventsOldReload(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store := &fakeStorage{}
+	ss := NewSummaryStore(
+		store,
+		WithSummaryStoreBounds(10*time.Second, 10),
+		WithSummaryStoreClock(func() time.Time { return now }),
+	)
+	ctx := context.Background()
+
+	for i := 1; i <= 6; i++ {
+		ss.Append(ctx, "g1", "一级-"+string(rune('0'+i)), nil, nil, nil, nil)
+	}
+	fused := ss.ReplaceWithFused(ctx, "g1", "综合融合", []string{"k"}, []string{"d"}, nil, nil)
+	if fused.Seq != 7 || !fused.Fused {
+		t.Fatalf("融合摘要应为 Seq=7 且 Fused=true, got=%+v", fused)
+	}
+
+	// 推进时钟触发闲置淘汰（或 Flush），将融合摘要也落入归档表（此时库内有 seq 1..7）。
+	now = now.Add(15 * time.Second)
+	if purged := ss.PurgeExpired(ctx); purged != 1 {
+		t.Fatalf("闲置淘汰应归档融合摘要并移除内存, purged=%d", purged)
+	}
+
+	// 唤醒 g1：仅应回灌 [seq=7] 1 条融合摘要，不可复活 seq=3..6 的旧一级摘要。
+	reloaded := ss.GetAll(ctx, "g1")
+	if len(reloaded) != 1 || reloaded[0].Seq != 7 || reloaded[0].Text != "综合融合" || !reloaded[0].Fused {
+		t.Fatalf("融合后唤醒热链应仅含 1 条融合摘要, got=%+v", reloaded)
+	}
+
+	// 下一条 Append 应从 Seq=8 续号且热链长度为 2（不会因复活旧摘要而误触发二次融合）。
+	next := ss.Append(ctx, "g1", "新一级", nil, nil, nil, nil)
+	if next.Seq != 8 {
+		t.Fatalf("唤醒后 seq 应从 8 续号, got=%d", next.Seq)
+	}
+	if chain := ss.GetAll(ctx, "g1"); len(chain) != 2 {
+		t.Fatalf("热链长度应为 2, got=%d", len(chain))
+	}
+}
+
+// TestSummaryStoreLoadErrorDoesNotCorruptSessionOrSeq 验证 ListSummaries 报错时不将残缺会话写入内存，
+// 恢复后能正常回灌历史且不导致 nextSeq=1 覆盖已有归档。
+func TestSummaryStoreLoadErrorDoesNotCorruptSessionOrSeq(t *testing.T) {
+	store := &fakeStorage{
+		archived: []entity.Summary{
+			{ChatID: "g1", Seq: 1, Text: "历史一"},
+			{ChatID: "g1", Seq: 2, Text: "历史二"},
+		},
+		listErr: errors.New("temp db error"),
+	}
+	ss := NewSummaryStore(store)
+	ctx := context.Background()
+
+	if err := ss.EnsureLoaded(ctx, "g1"); err == nil {
+		t.Fatal("ListSummaries 故障时 EnsureLoaded 应返回 error")
+	}
+	if got := ss.GetAll(ctx, "g1"); len(got) != 0 {
+		t.Fatalf("回灌失败时 GetAll 应返回空切片, got=%+v", got)
+	}
+	if ss.SessionCount() != 0 {
+		t.Fatalf("回灌失败不应将残缺会话写入内存, SessionCount=%d", ss.SessionCount())
+	}
+
+	// 恢复 DB 读取后再次访问，应完整回灌 seq 1..2 并从 3 续号。
+	store.mu.Lock()
+	store.listErr = nil
+	store.mu.Unlock()
+
+	got := ss.GetAll(ctx, "g1")
+	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 {
+		t.Fatalf("恢复后应完整回灌历史归档, got=%+v", got)
+	}
+	next := ss.Append(ctx, "g1", "历史三", nil, nil, nil, nil)
+	if next.Seq != 3 {
+		t.Fatalf("恢复后应从 3 单调续号，不可回退覆盖 seq=1, got=%d", next.Seq)
+	}
+}
+
+// TestSummaryStoreSweepSurvivesCanceledRequestContext 验证写/读触发的摊还清扫使用脱离请求取消的独立上下文，
+// 不因调用方 ctx 被取消而中断待淘汰会话的归档。
+func TestSummaryStoreSweepSurvivesCanceledRequestContext(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store := &fakeStorage{respectCtx: true}
+	ss := NewSummaryStore(
+		store,
+		WithSummaryStoreBounds(10*time.Second, 1),
+		WithSummaryStoreClock(func() time.Time { return now }),
+	)
+
+	ss.Append(context.Background(), "g1", "待归档", nil, nil, nil, nil)
+
+	// 推进时钟，使读取 g2 时仅在写前先加载 g2 并触发对超限 g1 的摊还清扫；
+	// 构造一个带 cancel 的 ctx 并提前取消：注意 EnsureLoaded 先要查 g2 的 ListSummaries，因此仅在
+	// ListSummaries 阶段用未取消 ctx，而在淘汰阶段测 sweepCandidates 自身对已取消 ctx 的免疫。
+	now = now.Add(20 * time.Second)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ss.sweepCandidates(canceledCtx, []string{"g1"})
+
+	if ss.SessionCount() != 0 {
+		t.Fatalf("独立上下文归档淘汰后 SessionCount 应=0, got=%d", ss.SessionCount())
+	}
+	if len(store.archived) != 1 || store.archived[0].ChatID != "g1" {
+		t.Fatalf("待淘汰会话应完整落库归档, archived=%+v", store.archived)
+	}
+}

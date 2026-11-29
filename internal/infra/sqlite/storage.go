@@ -209,8 +209,12 @@ func (s *Storage) UpdateMessageParts(ctx context.Context, messageID string, part
 func (s *Storage) SaveSummary(ctx context.Context, sum entity.Summary) error {
 	keywords, _ := json.Marshal(sum.Keywords)
 	decisions, _ := json.Marshal(sum.Decisions)
+	isFused := 0
+	if sum.Fused {
+		isFused = 1
+	}
 	_, err := s.db.ExecContext(ctx, sqlSaveSummary,
-		sum.ChatID, sum.Seq, sum.Text, string(keywords), string(decisions), sum.CreatedAt, sum.EventFrom, sum.EventTo)
+		sum.ChatID, sum.Seq, sum.Text, string(keywords), string(decisions), sum.CreatedAt, sum.EventFrom, sum.EventTo, isFused)
 	return err
 }
 
@@ -227,9 +231,11 @@ func (s *Storage) ListSummaries(ctx context.Context, chatID string, limit int) (
 	for rows.Next() {
 		var sum entity.Summary
 		var keywords, decisions string
-		if err := rows.Scan(&sum.ChatID, &sum.Seq, &sum.Text, &keywords, &decisions, &sum.CreatedAt, &sum.EventFrom, &sum.EventTo); err != nil {
+		var isFused int
+		if err := rows.Scan(&sum.ChatID, &sum.Seq, &sum.Text, &keywords, &decisions, &sum.CreatedAt, &sum.EventFrom, &sum.EventTo, &isFused); err != nil {
 			return nil, err
 		}
+		sum.Fused = isFused != 0
 		json.Unmarshal([]byte(keywords), &sum.Keywords)
 		json.Unmarshal([]byte(decisions), &sum.Decisions)
 		out = append(out, sum)

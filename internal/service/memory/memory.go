@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ type serviceOptions struct {
 	hasSummaryBounds   bool
 	summaryIdleTTL     time.Duration
 	summaryMaxSessions int
+	drainTimeout       time.Duration
 }
 
 // WithServiceClock 为 ProfileCache、SummaryStore 与 Compressor 统一注入时钟函数。
@@ -57,6 +59,15 @@ func WithSummaryBounds(idleTTL time.Duration, maxSessions int) ServiceOption {
 		o.hasSummaryBounds = true
 		o.summaryIdleTTL = idleTTL
 		o.summaryMaxSessions = maxSessions
+	}
+}
+
+// WithServiceDrainTimeout 设置 MemoryService.Close 等待在途异步压缩排空的超时上限。
+func WithServiceDrainTimeout(d time.Duration) ServiceOption {
+	return func(o *serviceOptions) {
+		if d > 0 {
+			o.drainTimeout = d
+		}
 	}
 }
 
@@ -134,6 +145,9 @@ func NewMemoryServiceWithOptions(memory domain.Memory, store domain.Storage, sum
 	}
 	if cfg.hasSummaryBounds {
 		sumOpts = append(sumOpts, WithSummaryStoreBounds(cfg.summaryIdleTTL, cfg.summaryMaxSessions))
+	}
+	if cfg.drainTimeout > 0 {
+		compOpts = append(compOpts, WithCompressorDrainTimeout(cfg.drainTimeout))
 	}
 
 	summaries := NewSummaryStore(store, sumOpts...)
@@ -218,10 +232,24 @@ func (s *MemoryService) WaitCompression() {
 	s.compressor.Wait()
 }
 
-// Close 停止接受新的异步压缩、排空所有在途压缩协程并将热链中尚未归档的摘要安全刷盘。
+// Close 停止接受新的异步压缩、在默认超时内排空所有在途压缩协程并将热链中尚未归档的摘要安全刷盘。
 func (s *MemoryService) Close() error {
-	s.compressor.Close()
-	return s.compressor.summaries.Flush(context.Background())
+	drainTimeout := s.compressor.drainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = DefaultCloseDrainTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	return s.CloseContext(ctx)
+}
+
+// CloseContext 停止接受新的异步压缩，按 ctx 超时上限排空在途压缩，并在独立短超时内将未归档摘要安全刷盘。
+func (s *MemoryService) CloseContext(ctx context.Context) error {
+	drainErr := s.compressor.CloseContext(ctx)
+	flushCtx, cancel := context.WithTimeout(context.Background(), defaultSummaryArchiveTimeout)
+	defer cancel()
+	flushErr := s.compressor.summaries.Flush(flushCtx)
+	return errors.Join(drainErr, flushErr)
 }
 
 // PurgeExpired 主动清理窗口、群画像缓存与摘要热链中的闲置/超限条目。

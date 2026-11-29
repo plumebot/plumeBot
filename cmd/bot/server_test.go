@@ -289,21 +289,26 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	// 注入固定白天时钟，避免默认静默时段（23:00-07:00）导致测试随本地时间失败。
+	daytime := time.Date(2026, 11, 28, 12, 0, 0, 0, time.Local)
+	ctrlSvc := control.NewControlService(
+		config.ControlConfig{Mode: "mention"},
+		store,
+		control.WithClock(func() time.Time { return daytime }),
+	)
 	memSvc := memory.NewMemoryService(memory.NewWindow(), store, nil, memory.BuilderConfig{AgentName: "PlumeBot"})
 
-	port := config.DefaultAdminPort + 200
 	cfg := config.Config{
 		Admin: config.AdminConfig{
 			Enabled:         true,
-			Port:            port,
+			Port:            config.DefaultAdminPort,
 			JWTSecret:       "test-secret-key-for-admin-web-wiring",
 			TokenTTLSeconds: 3600,
 			WebDir:          t.TempDir(),
 		},
 	}
 
-	srv := startAdminWeb(
+	handler := buildAdminWebHandler(
 		cfg,
 		cfg,
 		entity.PlatformOneBot,
@@ -316,21 +321,13 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 		nil,
 		nil,
 	)
-	if srv == nil {
-		t.Fatal("startAdminWeb 返回 nil")
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	})
 
 	// 1. 注册管理员拿 token。
 	regBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "password123"})
 	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(regBody))
 	regReq.Header.Set("Content-Type", "application/json")
 	regW := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(regW, regReq)
+	handler.ServeHTTP(regW, regReq)
 	if regW.Code != http.StatusOK {
 		t.Fatalf("注册失败 status=%d body=%s", regW.Code, regW.Body.String())
 	}
@@ -362,7 +359,7 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 	putReq.Header.Set("Content-Type", "application/json")
 	putReq.Header.Set("Authorization", "Bearer "+regResp.Data.Token)
 	putW := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(putW, putReq)
+	handler.ServeHTTP(putW, putReq)
 	if putW.Code != http.StatusOK {
 		t.Fatalf("PUT 群配置失败 status=%d body=%s", putW.Code, putW.Body.String())
 	}

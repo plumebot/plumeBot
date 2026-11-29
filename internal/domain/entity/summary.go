@@ -12,4 +12,5 @@ type Summary struct {
 	CreatedAt int64    // 生成时间（Unix 秒）
 	EventFrom *int64   // 覆盖对话的最早事件时间；nil = 旧摘要或无法确定
 	EventTo   *int64   // 覆盖对话的最晚事件时间；nil = 旧摘要或无法确定
+	Fused     bool     // 是否为二级融合产出的综合摘要（全部→1；回灌热链时作为截断屏障，避免已被融合的前序一级摘要重复回灌）
 }

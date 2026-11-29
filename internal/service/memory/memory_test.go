@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -32,8 +33,13 @@ type fakeStorage struct {
 	groupProf map[string]*entity.GroupProfile
 	groupGets int // 群画像查询次数
 
-	archived []entity.Summary // SaveSummary 落库的归档摘要
-	saveErr  error
+	archived   []entity.Summary // SaveSummary 落库的归档摘要
+	saveErr    error
+	listErr    error
+	respectCtx bool
+
+	getProfStarted chan struct{}
+	getProfBlock   chan struct{}
 }
 
 func (f *fakeStorage) SaveMessage(_ context.Context, _ string, msg entity.Message) error {
@@ -45,17 +51,35 @@ func (f *fakeStorage) SaveMessage(_ context.Context, _ string, msg entity.Messag
 
 func (f *fakeStorage) GetGroupProfile(_ context.Context, groupID string) (*entity.GroupProfile, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.groupGets++
+	started := f.getProfStarted
+	block := f.getProfBlock
+	f.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		<-block
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if p, ok := f.groupProf[groupID]; ok {
 		return p, nil
 	}
 	return nil, entity.ErrNotFound
 }
 
-func (f *fakeStorage) SaveSummary(_ context.Context, sum entity.Summary) error {
+func (f *fakeStorage) SaveSummary(ctx context.Context, sum entity.Summary) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.respectCtx && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if f.saveErr != nil {
 		return f.saveErr
 	}
@@ -69,9 +93,15 @@ func (f *fakeStorage) SaveSummary(_ context.Context, sum entity.Summary) error {
 	return nil
 }
 
-func (f *fakeStorage) ListSummaries(_ context.Context, chatID string, limit int) ([]entity.Summary, error) {
+func (f *fakeStorage) ListSummaries(ctx context.Context, chatID string, limit int) ([]entity.Summary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.respectCtx && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []entity.Summary
 	for i := len(f.archived) - 1; i >= 0; i-- {
 		if f.archived[i].ChatID == chatID {
@@ -98,14 +128,16 @@ type fakeSummarizer struct {
 	errAt     int           // 第 N 次调用时返回 err（0 = 不按次数触发）
 	startedCh chan struct{} // 非空时在进入 Summarize 时关闭（仅首次）或发信号
 	blockCh   chan struct{} // 非空时阻塞等待其关闭
+	waitCtx   bool          // true 时在等待 blockCh 期间响应 ctx.Done()
 }
 
-func (f *fakeSummarizer) Summarize(_ context.Context, _ string, _ string) (string, error) {
+func (f *fakeSummarizer) Summarize(ctx context.Context, _ string, _ string) (string, error) {
 	f.mu.Lock()
 	f.calls++
 	callNo := f.calls
 	startedCh := f.startedCh
 	blockCh := f.blockCh
+	waitCtx := f.waitCtx
 	f.mu.Unlock()
 
 	if startedCh != nil {
@@ -115,7 +147,15 @@ func (f *fakeSummarizer) Summarize(_ context.Context, _ string, _ string) (strin
 		}
 	}
 	if blockCh != nil {
-		<-blockCh
+		if waitCtx {
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		} else {
+			<-blockCh
+		}
 	}
 
 	f.mu.Lock()
@@ -271,5 +311,53 @@ func TestMemoryServiceCloseDrainsCompressionAndFlushesSummaries(t *testing.T) {
 	sum.mu.Unlock()
 	if calls != 1 {
 		t.Fatalf("Close 后不应再触发新压缩, calls=%d", calls)
+	}
+}
+
+// TestMemoryServiceCloseCancelsHungSummarizerOnDrainTimeout 验证当外部 LLM 摘要调用挂起超过排空超时时，
+// MemoryService.Close 会主动取消在途压缩请求并安全退出，且不裁剪窗口消息。
+func TestMemoryServiceCloseCancelsHungSummarizerOnDrainTimeout(t *testing.T) {
+	store := &fakeStorage{}
+	started := make(chan struct{}, 1)
+	block := make(chan struct{})
+	sum := &fakeSummarizer{
+		startedCh: started,
+		blockCh:   block,
+		waitCtx:   true,
+	}
+
+	w := NewWindow()
+	svc := NewMemoryServiceWithOptions(
+		w,
+		store,
+		sum,
+		BuilderConfig{},
+		nil,
+		WithServiceDrainTimeout(30*time.Millisecond),
+	)
+
+	for i := 1; i <= WindowCap; i++ {
+		m := groupMsg("g-hung", "m")
+		m.MessageID = string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)))
+		if _, err := svc.PersistMessage(context.Background(), m); err != nil {
+			t.Fatalf("持久化失败: %v", err)
+		}
+	}
+
+	svc.Compress(context.Background(), groupMsg("g-hung", "trigger"))
+	<-started
+
+	start := time.Now()
+	err := svc.Close()
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("超时排空应返回 context.DeadlineExceeded, 实际=%v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("超时取消应快速退出, 实际耗时=%v", elapsed)
+	}
+	win, _ := svc.GetWindow(context.Background(), "g-hung")
+	if len(win) != WindowCap {
+		t.Fatalf("取消压缩后不应裁剪窗口消息, 实际=%d", len(win))
 	}
 }

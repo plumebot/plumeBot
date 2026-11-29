@@ -218,7 +218,7 @@ func (s *MemoryService) buildProfileText(ctx context.Context, rt builderRuntime,
 	var sb strings.Builder
 	sb.WriteString("## 会话画像\n")
 	if msg.GroupID != "" {
-		if prof, ok := s.profiles.GetGroupProfile(msg.GroupID); ok && prof != nil {
+		if prof, ok := s.profiles.GetOrLoad(ctx, msg.GroupID); ok && prof != nil {
 			sb.WriteString("【群信息】\n")
 			fmt.Fprintf(&sb, "群 ID：%s\n", msg.GroupID)
 			if prof.Culture != "" {

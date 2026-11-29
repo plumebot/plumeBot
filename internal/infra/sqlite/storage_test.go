@@ -51,13 +51,24 @@ func TestConversationSummaryArchive(t *testing.T) {
 		t.Errorf("limit 应取最新 N 条正序, 实际: %+v", limited)
 	}
 
-	// upsert 幂等：重存同 (chat_id, seq) 应覆盖而非新增行。
-	if err := s.SaveSummary(ctx, entity.Summary{ChatID: "g1", Seq: 3, Text: "三改", CreatedAt: 2}); err != nil {
+	// upsert 幂等：重存同 (chat_id, seq) 应覆盖而非新增行，且 is_fused 标记可正确往返。
+	if err := s.SaveSummary(ctx, entity.Summary{ChatID: "g1", Seq: 3, Text: "三改", CreatedAt: 2, Fused: true}); err != nil {
 		t.Fatalf("SaveSummary 失败: %v", err)
 	}
-	after, _ := s.ListSummaries(ctx, "g1", 5)
-	if len(after) != 3 || after[2].Text != "三改" {
-		t.Errorf("同 seq 重存应覆盖不新增, 实际: %+v", after)
+	after, err := s.ListSummaries(ctx, "g1", 5)
+	if err != nil {
+		t.Fatalf("ListSummaries 失败: %v", err)
+	}
+	if len(after) != 3 || after[2].Text != "三改" || !after[2].Fused || after[0].Fused {
+		t.Errorf("同 seq 重存应覆盖不新增并保留 Fused 标记, 实际: %+v", after)
+	}
+
+	versions, err := s.appliedMigrations(ctx)
+	if err != nil {
+		t.Fatalf("读取已执行迁移失败: %v", err)
+	}
+	if !versions["010_summary_fused.sql"] {
+		t.Errorf("应记录 010_summary_fused.sql 迁移版本, 实际: %v", versions)
 	}
 }
 
