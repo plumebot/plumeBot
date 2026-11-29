@@ -142,6 +142,9 @@ func TestCacheFixedTTLAndSlidingIdleTTL(t *testing.T) {
 	if got := idle.PurgeExpired(); got != 1 {
 		t.Fatalf("PurgeExpired() = %d, 期望 1", got)
 	}
+	if _, ok := idle.Get("hot"); !ok {
+		t.Fatal("hot 续命后应仍存活")
+	}
 	// 3. 固定 TTL 场景下（即使链表尾 B 未过期），PurgeExpired 也不会提前 break 而漏清头部的过期条目 A。
 	clk2 := newFakeClock()
 	noEarlyBreak := New[string, string](Options[string, string]{
@@ -168,7 +171,10 @@ func TestCacheFixedTTLAndSlidingIdleTTL(t *testing.T) {
 	}
 
 	// 4. 时钟回拨不应误判过期，且 MaxEntries <= 0 可容纳多条记录不被容量驱逐。
-	clk2.Advance(-2 * time.Second)
+	clk2.Advance(-10 * time.Second) // 从 +11s 回拨至 +1s（早于 B 的写入时刻 +6s），覆盖负向时间差
+	if got := noEarlyBreak.PurgeExpired(); got != 0 {
+		t.Fatalf("时钟回拨后 PurgeExpired() = %d, 期望 0", got)
+	}
 	if _, ok := noEarlyBreak.Get("B"); !ok {
 		t.Fatal("时钟回拨后未到期条目应继续存活")
 	}
@@ -184,7 +190,7 @@ func TestCacheGetOrLoadAndEvictReasonsAndReentrantCallback(t *testing.T) {
 	clk := newFakeClock()
 	var c *Cache[string, int]
 	var loadCount atomic.Int32
-	var seen []EvictReason
+	var seen []string
 	var reentrantLen int
 
 	c = New[string, int](Options[string, int]{
@@ -192,7 +198,7 @@ func TestCacheGetOrLoadAndEvictReasonsAndReentrantCallback(t *testing.T) {
 		IdleTTL:    10 * time.Second,
 		Now:        clk.Now,
 		OnEvict: func(k string, v int, reason EvictReason) {
-			seen = append(seen, reason)
+			seen = append(seen, fmt.Sprintf("%s:%d:%d", k, v, reason))
 			// 在回调中重入调用缓存方法，验证锁已提前释放不死锁。
 			reentrantLen = c.Len()
 			_, _ = c.Peek(k)
@@ -246,17 +252,24 @@ func TestCacheGetOrLoadAndEvictReasonsAndReentrantCallback(t *testing.T) {
 		t.Fatalf("过期后 GetOrLoad 重建异常: val=%d loads=%d", reloaded, loadCount.Load())
 	}
 
-	// 序列预期：k1(Capacity), k2(Delete), k3(Get Expired), k4旧值(Set覆写 Expired),
-	// k5(Delete Expired), k4新值(Set("k6")摊还清扫 Expired), k6(GetOrLoad Expired)
-	if len(seen) != 7 ||
-		seen[0] != EvictCapacity ||
-		seen[1] != EvictDelete ||
-		seen[2] != EvictExpired ||
-		seen[3] != EvictExpired ||
-		seen[4] != EvictExpired ||
-		seen[5] != EvictExpired ||
-		seen[6] != EvictExpired {
-		t.Fatalf("淘汰原因序列不符: %v", seen)
+	// 序列预期：k1:100(Capacity), k2:2(Delete), k3:3(Get Expired), k4:4(Set覆写旧值 Expired),
+	// k5:5(Delete Expired), k4:40(Set("k6")摊还清扫新值 Expired), k6:6(GetOrLoad Expired)
+	wantSeen := []string{
+		fmt.Sprintf("k1:100:%d", EvictCapacity),
+		fmt.Sprintf("k2:2:%d", EvictDelete),
+		fmt.Sprintf("k3:3:%d", EvictExpired),
+		fmt.Sprintf("k4:4:%d", EvictExpired),
+		fmt.Sprintf("k5:5:%d", EvictExpired),
+		fmt.Sprintf("k4:40:%d", EvictExpired),
+		fmt.Sprintf("k6:6:%d", EvictExpired),
+	}
+	if len(seen) != len(wantSeen) {
+		t.Fatalf("淘汰序列长度不符: got=%v want=%v", seen, wantSeen)
+	}
+	for i := range wantSeen {
+		if seen[i] != wantSeen[i] {
+			t.Fatalf("淘汰序列不符: got=%v want=%v", seen, wantSeen)
+		}
 	}
 	if reentrantLen < 0 {
 		t.Fatalf("非法 reentrantLen=%d", reentrantLen)

@@ -15,6 +15,27 @@ import (
 	"plumebot/pkg/logger"
 )
 
+// Option 配置 EventService 内部治理参数（如限流器边界与可控时钟，供压测与单测注入）。
+type Option func(*eventOptions)
+
+type eventOptions struct {
+	rlOpts []rateLimiterOption
+}
+
+// WithRateLimiterBounds 设置消息限流器缓存的 IdleTTL 与最大会话桶数。
+func WithRateLimiterBounds(idleTTL time.Duration, maxEntries int) Option {
+	return func(o *eventOptions) {
+		o.rlOpts = append(o.rlOpts, withRateLimiterBounds(idleTTL, maxEntries))
+	}
+}
+
+// WithRateLimiterClock 为消息限流器注入可控时钟函数。
+func WithRateLimiterClock(nowFn func() time.Time) Option {
+	return func(o *eventOptions) {
+		o.rlOpts = append(o.rlOpts, withRateLimiterClock(nowFn))
+	}
+}
+
 // EventService 是顶层事件调度编排，组合所有子 service。
 type EventService struct {
 	agent         *agent.AgentService
@@ -22,6 +43,7 @@ type EventService struct {
 	plugin        *plugin.PluginService
 	control       domain.Control
 	scheduler     *PluginScheduler
+	rateLimiter   *rateLimiter
 	botID         string // bot 自身 QQ 号（BuildMessages 的 assistant 角色映射 + bot 回复 UserID）
 	botName       string // bot 展示名（cfg.Bot.Name，空兜底 DefaultBotName）：bot 自身回复的 SenderName，上下文渲染为 botID(botName)
 	msgChain      Handler
@@ -31,6 +53,22 @@ type EventService struct {
 // SetScheduler 注入插件定时计划调度器（可选，nil 时命令层忽略并告警 Schedules）。
 func (s *EventService) SetScheduler(sch *PluginScheduler) {
 	s.scheduler = sch
+}
+
+// RateLimiterLen 返回当前会话限流器缓存中的驻留桶数量。
+func (s *EventService) RateLimiterLen() int {
+	if s == nil || s.rateLimiter == nil || s.rateLimiter.limit == nil {
+		return 0
+	}
+	return s.rateLimiter.limit.Len()
+}
+
+// PurgeExpiredRateLimiters 主动清扫已超过 IdleTTL 的闲置会话限流桶，返回清理数量。
+func (s *EventService) PurgeExpiredRateLimiters() int {
+	if s == nil || s.rateLimiter == nil || s.rateLimiter.limit == nil {
+		return 0
+	}
+	return s.rateLimiter.limit.PurgeExpired()
 }
 
 // NewEventService 创建 EventService，注入全部子 service 与中间件配置。
@@ -47,21 +85,30 @@ func NewEventService(
 	mwCfg config.MiddlewareConfig,
 	botID string,
 	botName string,
+	opts ...Option,
 ) *EventService {
 	if botName == "" {
 		botName = config.DefaultBotName
 	}
+	var cfg eventOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	rl := newRateLimiter(mwCfg.RateLimit, cfg.rlOpts...)
 	s := &EventService{
-		agent:   agent,
-		memory:  memory,
-		plugin:  plugin,
-		control: control,
-		botID:   botID,
-		botName: botName,
+		agent:       agent,
+		memory:      memory,
+		plugin:      plugin,
+		control:     control,
+		rateLimiter: rl,
+		botID:       botID,
+		botName:     botName,
 	}
 	mws := []Middleware{
 		logMiddleware,
-		rateLimitMiddleware(newRateLimiter(mwCfg.RateLimit)),
+		rateLimitMiddleware(rl),
 		sensitiveWordMiddleware(newSensitiveWordFilter(mwCfg.SensitiveWords)),
 	}
 	outMws := []OutboundMiddleware{

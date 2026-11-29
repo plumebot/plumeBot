@@ -82,6 +82,7 @@ ZeroBot (连接层，只管收发)
   （`Window` 用 `sync.Map` 注册表 + 每会话 `sync.Mutex`，与 §9.2 service/control 的 per-session 锁同模式）。
   `GetWindow` 深拷贝 Parts（B-040 定案，P6-002）：组装/压缩各持独立快照，无逃逸数组竞态；
   图片描述经 `BackfillParts` 窗口锁内深拷贝回填，无跨 LLM 持锁，同会话组装与压缩互不阻塞。
+- 有界治理（P6-003，`B-004`）：`Window` 默认 `IdleTTL = 24h`、`MaxSessions = 1000`，通过 `evicted` 墓碑标记 + `sw.mu` 锁内二次校验 + `CompareAndDelete` 并发安全淘汰长期闲置会话（写路径遇墓碑自动重试 `LoadOrStore`，杜绝写入孤立切片；全量消息仍在 SQLite `messages` 持久保存）。
 - 作用：直接拼入 prompt 让 Agent 知道"刚刚在聊什么"
 
 ### 4.2 成员记忆（私聊 / 群聊，中期）
@@ -102,7 +103,7 @@ ZeroBot (连接层，只管收发)
 - 存储：SQLite，每个群一条
 - 内容：群文化特征、主流话题、活跃时段、群规、黑话词典、氛围标签
 - 更新：黑话/梗持续学习+人工审核；氛围标签周期性 LLM 分析
-- 召回：精确查询 group_id
+- 召回：精确查询 group_id（`ProfileCache` 采用 `pkg/ttlcache` 有界缓存，默认 `IdleTTL = 6h`、`MaxEntries = 1024`，保留 `ErrNotFound` 负缓存并支持管理面写/删后经 `InvalidateGroupProfile` 即时失效与代数防并发脏回填，P6-003 `B-004`）
 
 ### 4.3.1 画像（聚合）与条目记忆（明细）的分界
 
@@ -163,11 +164,12 @@ Agent 通过 eino Tool 机制驱动记忆更新，在对话中自行判断何时
 
 - 方式：直接拼接在 prompt 中，位于人格设定之后、当前窗口之前
 
-### 5.5 摘要存储（P3-003 定案）
+### 5.5 摘要存储（P3-003 定案，P6-003 有界治理）
 
-- 热链存内存：当前参与对话的最新摘要，参与二级融合与 FIFO 淘汰，直接拼入 prompt（§5.4）。
+- 热链存内存：当前参与对话的最新摘要，参与二级融合与 FIFO 淘汰，直接拼入 prompt（§5.4）。`SummaryStore` 采用 `IdleTTL = 24h`、`MaxSessions = 1000` 有界驻留；淘汰闲置会话前先幂等执行 `SaveSummary` 将未归档热链摘要全量落库（失败则中止淘汰，正在压缩会话通过 `Pin/Unpin` 保护跳过淘汰），再次触达时从归档完整回灌（含 `010_summary_fused` `Fused` 二级融合屏障，防止复活融合前旧一级摘要）且保持 `nextSeq` 单调递增。
 - 长程归档存 SQLite（`conversation_summary` 表）：被融合覆盖 / 被淘汰的摘要落库，
   重启后按会话回灌最新若干条作热链底；其余长程历史保留在库中，由 §4.5 的后台索引器维护可重建词法/向量索引。
+- 停机排空：`Compressor` 通过 `sync.WaitGroup` 与 `stopCtx` 管理异步压缩协程，由 `MemoryService.Close` 在 `storageInfra.Close()` 之前排空在途压缩并将未归档热链摘要安全刷盘。
 
 ---
 
@@ -361,8 +363,8 @@ per-group `group_config` 列（非 0/非空）→ 全局 `cfg.Control.state` →
 `energy` → `cooldown`/连续休息 → `auto_pass`。命中即返回对应 `DecisionReason`
 （`short_message`/`quiet_hours`/`low_energy`/`cooldown`，B-023 定名，已完结）。
 
-**运行态**：精力/冷却/连续计数存 `bot_state.state` JSON（`group_state` 结构），每群一条；
-私聊独立一行（key=`"private:"+UserID`，与 §4 会话键一致）。`OnReplied` 在 **发送成功环节**回调
+**运行态与并发治理（P6-003 收官）**：精力/冷却/连续计数存 `bot_state.state` JSON（`group_state` 结构），每群一条；
+私聊独立一行（key=`"private:"+UserID`，与 §4 会话键一致）。`ControlService` 对同一会话的「读-改-写」采用引用计数会话互斥锁（`refs == 0` 空闲即删，消除无界锁表内存累积，`B-004`）；`group_config` 采用短固定 `TTL = 30s`、`MaxEntries = 1024` 有界内存缓存（自动建行仅落库成功才写缓存），并通过 `domain.GroupConfigInvalidator` + 代数防并发脏回填实现管理面写/删配置 0ms 即时失效（`B-036`）。`OnReplied` 在 **发送成功环节**回调
 （P6-002 定案，B-038：event 管线 respond 在 `domain.Sender.Send` 成功后才调用，移除 judge 触发点，
 防同一消息重复记账），消耗精力、记冷却、递增连续计数。主动发言 DB 故障 fail-closed（不主动刷屏）；
 强制回复不读状态、故障必回。发送失败 / Agent 推理失败 = bot 未说话，不记账、不追加窗口。
@@ -399,11 +401,11 @@ Agent 上下文窗口仅保留消息事件，通知/请求/元事件不污染对
         └── 群聊 → 按触发模式走 Agent / 忽略
 ```
 
-> 注（P6-002/B-015 已实现）：插件分支校验指令集后，回复（`Reply`）经 ctx 内 `domain.Sender` 执行发送
+> 注（P6-002/B-015/P6-003 已实现）：插件分支校验指令集后，回复（`Reply`）经 ctx 内 `domain.Sender` 执行发送
 > （§8.6 / B-017），群管理动作（`Actions`）经 ctx 内 `domain.GroupManager` 执行（B-015，先发回复后
 > 执行动作，失败仅告警日志）；普通消息触发判断命中后走
 > 完整回复闭环：拼 prompt（§6）→ Agent 推理（记忆工具经 ctx 会话身份写入）→ 经 `domain.Sender`
-> 发送（§9.2 OnReplied 在发送成功环节记账）。上图为已实现链路。
+> 发送（§9.2 OnReplied 在发送成功环节记账）。边缘限流器（`service/event.rateLimiter` 与 `handler/web.ipLimiter`）均采用 `IdleTTL = 1h`、`MaxEntries = 4096` 有界 LRU 缓存；`EinoMediaDescriber` 采用 `2000` 容量真 LRU + 过期冷却清理；`data/image_cache/` 采用 `O_CREATE|O_EXCL` 原子去重落盘、命中刷新 `mtime` 与 `MaxAge = 7d / MaxBytes = 256MiB / MaxFiles = 4096` 双阈值 `Prune()` 清理（`B-022`）。上图为已实现链路。
 
 ### 10.3 通知管线（规则处理）
 
@@ -641,20 +643,16 @@ NapCat → OneBot WS → ZeroBot
 - 失败语义：启动/运行错误（非 `http.ErrServerClosed`）仅 `logger.Error` 告警并继续运行——
   web 是辅助服务，不因端口占用拖垮 bot 核心。
 
-### 16.2 优雅关闭流程（信号驱动）
+### 16.2 优雅关闭流程（信号驱动与资源排空）
 
-实际启动顺序（取代 §14.3 旧 7 步末尾的「阻塞 Run」表述）：
+实际启动与停机顺序（取代 §14.3 旧 7 步末尾的「阻塞 Run」表述）：
 
-1. 创建 onebot client 后 `go client.Run()`（goroutine；ZeroBot 底层自动重连）；
-2. `signal.Notify(os.Interrupt, SIGTERM)`，主 goroutine 阻塞等待退出信号；
-3. 收到信号：日志记录 → `http.Server.Shutdown`（5s 超时，排空 web 在途请求）→
-   return main 触发既有 defer 链（`pluginSvc.Close` → `storageInfra.Close` →
-   `logger.Sync`；注册顺序保证 LIFO 正确）→ 进程退出。
+1. 启动阶段执行 `pruneImageCacheOnStart(imgCache)` 清理历史超龄或超限缓存图片，并完成存储/插件/连接器装配；
+2. 平台连接器 `connector.Run(runCtx)` 在独立 goroutine 运行，主 goroutine 阻塞等待 `SIGINT`/`SIGTERM`、管理端/自更新重启信号 `restartCh` 或连接器异常退出 `runDone`；
+3. 收到退出/重启信号后，先调用 `drainRuntime(...)` 按序停止动态入口（`web.Shutdown` 5s 超时排空在途请求 → `pluginScheduler.Close` → `cancel(runCtx)` + `<-runDone` → `connector.Close`）；
+4. 随后由 `run()` 返回触发 LIFO `defer` 链逆序收敛剩余资源：`closeMemoryService(memorySvc)`（排空在途异步压缩协程并将未归档热链摘要安全刷盘）→ `pluginSvc.Close` → `recallCtrl.Close`（排空后台召回索引器）→ `storageInfra.Close`（关闭 SQLite WAL）→ `logger.Sync`。
 
-约束（接受现实）：ZeroBot v1.8.2 无官方优雅停止 API（`RunAndBlock` 阻塞在 driver 无限重连
-循环，WSClient 无 Close），故 OneBot 连接自身不排空——进程退出即终止其内部 goroutine，
-QQ 在途事件不做等待。二次信号安全网：`signal.Stop` 恢复默认信号处理，关闭过程中再次
-Ctrl+C 直接终止进程（防卡死）。
+二次信号安全网：`signal.Stop` 恢复默认信号处理，关闭过程中再次 Ctrl+C 直接终止进程（防卡死）。
 
 ---
 

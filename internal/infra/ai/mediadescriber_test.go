@@ -533,25 +533,44 @@ func (m *threadSafeChatModel) Stream(context.Context, []*schema.Message, ...mode
 	return nil, errors.New("not implemented")
 }
 
-// TestEinoMediaDescriberConcurrent 验证多协程并发调用 Describe（命中/LRU淘汰/失败冷却）无竞态或死锁。
+// TestEinoMediaDescriberConcurrent 验证多协程并发调用 Describe（命中/LRU淘汰/失败冷却上限与清扫）无竞态或死锁。
 func TestEinoMediaDescriberConcurrent(t *testing.T) {
 	dir := t.TempDir()
 	cm := &threadSafeChatModel{}
+
+	var clkMu sync.Mutex
+	curNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return curNow
+	}
+	advanceNow := func(delta time.Duration) {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		curNow = curNow.Add(delta)
+	}
+
 	d := &EinoMediaDescriber{
 		cm:       cm,
 		http:     &http.Client{},
 		cacheCap: 4,
+		nowFn:    nowFn,
 	}
 
 	validParts := make([]entity.ContentPart, 8)
+	missingParts := make([]entity.ContentPart, 8)
 	for i := range validParts {
 		validParts[i] = entity.ContentPart{
 			Type:     entity.PartTypeImage,
 			URL:      "https://ex/img.png",
 			FileHash: strings.Repeat(string(rune('a'+i)), 32),
 		}
+		missingParts[i] = entity.ContentPart{
+			Type: entity.PartTypeImage,
+			URL:  filepath.Join(dir, "missing-"+string(rune('a'+i))+".png"),
+		}
 	}
-	missing := entity.ContentPart{Type: entity.PartTypeImage, URL: filepath.Join(dir, "missing.png")}
 
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
@@ -559,8 +578,15 @@ func TestEinoMediaDescriberConcurrent(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for i := 0; i < 40; i++ {
-				if i%7 == 0 {
-					_, _ = d.Describe(context.Background(), missing)
+				if i%15 == 0 {
+					advanceNow(descRetryAfter / 2)
+				}
+				if i%3 == 0 {
+					m := missingParts[(id+i)%len(missingParts)]
+					if _, err := d.Describe(context.Background(), m); err == nil {
+						t.Errorf("并发 missing Describe 应返回错误: %s", m.URL)
+						return
+					}
 					continue
 				}
 				p := validParts[(id+i)%len(validParts)]
@@ -574,12 +600,16 @@ func TestEinoMediaDescriberConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
+	if cm.calls.Load() <= 0 {
+		t.Fatalf("并发 Describe 应至少触发 1 次模型调用, 实际 %d", cm.calls.Load())
+	}
+
 	d.mu.Lock()
 	cacheLen := d.cache.Len()
 	failsLen := len(d.fails)
 	d.mu.Unlock()
-	if cacheLen > 4 {
-		t.Fatalf("并发 LRU 缓存不应超过上限 4, 实际 %d", cacheLen)
+	if cacheLen <= 0 || cacheLen > 4 {
+		t.Fatalf("并发 LRU 缓存应在 (0, 4] 范围内, 实际 %d", cacheLen)
 	}
 	if failsLen > 4 {
 		t.Fatalf("并发冷却表不应超过上限 4, 实际 %d", failsLen)

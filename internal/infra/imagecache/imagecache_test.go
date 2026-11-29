@@ -280,10 +280,11 @@ func TestCacheSaveAutoPruneThrottledAndProtectsCurrent(t *testing.T) {
 
 func TestCachePruneSafetyBoundaries(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	now := time.Now()
 	c := New(dir,
 		WithMaxAge(1*time.Millisecond),
-		WithMaxFiles(0),
+		WithMaxFiles(1),
+		WithMaxBytes(1),
 		WithPrunePolicy(0, 0),
 		WithNow(func() time.Time { return now }),
 	)
@@ -294,7 +295,7 @@ func TestCachePruneSafetyBoundaries(t *testing.T) {
 		t.Fatalf("空目录 Prune = (%d, %v), 期望 (0, nil)", removed, err)
 	}
 
-	// 2. 非 32hex 小写文件与子目录应绝对安全保留。
+	// 2. 非 32hex 小写文件与子目录应绝对安全保留（时钟推进到真实 mtime 之后并加三重淘汰压力）。
 	cacheDir := filepath.Join(dir, "image_cache")
 	if err := os.MkdirAll(filepath.Join(cacheDir, "subdir"), 0o755); err != nil {
 		t.Fatalf("创建子目录失败: %v", err)
@@ -310,7 +311,7 @@ func TestCachePruneSafetyBoundaries(t *testing.T) {
 		}
 	}
 
-	now = now.Add(1 * time.Hour)
+	now = time.Now().Add(1 * time.Hour)
 	removed, err = c.Prune()
 	if err != nil || removed != 0 {
 		t.Fatalf("仅存在保护文件时 Prune = (%d, %v), 期望 (0, nil)", removed, err)
@@ -333,35 +334,62 @@ func TestCachePruneSafetyBoundaries(t *testing.T) {
 	if _, err := c.Save(payload); err == nil {
 		t.Fatal("目标路径为非普通文件时 Save 应报错")
 	}
+	if info, statErr := os.Stat(hexDir); statErr != nil || !info.IsDir() {
+		t.Fatalf("同名目录不应被破坏: statErr=%v", statErr)
+	}
 
 	// 4. 命中已有完整文件不计入 writesSincePrune，也不触发节流自动清理。
+	hitNow := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	cHit := New(t.TempDir(),
 		WithMaxAge(0),
 		WithMaxFiles(1),
-		WithPrunePolicy(0, 2),
-		WithNow(func() time.Time { return now }),
+		WithPrunePolicy(0, 3),
+		WithNow(func() time.Time { return hitNow }),
 	)
+	p0, err := cHit.Save([]byte("hit-0"))
+	if err != nil {
+		t.Fatalf("Save hit-0 失败: %v", err)
+	}
+	hitNow = hitNow.Add(time.Second)
 	if _, err := cHit.Save([]byte("hit-1")); err != nil {
 		t.Fatalf("Save hit-1 失败: %v", err)
 	}
 	for i := 0; i < 5; i++ {
-		now = now.Add(time.Second)
+		hitNow = hitNow.Add(time.Second)
 		if _, err := cHit.Save([]byte("hit-1")); err != nil {
 			t.Fatalf("重复命中 Save hit-1 失败: %v", err)
 		}
 	}
-	if cHit.writesSincePrune != 1 {
+	if cHit.writesSincePrune != 2 {
 		t.Fatalf("重复命中不应增加 writesSincePrune, 实际 %d", cHit.writesSincePrune)
 	}
+	if _, err := os.Stat(p0); err != nil {
+		t.Fatalf("未触发节流清理时旧文件 hit-0 应仍保留: %v", err)
+	}
 
-	// 5. 软链保护：即使名为 32hex 小写，Prune 也绝不删除软链（无权限创建软链时跳过）。
-	linkPath := filepath.Join(cacheDir, strings.Repeat("b", 32))
-	if err := os.Symlink(filepath.Join(cacheDir, "README.txt"), linkPath); err == nil {
-		if _, err := c.Prune(); err != nil {
-			t.Fatalf("Prune 含软链目录失败: %v", err)
+	// 5. 软链保护：即使名为 32hex 小写且处于超龄+超限淘汰压力下，Save 应拒绝且 Prune 绝不删除软链。
+	linkPayload := []byte("symlink-collision")
+	linkPath := filepath.Join(cacheDir, md5Name(linkPayload))
+	if err := os.Symlink(filepath.Join(cacheDir, "README.txt"), linkPath); err != nil {
+		t.Logf("当前环境无软链创建权限，跳过软链保护断言: %v", err)
+	} else {
+		now = time.Now().Add(2 * time.Hour)
+		if _, err := c.Save(linkPayload); err == nil {
+			t.Fatal("目标路径为软链时 Save 应报错")
+		}
+		removed, err := c.Prune()
+		if err != nil || removed != 0 {
+			t.Fatalf("Prune 含软链目录 = (%d, %v), 期望 (0, nil)", removed, err)
 		}
 		if _, err := os.Lstat(linkPath); err != nil {
 			t.Fatalf("软链不应被 Prune 删除: %v", err)
+		}
+		if _, err := os.Stat(hexDir); err != nil {
+			t.Fatalf("同名 32hex 目录不应被 Prune 删除: %v", err)
+		}
+		readme, err := os.ReadFile(filepath.Join(cacheDir, "README.txt"))
+		if err != nil || string(readme) != "keep" {
+			t.Fatalf("软链目标 README.txt 应保持完好: content=%q err=%v", readme, err)
 		}
 	}
 }

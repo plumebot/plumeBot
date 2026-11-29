@@ -1,6 +1,6 @@
 # PlumeBot P6-003 稳定性收官与无界资源治理计划书
 
-> 状态：**执行中（P6-003-1、P6-003-2 已落地，P6-003-3 待执行）**
+> 状态：**已完结（P6-003-1～P6-003-3 全部落地）**
 > 日期：2026-11-28
 > 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[CLAUDE.md](../CLAUDE.md)
 > 本文档只做**架构、资源治理边界、数据结构、生命周期与测试验证设计**，不含业务代码实现。
@@ -220,7 +220,7 @@ flowchart TB
 |---|---|---|---|
 | **子阶段 1** | `P6-003-1` ✅ | `pkg/ttlcache`<br>`internal/infra/imagecache`<br>`internal/service/event`<br>`internal/handler/web`<br>`internal/infra/ai` | **有界缓存底座、边缘限流/描述缓存与图片磁盘缓存治理（`B-022`）**：<br>① 新增 `pkg/ttlcache` 泛型有界缓存与全套单测（LRU、`TTL`/`IdleTTL`、并发安全、`OnEvict`、虚拟时钟）；<br>② 改造 `infra/imagecache` 原子去重落盘、`mtime` 刷新与 `Prune()` 清理 + 并发/淘汰单测；<br>③ 改造 `service/event.rateLimiter`、`handler/web.ipLimiter`、`infra/ai.EinoMediaDescriber`（真 LRU + 过期冷却清理）与对应淘汰单测；<br>④ 门禁：`go build ./... && go vet ./... && go test -race ./...` 全绿。 |
 | **子阶段 2** | `P6-003-2` ✅ | `internal/domain`<br>`internal/service/memory`<br>`internal/service/control`<br>`internal/service/admin`<br>`cmd/bot` | **核心记忆链与控制面内存治理（`B-004` + `B-036`）**：<br>① `service/memory` 落地 `Window` 墓碑并发淘汰、`ProfileCache` 有界淘汰、`SummaryStore` 淘汰前安全归档与 `Compressor` 冷却清理 + `WaitGroup` 排空；<br>② `service/control` 落地引用计数会话锁 + `group_config` 短 TTL 有界缓存；<br>③ `domain.GroupConfigInvalidator` + `service/admin` 写/删群配置即时失效接线 + `cmd/bot` 依赖注入；<br>④ 门禁：并发写入与窗口淘汰、摘要淘汰重加载、管理面改/删群配置即时生效单测及全量 `go test -race ./...` 全绿。 |
-| **子阶段 3** | `P6-003-3` | `cmd/bot`<br>`CLAUDE.md`<br>`docs/roadmap.md`<br>`docs/architecture.md` | **端到端稳定性压测、生命周期收口与台账全绿收官（`P6-003`）**：<br>① `cmd/bot/main.go` 接入启动期 `imgCache.Prune()` 与停机期 `memorySvc.Close()`；<br>② 新增 `cmd/bot/stability_test.go`（默认快速高并发确定性压测 + `PLUMEBOT_SOAK_DURATION` 浸泡压测）；<br>③ 解除 `CLAUDE.md` `P6-003` 禁令，更新 `docs/roadmap.md`（标 `P6-003` 与第六阶段 `✅`，核销删除 `B-004`/`B-022`/`B-036` 行）及 `docs/architecture.md` 对应章节；<br>④ 门禁：全量 `go build ./... && go vet ./... && go test -race ./...`、短时 soak 实跑及文档一致校验全绿。 |
+| **子阶段 3** | `P6-003-3` ✅ | `cmd/bot`<br>`internal/service/event`<br>`CLAUDE.md`<br>`docs/roadmap.md`<br>`docs/architecture.md` | **端到端稳定性压测、生命周期收口与台账全绿收官（`P6-003`）**：<br>① `cmd/bot/main.go` 接入启动期 `imgCache.Prune()` 与停机期 `memorySvc.Close()`；<br>② 新增 `cmd/bot/stability_test.go`（默认快速高并发确定性压测 + `PLUMEBOT_SOAK_DURATION` 浸泡压测）；<br>③ 解除 `CLAUDE.md` `P6-003` 禁令，更新 `docs/roadmap.md`（标 `P6-003` 与第六阶段 `✅`，核销删除 `B-004`/`B-022`/`B-036` 行）及 `docs/architecture.md` 对应章节；<br>④ 门禁：全量 `go build ./... && go vet ./... && go test -race ./...`、短时 soak 实跑及文档一致校验全绿。 |
 
 ---
 

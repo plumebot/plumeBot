@@ -110,6 +110,7 @@ func run() (bool, string) {
 	}
 	// base64:// 入链图片缓存：内容级去重落盘，URL 存路径闭合（base64 不入库原则）。
 	imgCache := imagecache.New(dataDir)
+	pruneImageCacheOnStart(imgCache)
 
 	// P3-004 记忆更新工具：Agent 对话中经 tool calling 写 SQLite（事实/黑话）。
 	// 会话身份（群/用户）由 P6-002 消息管线经 ctx 注入，工具经 entity.SessionFrom 读取。
@@ -253,6 +254,9 @@ func run() (bool, string) {
 		},
 		describerInfra,
 	)
+	// P6-003-3 停机排空：紧随 NewMemoryService 注册 defer（位于 storageInfra.Close 与 recallCtrl.Close 之后），
+	// 确保在 drainRuntime 停止连接器与调度器后、关闭召回索引和 SQLite 之前排空在途压缩并刷盘未归档摘要。
+	defer closeMemoryService(memorySvc)
 	reloader := newAgentRuntimeReloader(
 		*cfg,
 		storageInfra,
@@ -420,9 +424,34 @@ func run() (bool, string) {
 	}
 
 	drainRuntime(web, pluginScheduler, runCancel, runDone, runAlreadyExited, connector)
-	logger.Info("运行态入口与连接器已关闭，清理剩余资源（插件 → 召回索引 → 存储 → 日志）")
+	logger.Info("运行态入口与连接器已关闭，清理剩余资源（记忆压缩排空 → 插件 → 召回索引 → 存储 → 日志）")
 
 	return shouldRestart, exePath
+}
+
+// pruneImageCacheOnStart 在启动阶段按年龄与容量阈值清理历史图片缓存，异常仅告警不阻断启动（B-022 / P6-003-3）。
+func pruneImageCacheOnStart(c *imagecache.Cache) {
+	if c == nil {
+		return
+	}
+	removed, err := c.Prune()
+	if err != nil {
+		logger.Warn("启动清理图片缓存出现异常", logger.I("removed", removed), logger.Err(err))
+		return
+	}
+	if removed > 0 {
+		logger.Info("启动清理过期或超限图片缓存完成", logger.I("removed", removed))
+	}
+}
+
+// closeMemoryService 在停机阶段排空在途异步压缩协程并将未归档摘要安全刷盘（P6-003-3）。
+func closeMemoryService(memSvc *memory.MemoryService) {
+	if memSvc == nil {
+		return
+	}
+	if err := memSvc.Close(); err != nil {
+		logger.Warn("关闭记忆服务排空失败", logger.Err(err))
+	}
 }
 
 // webShutdownTimeout 是 web 服务优雅关闭的等待上限（通常瞬时完成）。
