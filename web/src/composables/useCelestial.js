@@ -1,5 +1,3 @@
-// 天穹状态：昼夜相位（随本地时间自动流转，可手动覆盖）+ 特效强度。
-// 相位与强度挂到 <html data-phase / data-theme / data-fx>，CSS 与各特效引擎共同读取。
 import { computed, ref, watch } from 'vue'
 
 const PHASE_KEY = 'plumebot_phase'
@@ -19,7 +17,7 @@ export const FX_META = {
   off: '圣光 · 静谧',
 }
 
-// 着色器调色板：[天顶, 地平线, 云, 光]（线性近似 sRGB 0-1）
+// 着色器调色板：[天顶, 地平线, 云, 光]
 export const PALETTES = {
   dawn: [[0.99, 0.90, 0.86], [0.96, 0.86, 0.93], [1.0, 0.96, 0.92], [1.0, 0.80, 0.62]],
   day: [[0.96, 0.96, 1.0], [0.93, 0.92, 0.99], [1.0, 1.0, 1.0], [1.0, 0.88, 0.62]],
@@ -80,7 +78,6 @@ export function useCelestial() {
   return { phase, isNight, override, fx, now, cyclePhase, cycleFx }
 }
 
-// 全局特效事件总线（基于 window CustomEvent，任何组件都可以“召唤”羽毛）
 export function burst(x, y, n = 10, kind = 'feather') {
   window.dispatchEvent(new CustomEvent('plume:burst', { detail: { x, y, n, kind } }))
 }

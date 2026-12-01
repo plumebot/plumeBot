@@ -1,5 +1,4 @@
-// Package updater 实现自更新基础设施：GitHub Release/镜像元数据获取、流式下载、
-// SHA256 校验、安全解压、子进程预检以及跨平台二进制与前端目录替换和重启。
+// Package updater 提供自更新元数据拉取、校验解压、预检与文件替换能力。
 package updater
 
 import (
@@ -16,45 +15,42 @@ import (
 	"strings"
 	"time"
 
-	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
 	"plumebot/pkg/logger"
 )
 
 const (
-	defaultAPIBaseURL       = "https://api.github.com"
-	defaultWebBaseURL       = "https://github.com"
-	defaultMaxBinaryBytes   = 200 << 20 // 200 MiB 单二进制解压上限
-	defaultMaxWebTotalBytes = 50 << 20  // 50 MiB 前端资源累计解压上限
-	defaultMaxWebFiles      = 1000      // 前端资源最多文件数上限
-	apiRequestTimeout       = 15 * time.Second
+	defaultAPIBaseURL        = "https://api.github.com"
+	defaultWebBaseURL        = "https://github.com"
+	defaultMaxBinaryBytes    = 200 << 20 // 200 MiB
+	defaultMaxWebTotalBytes  = 50 << 20  // 50 MiB
+	defaultMaxWebFiles       = 1000
+	apiRequestTimeout        = 15 * time.Second
 	defaultStreamIdleTimeout = 30 * time.Second
-	precheckCmdTimeout      = 5 * time.Second
-	webRenameRetries        = 5
-	webRenameRetryInterval  = 100 * time.Millisecond
+	precheckCmdTimeout       = 5 * time.Second
+	webRenameRetries         = 5
+	webRenameRetryInterval   = 100 * time.Millisecond
 )
 
-var _ domain.UpdateProvider = (*Updater)(nil)
-
-// Config 描述 Updater 的运行参数。
+// Config 配置自更新器的仓库、网络与解压限制参数。
 type Config struct {
-	Repo             string
-	ProxyURL         string
-	Mirrors          []string
-	ConfigPath       string
-	DataDir          string
-	WebDir           string // 目标前端目录；空 → <可执行文件目录>/web
-	APIBaseURL       string // 测试可覆盖，默认 https://api.github.com
-	WebBaseURL       string // 测试可覆盖，默认 https://github.com
-	ExecutablePath   string // 测试可覆盖，默认解析当前 os.Executable()
-	MaxBinaryBytes    int64         // 二进制解压字节上限，≤0 默认 200 MiB
-	MaxWebTotalBytes  int64         // 前端资源累计解压上限，≤0 默认 50 MiB
-	MaxWebFiles       int           // 前端资源文件数量上限，≤0 默认 1000
-	StreamIdleTimeout time.Duration // 下载流单次空闲读超时，≤0 默认 30s
+	Repo              string
+	ProxyURL          string
+	Mirrors           []string
+	ConfigPath        string
+	DataDir           string
+	WebDir            string
+	APIBaseURL        string
+	WebBaseURL        string
+	ExecutablePath    string
+	MaxBinaryBytes    int64
+	MaxWebTotalBytes  int64
+	MaxWebFiles       int
+	StreamIdleTimeout time.Duration
 }
 
-// Updater 实现 domain.UpdateProvider。
+// Updater 执行自更新检查、下载、校验、预检与原子替换。
 type Updater struct {
 	cfg               Config
 	repo              string
@@ -72,7 +68,7 @@ type Updater struct {
 	noRedirectClient  *http.Client
 }
 
-// New 构造 Updater，校验代理配置并解析当前可执行文件与前端目录路径。
+// New 构造 Updater 并校验代理与目标路径配置。
 func New(cfg Config) (*Updater, error) {
 	repo := strings.TrimSpace(cfg.Repo)
 	if repo == "" {
@@ -193,7 +189,7 @@ func New(cfg Config) (*Updater, error) {
 	}, nil
 }
 
-// CheckWritable 探测当前可执行文件与前端资源父目录是否可写，无权限时提前失败。
+// CheckWritable 检查程序目录与前端父目录是否可写。
 func (u *Updater) CheckWritable() error {
 	exeDir := filepath.Dir(u.exePath)
 	if err := probeDirWritable(exeDir, "程序目录"); err != nil {
@@ -222,7 +218,7 @@ func probeDirWritable(dir, label string) error {
 	return nil
 }
 
-// Precheck 在替换前校验前端入口文件并执行新二进制子进程干跑预检。
+// Precheck 校验暂存前端入口并干跑新二进制预检。
 func (u *Updater) Precheck(ctx context.Context, staged entity.StagedUpdate) error {
 	cleanup := func() {
 		cleanupStagedUpdate(staged)
@@ -256,7 +252,7 @@ func (u *Updater) Precheck(ctx context.Context, staged entity.StagedUpdate) erro
 	return nil
 }
 
-// Apply 替换当前前端目录与可执行文件（失败联动回滚），并在数据目录写入待补全配置标记。
+// Apply 替换前端目录与可执行文件，失败时联动回滚，并写入更新待补全标记。
 func (u *Updater) Apply(staged entity.StagedUpdate, fromVersion, toVersion string) error {
 	if err := applyUpdateFiles(u.exePath, u.webDir, staged, runtime.GOOS == "windows", os.Rename); err != nil {
 		cleanupStagedUpdate(staged)
@@ -270,12 +266,11 @@ func (u *Updater) Apply(staged entity.StagedUpdate, fromVersion, toVersion strin
 	return nil
 }
 
-// ExecutablePath 返回解析后的目标可执行文件路径。
 func (u *Updater) ExecutablePath() string {
 	return u.exePath
 }
 
-// CleanupOldExecutable 在启动早期清理更新遗留的 *.old / *.new 与 web.old / .web.new 残留（非阻塞容错）。
+// CleanupOldExecutable 清理默认目录下更新遗留的旧二进制与前端暂存目录。
 func CleanupOldExecutable() {
 	exePath, err := resolveCurrentExecutable()
 	if err != nil {
@@ -307,7 +302,7 @@ func CleanupOldExecutable() {
 	_ = os.RemoveAll(filepath.Join(exeDir, "."+config.DefaultAdminWebDir+".new"))
 }
 
-// CleanupWebResiduals 在配置加载与校验后清理自定义 admin.web_dir 的更新残留（*.old / .*.new）。
+// CleanupWebResiduals 清理自定义前端目录的更新残留文件。
 func CleanupWebResiduals(configuredWebDir string) {
 	trimmed := strings.TrimSpace(configuredWebDir)
 	if trimmed == "" {
@@ -374,7 +369,7 @@ func pathsOverlap(a, b string) bool {
 	return isSameOrParentPath(a, b) || isSameOrParentPath(b, a)
 }
 
-// RedactURL 对含凭证的 URL（如带用户名密码的代理地址）做脱敏，防止密钥入日志或报错。
+// RedactURL 对含凭证信息的 URL 做脱敏。
 func RedactURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {

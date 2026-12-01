@@ -1,9 +1,5 @@
 package web
 
-// LogHandler 日志浏览域 handler（架构 §17.6）：把 entity.LogQuery 的查询条件暴露为
-// 单一 GET /api/v1/logs 端点（等级 × 时间段 × trace_id + 分页）。
-// 依赖 service/log（logsvc），不依赖 admin.Service——日志读取与配置管理是两条独立链路。
-
 import (
 	"net/http"
 	"strconv"
@@ -17,22 +13,20 @@ import (
 	logsvc "plumebot/internal/service/log"
 )
 
-// LogHandler 日志浏览域 handler 集。
+// LogHandler 处理日志浏览与条件筛选请求。
 type LogHandler struct {
 	svc *logsvc.Service
 }
 
-// newLogHandler 创建日志域 handler。
 func newLogHandler(svc *logsvc.Service) *LogHandler {
 	return &LogHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载日志路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册日志查询路由。
 func (h *LogHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/logs", h.list)
 }
 
-// logLevelParams 是 levels 参数允许的取值。
 var logLevelParams = map[string]entity.LogLevel{
 	string(entity.LogLevelDebug): entity.LogLevelDebug,
 	string(entity.LogLevelInfo):  entity.LogLevelInfo,
@@ -41,8 +35,6 @@ var logLevelParams = map[string]entity.LogLevel{
 	string(entity.LogLevelFatal): entity.LogLevelFatal,
 }
 
-// list 查询日志：levels（csv，缺省=全部）、trace_id、begin/end（RFC3339）、limit、offset。
-// 参数非法一律 400（不静默忽略，避免前端以为筛选生效却看到全量结果）。
 func (h *LogHandler) list(c *gin.Context) {
 	q, err := parseLogQuery(c)
 	if err != nil {
@@ -76,7 +68,7 @@ func setLogCacheHeaders(c *gin.Context, etag string) {
 	c.Header("ETag", etag)
 }
 
-// etagMatches 按 RFC 9110 §13.1.2 弱比较判断多行 If-None-Match 是否命中目标 ETag。
+// 按弱比较规则检查多行 If-None-Match 是否命中目标 ETag。
 func etagMatches(headers []string, target string) bool {
 	targetOpaque := strings.TrimPrefix(target, "W/")
 	for _, header := range headers {
@@ -93,7 +85,6 @@ func etagMatches(headers []string, target string) bool {
 	return false
 }
 
-// toLogEntryDTOs 把 entity.LogEntry 映射为出参 dto（json 形态归 dto 层，见 response.LogEntry）。
 func toLogEntryDTOs(items []entity.LogEntry) []response.LogEntry {
 	out := make([]response.LogEntry, 0, len(items))
 	for _, it := range items {
@@ -104,7 +95,6 @@ func toLogEntryDTOs(items []entity.LogEntry) []response.LogEntry {
 	return out
 }
 
-// parseLogQuery 解析并校验查询参数。
 func parseLogQuery(c *gin.Context) (entity.LogQuery, error) {
 	q := entity.LogQuery{TraceID: c.Query("trace_id")}
 
@@ -154,7 +144,6 @@ func parseLogQuery(c *gin.Context) (entity.LogQuery, error) {
 	return q, nil
 }
 
-// paramError 是查询参数校验错误（文案直接回给前端）。
 type paramError struct{ msg string }
 
 func (e *paramError) Error() string { return e.msg }

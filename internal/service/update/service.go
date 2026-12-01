@@ -1,4 +1,3 @@
-// Package update 编排在线自动更新流程：版本缓存、SemVer 仅升不降过滤、互斥状态机与重启触发。
 package update
 
 import (
@@ -24,9 +23,6 @@ const (
 	defaultUpdateTimeout = 15 * time.Minute
 )
 
-var _ domain.UpdateService = (*Service)(nil)
-
-// Options 配置 update.Service 的运行参数。
 type Options struct {
 	Enabled         bool
 	AllowPrerelease bool
@@ -36,7 +32,7 @@ type Options struct {
 	UpdateTimeout   time.Duration
 }
 
-// Service 实现 domain.UpdateService。
+// Service 编排在线更新检查、异步替换与优雅重启。
 type Service struct {
 	opts          Options
 	current       version.BuildInfo
@@ -56,7 +52,6 @@ type Service struct {
 	cachedReleases []entity.ReleaseInfo
 }
 
-// NewService 构造在线更新业务服务。
 func NewService(opts Options, provider domain.UpdateProvider, onRestart func()) *Service {
 	cur := opts.CurrentInfo
 	if strings.TrimSpace(cur.Version) == "" {
@@ -191,15 +186,13 @@ func (s *Service) StartUpdate(ctx context.Context, by, targetTag string) (entity
 	return snapshot, nil
 }
 
-// Status 返回当前异步更新状态机的快照。
 func (s *Service) Status() entity.UpdateStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.status
 }
 
-// RequestRestart 发起一键优雅重启（与在线更新任务互斥，更新或重启进行中返回 entity.ErrUpdateInProgress）。
-// 不受 update.enabled 或 dev 版本限制，供管理面在跨平台切换或修改平台连接凭证后触发重启。
+// RequestRestart 发起优雅重启，与在线更新任务互斥。
 func (s *Service) RequestRestart(ctx context.Context, by string) error {
 	if s.onRestart == nil {
 		return fmt.Errorf("%w: 当前实例未配置自动重启句柄", entity.ErrUpdateDisabled)

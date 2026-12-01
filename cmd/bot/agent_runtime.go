@@ -14,8 +14,7 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// buildSeedFromRawConfig 从未叠加环境变量的原始 config.yaml 快照构建首启数据库种子，
-// 确保 PLUMEBOT_APIKEY_* 等环境变量覆盖密钥绝不会写入 SQLite。
+// buildSeedFromRawConfig 从原始配置快照构建首启数据库种子，避免环境变量密钥写入 SQLite。
 func buildSeedFromRawConfig(raw config.Config) entity.LLMAndAgentSeed {
 	reservedNames := make(map[string]struct{}, len(raw.LLM.Models))
 	for _, m := range raw.LLM.Models {
@@ -139,10 +138,7 @@ func buildSeedFromRawConfig(raw config.Config) entity.LLMAndAgentSeed {
 	}
 }
 
-// seedAndLoadLLMAndAgent 在启动期完成：
-//  1. 首次空表从原始 YAML 无感导入模型池、全局设置与默认 Agent（不覆写既有 persona/agent_platform）；
-//  2. 读取 DB 模型池、全局设置与当前活跃 Agent；
-//  3. 在内存中叠加 PLUMEBOT_APIKEY_* 环境变量并生成生效的运行期配置与基础模型配置（供摘要器与视觉描述器隔离使用）。
+// seedAndLoadLLMAndAgent 在启动期导入初始配置，读取模型池与活跃 Agent 并叠加环境变量。
 func seedAndLoadLLMAndAgent(ctx context.Context, store domain.Storage, cfg *config.Config) (*entity.AgentProfile, config.Config, error) {
 	if store == nil || cfg == nil {
 		return nil, config.Config{}, errors.New("存储与配置不能为空")
@@ -217,8 +213,7 @@ func seedAndLoadLLMAndAgent(ctx context.Context, store domain.Storage, cfg *conf
 	return active, baseModelCfg, nil
 }
 
-// applyRuntimeLLMAndAgent 将 DB 持久化模型池、全局设置与活跃 Agent 组装为运行期 config.Config，
-// 返回主装配配置（含对话模型专属参数覆盖）及基础模型配置（保留模型池自身采样参数，不被对话覆盖污染，供摘要器与视觉描述器使用）。
+// applyRuntimeLLMAndAgent 将持久化模型池与活跃 Agent 组装为主运行配置和基础模型配置。
 func applyRuntimeLLMAndAgent(
 	base config.Config,
 	models []entity.LLMModel,
@@ -282,7 +277,6 @@ func applyRuntimeLLMAndAgent(
 	effective.Agent.Description = active.Description
 	effective.Tools.Enabled = append([]string(nil), active.ToolsEnabled...)
 
-	// 仅对当前活跃 Agent 的对话模型条目叠加 Agent 级 Temperature / MaxTokens 覆盖。
 	if active.Temperature != nil || active.MaxTokens > 0 {
 		if targetIdx := resolveChatModelIndex(effective.LLM.Models, effective.LLM.ChatModel); targetIdx >= 0 {
 			if active.Temperature != nil {

@@ -1,7 +1,5 @@
 package qqbot
 
-// queries.go 集中存放 qqbot_idmap.db 的全部 SQL 语句常量（遵守 CLAUDE.md §7 规则 10）。
-
 const (
 	sqlCreateSchemaMigrations = `CREATE TABLE IF NOT EXISTS schema_migrations (
     version    TEXT PRIMARY KEY,

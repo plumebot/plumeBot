@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Semver 表示遵循 SemVer 2.0.0 规范的语义化版本号。
+// Semver 表示 SemVer 2.0.0 语义化版本号。
 type Semver struct {
 	Major      int
 	Minor      int
@@ -15,7 +15,7 @@ type Semver struct {
 	Build      string
 }
 
-// ParseSemver 解析语义化版本字符串（允许可选单个前导 "v"）。
+// ParseSemver 解析语义化版本字符串（允许可选前导 "v"）。
 func ParseSemver(raw string) (Semver, error) {
 	if raw == "" {
 		return Semver{}, fmt.Errorf("版本号不能为空")
@@ -70,12 +70,11 @@ func ParseSemver(raw string) (Semver, error) {
 	}, nil
 }
 
-// IsPrerelease 返回当前版本是否为预发布版本。
 func (v Semver) IsPrerelease() bool {
 	return v.Prerelease != ""
 }
 
-// Canonical 返回规范化的版本串（含 v 前缀与可选 prerelease，不含 build 元数据）。
+// Canonical 返回含 v 前缀、不含 build 元数据的规范化版本串。
 func (v Semver) Canonical() string {
 	base := fmt.Sprintf("v%d.%d.%d", v.Major, v.Minor, v.Patch)
 	if v.Prerelease != "" {
@@ -84,7 +83,7 @@ func (v Semver) Canonical() string {
 	return base
 }
 
-// Compare 按 SemVer 2.0.0 优先级规则比较 v 与 other（返回 -1、0 或 1）。
+// Compare 按 SemVer 2.0.0 规则比较版本号，返回 -1、0 或 1。
 func (v Semver) Compare(other Semver) int {
 	if c := cmpInt(v.Major, other.Major); c != 0 {
 		return c
@@ -108,7 +107,7 @@ func (v Semver) Compare(other Semver) int {
 	}
 }
 
-// CompareSemver 解析并比较两个版本字符串；任一非合法 SemVer 返回 (0, false)。
+// CompareSemver 解析并比较两个版本字符串。
 func CompareSemver(a, b string) (int, bool) {
 	va, err := ParseSemver(a)
 	if err != nil {
@@ -121,7 +120,7 @@ func CompareSemver(a, b string) (int, bool) {
 	return va.Compare(vb), true
 }
 
-// IsNewer 判断 candidate 是否严格高于 current（两者任一非法或 current 为 dev 时返回 false）。
+// IsNewer 判断 candidate 是否严格高于 current。
 func IsNewer(candidate, current string) bool {
 	if IsDev(current) {
 		return false

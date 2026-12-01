@@ -13,28 +13,16 @@ import (
 )
 
 const (
-	// SummaryCap 是每个会话摘要热链的条数上限（P3-003 验收「摘要总数有上限」）。
-	// 追加后超过上限即触发二级融合（全部→1）；融合失败时 FIFO 淘汰最旧兜底。
-	SummaryCap = 5
-
-	// summaryReloadLimit 是重启回灌时从归档加载的热链底条数（等于热链上限）。
-	summaryReloadLimit = SummaryCap
-
-	// DefaultSummaryIdleTTL 摘要热链闲置过期时长（B-004）。
-	DefaultSummaryIdleTTL = 24 * time.Hour
-	// DefaultSummaryMaxSessions 摘要热链在内存中驻留的最大会话数（B-004）。
-	DefaultSummaryMaxSessions = 1000
-
-	// defaultSummarySweepBudget 单次写/读路径触发的摊还闲置清扫步数预算。
-	defaultSummarySweepBudget = 8
-	// defaultSummaryArchiveTimeout 后台摊还淘汰归档的独立超时，避免调用方 ctx 取消打断落库。
+	SummaryCap                   = 5
+	summaryReloadLimit           = SummaryCap
+	DefaultSummaryIdleTTL        = 24 * time.Hour
+	DefaultSummaryMaxSessions    = 1000
+	defaultSummarySweepBudget    = 8
 	defaultSummaryArchiveTimeout = 5 * time.Second
 )
 
-// SummaryStoreOption 配置 SummaryStore 的闲置过期、容量上限与时钟函数。
 type SummaryStoreOption func(*SummaryStore)
 
-// WithSummaryStoreBounds 设置摘要热链的闲置过期时长与最大驻留会话数（<= 0 表示不限制对应维度）。
 func WithSummaryStoreBounds(idleTTL time.Duration, maxSessions int) SummaryStoreOption {
 	return func(s *SummaryStore) {
 		s.idleTTL = idleTTL
@@ -42,7 +30,6 @@ func WithSummaryStoreBounds(idleTTL time.Duration, maxSessions int) SummaryStore
 	}
 }
 
-// WithSummaryStoreClock 注入时钟函数（便于单测与压测控制时间推进）。
 func WithSummaryStoreClock(nowFn func() time.Time) SummaryStoreOption {
 	return func(s *SummaryStore) {
 		if nowFn != nil {
@@ -58,21 +45,13 @@ type summaryLock struct {
 
 type summarySession struct {
 	chatID     string
-	chain      []entity.Summary // 热链摘要（旧→新）
-	nextSeq    int64            // 下一可用 seq（跨重启/跨淘汰单调递增）
+	chain      []entity.Summary
+	nextSeq    int64
 	lastAccess time.Time
-	archived   map[int64]bool // 已确认落库归档的 seq，避免冗余 SaveSummary
+	archived   map[int64]bool
 }
 
-// SummaryStore 管理每个会话的摘要热链（内存）+ 长程归档（SQLite）。
-//
-// 热链：当前参与对话上下文的最新摘要，参与二级融合与 FIFO 淘汰。
-// 归档：离开热链的摘要（被融合覆盖 / 被淘汰 / 闲置会话内存淘汰前归档）落库 conversation_summary 表，
-//
-//	会话首次触达或淘汰后再次唤醒时惰性回灌最新若干条作为热链底 —— 重启或淘汰后 AI 仍保有长程历史。
-//
-// 幂等性与锁序：落库以 (chat_id, seq) 为键 upsert；按会话引用计数锁（cl.mu）串行化同会话回灌与归档，
-// 全局索引锁（s.mu）绝不包裹 DB I/O，且严格遵守 cl.mu -> s.mu 的单向锁序。
+// SummaryStore 管理会话摘要热链与归档，锁序固定为先 cl.mu 后 s.mu 且不持 s.mu 做 DB IO。
 type SummaryStore struct {
 	store       domain.Storage
 	idleTTL     time.Duration
@@ -83,12 +62,11 @@ type SummaryStore struct {
 	locks  map[string]*summaryLock
 
 	mu       sync.Mutex
-	ll       *list.List               // MRU 在前、LRU 在尾
-	sessions map[string]*list.Element // chatID -> *list.Element(*summarySession)
-	pinned   map[string]int           // chatID -> 正在压缩保护的引用计数
+	ll       *list.List
+	sessions map[string]*list.Element
+	pinned   map[string]int
 }
 
-// NewSummaryStore 创建摘要存储，注入 domain.Storage 用于归档读写。
 func NewSummaryStore(store domain.Storage, opts ...SummaryStoreOption) *SummaryStore {
 	s := &SummaryStore{
 		store:       store,
@@ -108,14 +86,13 @@ func NewSummaryStore(store domain.Storage, opts ...SummaryStoreOption) *SummaryS
 	return s
 }
 
-// SessionCount 返回当前驻留在内存热链中的会话数。
 func (s *SummaryStore) SessionCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.sessions)
 }
 
-// Pin 标记指定会话正在进行异步压缩，保护其热链在压缩期间不被淘汰。
+// Pin 标记会话正在压缩，防止热链被淘汰。
 func (s *SummaryStore) Pin(chatID string) {
 	if chatID == "" {
 		return
@@ -125,7 +102,7 @@ func (s *SummaryStore) Pin(chatID string) {
 	s.mu.Unlock()
 }
 
-// Unpin 释放指定会话的压缩保护引用计数。
+// Unpin 释放会话的压缩保护计数。
 func (s *SummaryStore) Unpin(chatID string) {
 	if chatID == "" {
 		return
@@ -164,8 +141,7 @@ func (s *SummaryStore) unlockChat(chatID string, cl *summaryLock) {
 	s.lockMu.Unlock()
 }
 
-// EnsureLoaded 确保指定会话的摘要热链已回灌至内存；若回灌查询失败则返回 error，
-// 且绝不将残缺的空会话或回退后的 nextSeq=1 写入内存。
+// EnsureLoaded 确保指定会话的摘要热链已从归档回灌到内存。
 func (s *SummaryStore) EnsureLoaded(ctx context.Context, chatID string) error {
 	now := s.now()
 	cl := s.lockChat(chatID)
@@ -175,8 +151,7 @@ func (s *SummaryStore) EnsureLoaded(ctx context.Context, chatID string) error {
 	return err
 }
 
-// ensureLoadedWithChatLock 必须在已持有 chatID 对应会话锁（cl.mu）且未持有 s.mu 时调用。
-// 仅在首次回灌时于 s.mu 锁外查询 DB；已在内存中的会话直接刷新活跃时刻并移至表头。
+// 调用方须已持有 cl.mu 且未持有 s.mu
 func (s *SummaryStore) ensureLoadedWithChatLock(ctx context.Context, chatID string, now time.Time) (*summarySession, []string, error) {
 	s.mu.Lock()
 	if elem, ok := s.sessions[chatID]; ok {
@@ -204,7 +179,7 @@ func (s *SummaryStore) ensureLoadedWithChatLock(ctx context.Context, chatID stri
 			lastFusedIdx = i
 		}
 	}
-	// 二级融合摘要（Fused=true）是“全部→1”的屏障：其之前的一级原件已融合进该条，回灌时截断不再重复注入。
+	// 融合摘要已覆盖之前的一级摘要，回灌时从最后一条融合摘要截断
 	chainSlice := sums
 	if lastFusedIdx > 0 {
 		chainSlice = sums[lastFusedIdx:]
@@ -237,8 +212,7 @@ func (s *SummaryStore) ensureLoadedWithChatLock(ctx context.Context, chatID stri
 	return sess, candidates, nil
 }
 
-// Append 追加一条一级压缩摘要到热链，分配会话内递增 seq，返回该摘要。
-// 正常追加路径不立即落库，保持热链语义；仅在离开热链或闲置淘汰前归档。
+// Append 追加一条一级摘要到会话热链并分配递增序号。
 func (s *SummaryStore) Append(ctx context.Context, chatID string, text string, keywords, decisions []string, eventFrom, eventTo *int64) entity.Summary {
 	now := s.now()
 	cl := s.lockChat(chatID)
@@ -272,8 +246,7 @@ func (s *SummaryStore) Append(ctx context.Context, chatID string, text string, k
 	return sum
 }
 
-// ReplaceWithFused 把热链整体替换为一条二级融合摘要（全部→1）。
-// 被覆盖的旧摘要落库归档；返回带有 Fused=true 标记的新融合摘要。
+// ReplaceWithFused 归档当前热链并替换为一条融合摘要。
 func (s *SummaryStore) ReplaceWithFused(ctx context.Context, chatID string, text string, keywords, decisions []string, eventFrom, eventTo *int64) entity.Summary {
 	now := s.now()
 	cl := s.lockChat(chatID)
@@ -317,7 +290,7 @@ func (s *SummaryStore) ReplaceWithFused(ctx context.Context, chatID string, text
 	return fused
 }
 
-// EvictOldest 淘汰热链最旧摘要（FIFO，二级融合失败时的兜底），落库归档后返回该摘要。
+// EvictOldest 淘汰并归档热链中最旧的一条摘要。
 func (s *SummaryStore) EvictOldest(ctx context.Context, chatID string) entity.Summary {
 	now := s.now()
 	cl := s.lockChat(chatID)
@@ -361,7 +334,7 @@ func (s *SummaryStore) EvictOldest(ctx context.Context, chatID string) entity.Su
 	return evicted
 }
 
-// GetAll 返回热链摘要副本（旧→新）。会话不存在（含归档为空或回灌失败）时返回空切片。
+// GetAll 返回指定会话摘要热链的副本。
 func (s *SummaryStore) GetAll(ctx context.Context, chatID string) []entity.Summary {
 	now := s.now()
 	cl := s.lockChat(chatID)
@@ -381,7 +354,7 @@ func (s *SummaryStore) GetAll(ctx context.Context, chatID string) []entity.Summa
 	return out
 }
 
-// PurgeExpired 主动清理超期闲置或超限的会话热链（淘汰前先幂等归档），返回成功淘汰的会话数。
+// PurgeExpired 归档并清理超期闲置或超限的会话热链。
 func (s *SummaryStore) PurgeExpired(ctx context.Context) int {
 	now := s.now()
 	s.mu.Lock()
@@ -400,7 +373,7 @@ func (s *SummaryStore) PurgeExpired(ctx context.Context) int {
 	return removed
 }
 
-// Flush 将内存中全部驻留热链的未归档摘要幂等刷盘，供停机收尾调用。
+// Flush 将内存中所有未归档摘要幂等刷盘。
 func (s *SummaryStore) Flush(ctx context.Context) error {
 	s.mu.Lock()
 	chatIDs := make([]string, 0, len(s.sessions))
@@ -454,8 +427,7 @@ func (s *SummaryStore) isIdleExpired(sess *summarySession, now time.Time) bool {
 	return s.idleTTL > 0 && now.Sub(sess.lastAccess) >= s.idleTTL
 }
 
-// collectSweepCandidatesLocked 在已持有 s.mu 时，收集待淘汰的闲置/超限会话 ID（跳过 pinned 与 excludeChatID）。
-// idleBudget <= 0 表示扫描全部闲置条目；> 0 表示单次摊还清扫的闲置扫描上限。
+// 须持 s.mu 调用
 func (s *SummaryStore) collectSweepCandidatesLocked(now time.Time, excludeChatID string, idleBudget int) []string {
 	var candidates []string
 	seen := make(map[string]struct{})
@@ -474,7 +446,6 @@ func (s *SummaryStore) collectSweepCandidatesLocked(now time.Time, excludeChatID
 			candidates = append(candidates, sess.chatID)
 			seen[sess.chatID] = struct{}{}
 		} else if idleBudget > 0 {
-			// 链表按最近访问有序，未过期即提前结束。
 			break
 		}
 	}
@@ -495,7 +466,6 @@ func (s *SummaryStore) collectSweepCandidatesLocked(now time.Time, excludeChatID
 	return candidates
 }
 
-// sweepCandidates 使用脱离请求取消信号影响的短超时 context 异步/摊还清理候选会话。
 func (s *SummaryStore) sweepCandidates(ctx context.Context, candidates []string) {
 	if len(candidates) == 0 {
 		return
@@ -510,7 +480,6 @@ func (s *SummaryStore) sweepCandidates(ctx context.Context, candidates []string)
 	}
 }
 
-// evictSessionByID 在淘汰前将热链摘要全量幂等归档；任一条落盘失败即中止本次淘汰（保留内存态）。
 func (s *SummaryStore) evictSessionByID(ctx context.Context, chatID string) bool {
 	if ctx.Err() != nil {
 		return false

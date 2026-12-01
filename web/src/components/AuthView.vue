@@ -158,7 +158,6 @@ function parStep() {
   parRaf = Math.abs(nx - parTarget.x) + Math.abs(ny - parTarget.y) > 0.001 ? requestAnimationFrame(parStep) : 0
 }
 
-// 打字机标语：逐字打出 → 停留 → 逐字擦除 → 下一句
 function runTypewriter() {
   let li = 0
   let ci = 0

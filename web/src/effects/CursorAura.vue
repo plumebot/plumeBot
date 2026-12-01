@@ -6,8 +6,6 @@
 </template>
 
 <script setup>
-// 光标圣辉：跟随指针的双层金环（悬停可交互元素时展开、按下时收束）+ 星屑拖尾。
-// 仅在精确指针设备、特效“全开”时启用；不隐藏系统光标，保证可用性。
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useCelestial } from '../composables/useCelestial.js'
 

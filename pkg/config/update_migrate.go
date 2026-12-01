@@ -15,15 +15,13 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// UpdatePendingInfo 记录触发更新补全的重启元数据，写入 data/.update_pending。
+// UpdatePendingInfo 记录更新重启标记元数据。
 type UpdatePendingInfo struct {
 	FromVersion string `json:"from_version"`
 	ToVersion   string `json:"to_version"`
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// requiredAfterUpdateKeys 定义更新后首次启动需要确保存在于 config.yaml 中的必要键路径。
-// 未列入此表的可选字段不强行写入磁盘，继续由消费方使用默认常量兜底。
 var requiredAfterUpdateKeys = [][]string{
 	{"bot", "platform"},
 	{"qqbot", "app_id"},
@@ -41,7 +39,7 @@ func UpdatePendingPath(dataDir string) string {
 	return filepath.Join(dataDir, UpdatePendingFile)
 }
 
-// WriteUpdatePending 在数据目录原子写入更新标记，指示下次启动执行 config.yaml 按需补全。
+// WriteUpdatePending 在数据目录原子写入更新待补全标记文件。
 func WriteUpdatePending(dataDir, fromVersion, toVersion string) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("创建数据目录失败: %w", err)
@@ -67,10 +65,7 @@ func WriteUpdatePending(dataDir, fromVersion, toVersion string) error {
 	return nil
 }
 
-// LoadWithUpdateCheck 在启动阶段加载配置：
-//   - 若不存在更新标记 data/.update_pending（常规启动），绝不修改已存在的 config.yaml；
-//   - 若存在更新标记（更新后首次启动），先用 yaml.v3 AST 无损补全缺失必要字段，
-//     加载成功后清理标记文件；若配置语法损坏或校验失败则保留标记以便修复后重试。
+// LoadWithUpdateCheck 加载配置；若存在更新标记则先按需补全缺失键并在加载成功后清理标记。
 func LoadWithUpdateCheck(path, dataDir string) (*Config, error) {
 	markerPath := UpdatePendingPath(dataDir)
 	_, statErr := os.Stat(markerPath)
@@ -106,9 +101,7 @@ func LoadWithUpdateCheck(path, dataDir string) (*Config, error) {
 	return cfg, nil
 }
 
-// EnsureUpdatedConfig 仅在 markerPath 存在且 configPath 已存在时，扫描 configPath 的 YAML AST，
-// 把 requiredAfterUpdateKeys 中完全缺失的必要键从嵌入模板无损拷贝补充到文件中。
-// 全程不触碰环境变量覆盖、不改动已有值/注释/数组，损坏文件报错且不覆写。
+// EnsureUpdatedConfig 当更新标记与配置文件均存在时，从内置模板无损补全缺失的必要键。
 func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 	if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -118,7 +111,6 @@ func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 
 	info, err := os.Stat(configPath)
 	if errors.Is(err, os.ErrNotExist) {
-		// 文件尚不存在时交由后续 Load 写入完整默认模板。
 		return nil, nil
 	}
 	if err != nil {
@@ -150,7 +142,7 @@ func EnsureUpdatedConfig(configPath, markerPath string) ([]string, error) {
 	return added, nil
 }
 
-// simulateRequiredKeysAST 在内存中执行 YAML AST 校验与缺失必要键的只读模拟补全（绝不写盘）。
+// simulateRequiredKeysAST 在内存中校验 YAML 并模拟补全缺失的必要键。
 func simulateRequiredKeysAST(raw []byte, requiredKeys [][]string) ([]byte, []string, error) {
 	userDoc, err := parseYAMLMappingDocument(raw)
 	if err != nil {
@@ -196,7 +188,6 @@ func simulateRequiredKeysAST(raw []byte, requiredKeys [][]string) ([]byte, []str
 	return buf.Bytes(), added, nil
 }
 
-// parseYAMLMappingDocument 校验 YAML 语法（含重复键检查）并确保顶层为 MappingNode。
 func parseYAMLMappingDocument(raw []byte) (*yaml.Node, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, fmt.Errorf("配置文件为空或不包含有效 YAML 映射")
@@ -220,8 +211,7 @@ func parseYAMLMappingDocument(raw []byte) (*yaml.Node, error) {
 	return &doc, nil
 }
 
-// ensureKeyPath 检查 path 是否存在于 userRoot；若某级缺失则从 defaultRoot 深拷贝该节点树并插入，
-// 返回实际补入的键路径（已存在则返回空串）。
+// ensureKeyPath 从默认模板补入缺失的配置键路径，保留用户已有键值。
 func ensureKeyPath(userMap, defaultMap *yaml.Node, path []string) (string, error) {
 	curUser := userMap
 	curDefault := defaultMap
@@ -239,7 +229,6 @@ func ensureKeyPath(userMap, defaultMap *yaml.Node, path []string) (string, error
 			return strings.Join(path[:i+1], "."), nil
 		}
 
-		// 到达叶子键且已存在：保留用户配置，不做更改。
 		if i == len(path)-1 {
 			return "", nil
 		}

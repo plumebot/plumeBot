@@ -21,28 +21,21 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// idMapMigrationsFS 内嵌 qqbot_idmap.db 私有迁移脚本。
-//
 //go:embed migrations/*.sql
 var idMapMigrationsFS embed.FS
 
 const (
-	// IDKindGroup 表示 QQ 官方群聊 group_openid 映射类型。
 	IDKindGroup = "group"
-	// IDKindUser 表示 QQ 官方用户 member_openid / user_openid 映射类型。
-	IDKindUser = "user"
-	// IDKindBot 表示 QQ 官方机器人自身 app_id 映射类型。
-	IDKindBot = "bot"
+	IDKindUser  = "user"
+	IDKindBot   = "bot"
 
-	// IDMapDBFileName 是 infra/qqbot 私有映射数据库文件名（独立于主库 plumebot.db）。
 	IDMapDBFileName = "qqbot_idmap.db"
 
-	// 800 号段边界：80000000001 ～ 80999999999（11 位纯数字，容量 10 亿，不与 810 微信预留号段冲突）。
 	minShortID int64 = 80000000001
 	maxShortID int64 = 80999999999
 )
 
-// IDRecord 表示一条 openid ↔ 800xxxxxxxx 持久化映射记录。
+// IDRecord 表示一条 openid 与 11 位短号的映射记录。
 type IDRecord struct {
 	ShortID   string
 	Kind      string
@@ -60,7 +53,7 @@ type idVal struct {
 	openid string
 }
 
-// IDMap 维护腾讯 QQ 官方机器人 openid 与内部 11 位纯数字（800 号段）的双向持久化映射与内存缓存。
+// IDMap 维护 QQBot openid 与内部 800 号段短号的双向持久化映射。
 type IDMap struct {
 	db       *sql.DB
 	readOnly bool
@@ -73,7 +66,7 @@ type IDMap struct {
 	closeErr  error
 }
 
-// OpenIDMap 打开（或创建）dataDir/qqbot_idmap.db 并自动执行内嵌迁移。
+// OpenIDMap 打开或初始化私有映射库 qqbot_idmap.db。
 func OpenIDMap(dataDir string) (*IDMap, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("qqbot idmap: dataDir 不能为空")
@@ -106,8 +99,7 @@ func OpenIDMap(dataDir string) (*IDMap, error) {
 	return m, nil
 }
 
-// OpenIDMapReadOnly 以纯只读方式打开已存在的 dataDir/qqbot_idmap.db（供 CLI 排障反查使用）；
-// 库文件不存在时返回 entity.ErrNotFound，绝不创建目录或数据库文件。
+// OpenIDMapReadOnly 以只读方式打开已存在的映射库，文件不存在时返回 entity.ErrNotFound。
 func OpenIDMapReadOnly(dataDir string) (*IDMap, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, entity.ErrNotFound
@@ -155,8 +147,7 @@ func (m *IDMap) Close() error {
 	return m.closeErr
 }
 
-// ResolveOrCreate 将 (kind, openid) 解析或持久化分配为稳定的 11 位数字短号（800xxxxxxxx）。
-// 读锁命中直接返回；未命中加写锁双重检查后执行 INSERT OR IGNORE + SELECT，确保高并发下同一 openid 绝不分配两个短号。
+// ResolveOrCreate 将 (kind, openid) 解析或持久化分配为 11 位短号。
 func (m *IDMap) ResolveOrCreate(kind, openid string) (string, error) {
 	kind = strings.TrimSpace(kind)
 	openid = strings.TrimSpace(openid)
@@ -215,8 +206,7 @@ func (m *IDMap) ResolveOrCreate(kind, openid string) (string, error) {
 	return shortStr, nil
 }
 
-// LookupOpenID 根据 11 位数字短号反查对应的 kind 与原始 openid。
-// 优先查询内存缓存；未命中时释放读锁再回源查询一次数据库，查中后加写锁双重检查回填缓存。
+// LookupOpenID 根据短号反查对应的 kind 与原始 openid。
 func (m *IDMap) LookupOpenID(shortID string) (kind string, openid string, ok bool) {
 	shortID = strings.TrimSpace(shortID)
 	rawID, err := parseShortID(shortID)
@@ -267,7 +257,7 @@ func (m *IDMap) isClosed() bool {
 	return closed
 }
 
-// LookupByOpenID 查询指定原始 openid 关联的全部映射记录（按 short_id 升序）。
+// LookupByOpenID 查询指定 openid 关联的全部映射记录。
 func (m *IDMap) LookupByOpenID(openid string) ([]IDRecord, error) {
 	openid = strings.TrimSpace(openid)
 	if openid == "" {

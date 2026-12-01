@@ -17,17 +17,14 @@ import (
 )
 
 const (
-	// DefaultTokenURL 是腾讯 QQ 官方机器人获取 AppAccessToken 的标准端点。
 	DefaultTokenURL = "https://bots.qq.com/app/getAppAccessToken"
 
-	// tokenRefreshSkew 为凭证提前续期时间窗（提前 60 秒视为过期）。
-	tokenRefreshSkew = 60 * time.Second
-
+	tokenRefreshSkew        = 60 * time.Second
 	defaultTokenHTTPTimeout = 10 * time.Second
 	maxTokenRespBytes       = 64 << 10 // 64 KiB
 )
 
-// TokenSourceOptions 配置 TokenSource 的可选参数（主要供测试注入自定义端点、HTTP 客户端与时钟）。
+// TokenSourceOptions 配置 TokenSource 的可选参数。
 type TokenSourceOptions struct {
 	TokenURL   string
 	HTTPClient *http.Client
@@ -40,8 +37,7 @@ type tokenFlight struct {
 	err   error
 }
 
-// TokenSource 负责管理 QQ 官方机器人 AppAccessToken 的获取、单飞并发刷新、提前 60s 自动续期与 401 失效重刷。
-// 安全约束：clientSecret 与 accessToken 严禁写入任何日志或错误文本。
+// TokenSource 管理 QQBot AppAccessToken 的缓存、单飞刷新与提前续期。
 type TokenSource struct {
 	appID        string
 	clientSecret string
@@ -55,7 +51,6 @@ type TokenSource struct {
 	inflight    *tokenFlight
 }
 
-// NewTokenSource 创建凭证管理器并校验必填密钥。
 func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*TokenSource, error) {
 	appID = strings.TrimSpace(appID)
 	clientSecret = strings.TrimSpace(clientSecret)
@@ -92,12 +87,11 @@ func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*To
 	}, nil
 }
 
-// AppID 返回当前机器人绑定的 AppID。
 func (t *TokenSource) AppID() string {
 	return t.appID
 }
 
-// Token 返回当前有效的 access_token；若未获取或距离过期不足 60s，则通过单飞机制自动刷新。
+// Token 返回有效的 access_token，过期前自动单飞刷新。
 func (t *TokenSource) Token(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -126,7 +120,7 @@ func (t *TokenSource) Token(ctx context.Context) (string, error) {
 	return waitTokenFlight(ctx, flight)
 }
 
-// Invalidate 标记指定的失效 token 过期；仅当缓存中的当前 token 仍等于 failedToken 时才清空，防止并发 401 误清已刷新的新凭证。
+// Invalidate 仅在缓存凭证与 failedToken 一致时将其清空。
 func (t *TokenSource) Invalidate(failedToken string) {
 	failedToken = strings.TrimSpace(failedToken)
 	if failedToken == "" {
@@ -257,7 +251,7 @@ func (t *TokenSource) requestToken(ctx context.Context) (token string, expiresIn
 	return tok, int64(parsed.ExpiresIn), nil
 }
 
-// flexInt64 兼容官方接口 expires_in 可能返回 JSON 数字（7200）或数字字符串（"7200"）的两种形态。
+// flexInt64 兼容 expires_in 为数字或数字字符串两种 JSON 格式。
 type flexInt64 int64
 
 func (f *flexInt64) UnmarshalJSON(b []byte) error {
@@ -281,7 +275,6 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// redactSensitive 将潜在出现在底层异常字符串中的敏感凭证脱敏替换，确保日志与报错零泄露。
 func redactSensitive(text string, secrets ...string) string {
 	out := text
 	for _, sec := range secrets {

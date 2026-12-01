@@ -1,17 +1,5 @@
 package web
 
-// handler/web 层职责划分（P7-001）：
-//   - router.go          引擎装配 + 路由挂载（薄；不做业务）
-//   - handler_auth.go    认证域 handler（注册/登录/改密/me/status）
-//   - handler_group_config.go / handler_persona.go / handler_group_profile.go /
-//     handler_jargon.go / handler_member_fact.go / handler_state.go  配置域 handler
-//   - handler_session.go  会话窗口域 handler（P7-003：活跃会话列表 + 窗口只读查看）
-//   - handler_system.go   系统更新域 handler（P8-004：版本查询 + 检查升级 + 更新进度）
-//   - middleware.go      中间件：verifyAuth（JWT 鉴权）+ ipLimiter（每 IP 限流）
-//   - response.go        响应编排 helper：ok / fail / handleError + ctx Key
-//   - dto/request        与前端交互的请求体结构（含包络与业务码在 dto/response）
-//   - 前端静态资源已迁至仓库根目录 web/（Vue 3 + Vite），运行时从 webDir 磁盘目录动态加载。
-
 import (
 	"io/fs"
 	"net/http"
@@ -27,20 +15,11 @@ import (
 )
 
 const (
-	// assetsMaxAge 为 Vite 带 content hash 产物的强缓存时长。
 	assetsMaxAge = "public, max-age=31536000, immutable"
-	// staticMaxAge 为公共静态插画资源的浏览器缓存时长；磁盘模式同时支持 Last-Modified / 304 协商。
 	staticMaxAge = "public, max-age=604800"
 )
 
-// NewRouter 构建管理后端 gin 路由。
-//   - 免鉴权：GET /ping（存活探针）、GET / 与 /assets/* / /static/*（前端页与静态资源）、认证域的 register/login/status；
-//   - /api/v1 其余路由统一经 verifyAuth（4011）+ apiLimiter（每 IP 令牌桶，429）；
-//     各配置域路由由独立 Handler 的 RegisterRoutes 挂载（决策 D11：单一 web 包 + 每域一文件），
-//     日志浏览域依赖 service/log（logSvc），与配置管理链路分离。
-//   - webDir 为前端构建产物目录；每次请求按需读取磁盘文件，不持有长生命周期目录句柄，避免影响 Windows 自更新替换。
-//
-// admin.enabled=false 时 main 侧不调用本函数（回退仅 /ping 的 newWebServer）。
+// NewRouter 装配管理后台 HTTP 路由，静态资源按请求动态读取磁盘目录。
 func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.UpdateService, mgr *jwt.Manager, webDir string) *gin.Engine {
 	r := gin.New()
 	r.Use(Recovery())
@@ -49,7 +28,6 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 
 	trimmedWebDir := strings.TrimSpace(webDir)
 
-	// 存活探针 + 前端页（磁盘动态读取，缺失时优雅降级为 404 提示，不阻断 API）。
 	r.GET("/ping", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "pong"})
 	})
@@ -76,9 +54,6 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 	mountStaticSubdir(r, "/assets", trimmedWebDir, "assets", assetsMaxAge)
 	mountStaticSubdir(r, "/static", trimmedWebDir, "static", staticMaxAge)
 
-	// API：各职责域 handler 挂载自己的路由。
-	// 每 IP 限流挂在**整个 /api/v1 组**（含 auth 域自建的已鉴权子组，避免漏挂）：
-	// register/login 另叠加更紧的 authLimiter（2/s、burst 10），有效速率取两者中更紧者。
 	api := r.Group("/api/v1", noStoreCache(), newAPILimiter().middleware())
 	newAuthHandler(svc).RegisterRoutes(api, mgr)
 
@@ -99,7 +74,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 	return r
 }
 
-// mountStaticSubdir 挂载只读静态资源子目录，禁止目录列表且仅在文件校验存在后下发缓存头。
+// 挂载只读静态资源子目录，禁止目录列表且仅在目标文件存在时下发缓存头。
 func mountStaticSubdir(r *gin.Engine, routePrefix, webDir, subDir, cacheControl string) {
 	r.GET(routePrefix+"/*filepath", func(c *gin.Context) {
 		rel := strings.TrimPrefix(c.Param("filepath"), "/")

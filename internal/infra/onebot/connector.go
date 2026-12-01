@@ -13,12 +13,7 @@ import (
 	"plumebot/pkg/config"
 )
 
-// 编译期校验：Connector 实现 domain.Connector。
-var _ domain.Connector = (*Connector)(nil)
-
-// Connector 将既有 *Client 薄包装为可插拔的 domain.Connector，
-// 采用 BindHandlers 两阶段绑定解耦 SelfID 读取与 EventService / Handler 构造顺序，
-// 保持既有 onebot 业务与单测文件零改动，且对真实数字 QQ 号/群号不做任何数值范围拦截。
+// Connector 将 OneBot Client 包装为 domain.Connector，支持两阶段绑定事件处理器。
 type Connector struct {
 	cfg      config.OnebotConfig
 	logLevel string
@@ -36,8 +31,6 @@ type Connector struct {
 	closeCh   chan struct{}
 }
 
-// NewConnector 创建第一阶段 OneBot 连接器实例；此时 SelfID() 立即可用，
-// 待上层完成 EventService 与 Handler 组装后再经 BindHandlers 挂载事件处理入口。
 func NewConnector(cfg config.OnebotConfig, logLevel string, cache *imagecache.Cache, store domain.Storage, selfID string) *Connector {
 	if cfg.WsURL == "" {
 		cfg.WsURL = config.DefaultWsURL
@@ -54,17 +47,15 @@ func NewConnector(cfg config.OnebotConfig, logLevel string, cache *imagecache.Ca
 	}
 }
 
-// Platform 返回平台唯一标识 "onebot"。
 func (c *Connector) Platform() string {
 	return entity.PlatformOneBot
 }
 
-// SelfID 返回注入业务层的 bot 自身 QQ 号标识。
 func (c *Connector) SelfID() string {
 	return c.selfID
 }
 
-// BindHandlers 完成第二阶段事件入口挂载，在不重复触发全局日志级别改写的前提下挂载处理器。
+// BindHandlers 绑定消息与通知事件处理器。
 func (c *Connector) BindHandlers(msg *handler.MessageHandler, notice *handler.NoticeHandler) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -89,8 +80,7 @@ func (c *Connector) BindHandlers(msg *handler.MessageHandler, notice *handler.No
 	}
 }
 
-// SessionContext 为无入站事件的主动场景（插件定时计划回调）构造会话上下文。
-// 直接委托底层 *Client，对所有真实数字 QQ 号与群号不做任何数值范围拦截。
+// SessionContext 为主动发送场景构造会话上下文。
 func (c *Connector) SessionContext(ctx context.Context, session entity.Session) context.Context {
 	c.mu.RLock()
 	client := c.client
@@ -98,8 +88,7 @@ func (c *Connector) SessionContext(ctx context.Context, session entity.Session) 
 	return client.SessionContext(ctx, session)
 }
 
-// Run 启动底层 OneBot 客户端并阻塞等待 ctx 取消或 Close 调用。
-// ZeroBot v1.8.2 的 RunAndBlock 无官方停止 API，监听到 ctx.Done() 后直接释放等待，由进程退出回收后台循环。
+// Run 启动底层客户端，直到 ctx 取消、Close 调用或运行结束。
 func (c *Connector) Run(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -138,7 +127,7 @@ func (c *Connector) Run(ctx context.Context) error {
 	}
 }
 
-// Close 幂等标记连接器关闭并唤醒可能正在阻塞的 Run。
+// Close 幂等关闭连接器并唤醒阻塞中的 Run。
 func (c *Connector) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()

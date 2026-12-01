@@ -1,9 +1,3 @@
-// 全局委托式交互：无需改动各 tab 模板，所有新旧元素自动获得动效。
-//  - 卡片聚光：指针位置写入 --mx/--my，CSS 画出跟随指针的鎏金边光
-//  - 轻量 3D 倾斜：.tilt / .sys-box / .sum-card / .auth-card 写入 --rx/--ry
-//  - 按钮涟漪 + 主按钮迸发星屑
-//  - 空白处双击：炸开一簇羽毛
-//  - 彩蛋：Konami 秘籍 或 直接键入 “seraph” → 羽落风暴
 import { burst, rapture } from '../composables/useCelestial.js'
 
 const SPOT = '.card, .sys-box, .sum-card, .topbar, .auth-card, .side-user, .oracle'

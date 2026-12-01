@@ -24,7 +24,6 @@
 </template>
 
 <script setup>
-// 天穹钟：日/月沿弧线随真实时间行进；点击在 自动 → 晨曦 → 白昼 → 黄昏 → 夜幕 间切换。
 import { computed } from 'vue'
 import { PHASE_META, useCelestial } from '../composables/useCelestial.js'
 
@@ -38,7 +37,7 @@ const hhmm = computed(() => {
 const body = computed(() => {
   const d = now.value
   const h = d.getHours() + d.getMinutes() / 60
-  // 白天 6→18 太阳走一遍；夜里 18→6 月亮走一遍
+  // 日间 6-18 点与夜间 18-6 点各自归一化到 [0, 1]
   let k = isNight.value ? ((h + 6) % 24) / 12 : (h - 6) / 12
   k = Math.min(1, Math.max(0, k))
   const a = Math.PI * (1 - k)

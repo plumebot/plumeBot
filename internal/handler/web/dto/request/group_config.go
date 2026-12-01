@@ -6,8 +6,7 @@ import (
 	"errors"
 )
 
-// NonNullInt 拒绝显式 JSON null（避免前端 NaN 序列化为 null 后被静默解码成 0）。
-// 当请求体完全省略该字段时不会触发 UnmarshalJSON，字段仍保持 Go 零值 0。
+// NonNullInt 拒绝显式 JSON null，省略字段时仍保持零值 0。
 type NonNullInt int
 
 func (n *NonNullInt) UnmarshalJSON(b []byte) error {
@@ -23,8 +22,6 @@ func (n *NonNullInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// GroupConfig 群配置 PUT 请求体（P7-001）。group_id 由 path 提供，不进 body；
-// 字段语义与 DB/entity 对齐：0/空 = 走全局，group_mgmt_enabled 为显式开关。
 type GroupConfig struct {
 	Mode              string     `json:"mode"`
 	EnergyMax         NonNullInt `json:"energy_max"`

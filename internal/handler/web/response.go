@@ -1,8 +1,5 @@
 package web
 
-// 响应包络与业务码定义在 dto/response 包（前端交互出参结构集中管理）；
-// 本文件仅承载 handler 侧的响应编排 helper（ok/fail/handleError）与共享 ctx Key。
-
 import (
 	"errors"
 	"net/http"
@@ -15,20 +12,16 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// ctxKeyUsername 鉴权中间件写入 gin.Context 的操作者用户名 Key（供审计/改密等使用）。
 const ctxKeyUsername = "web.username"
 
-// ok 输出成功包络（HTTP 200）。
 func ok(c *gin.Context, data any) {
 	c.JSON(http.StatusOK, response.Envelope{Code: response.CodeOK, Message: "ok", Data: data})
 }
 
-// fail 输出失败包络。
 func fail(c *gin.Context, httpStatus, code int, msg string) {
 	c.JSON(httpStatus, response.Envelope{Code: code, Message: msg})
 }
 
-// handleError 把 service 层错误映射为「HTTP 状态 + 业务码 + 中文消息」。
 func handleError(c *gin.Context, err error) {
 	var ve *entity.ValidationError
 	var ce *entity.ConflictError

@@ -8,10 +8,6 @@
 </template>
 
 <script setup>
-// Aether：全屏片元着色器天穹。
-// - 域扭曲 fbm 云海 + 体积感“圣光”放射线 + 鼠标追光 + 夜晚星野（闪烁 / 流星）
-// - auth 模式：黑底只输出“光”，以 screen 混合叠在主视觉图上（给照片加上流动的光）
-// - app 模式：完整天空作为底色；降分辨率、限帧，页面隐藏即暂停
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { PALETTES, useCelestial } from '../composables/useCelestial.js'
 
@@ -61,7 +57,7 @@ void main(){
   sky = mix(sky, uC2, smoothstep(0.38, 0.95, f) * 0.6);
   sky = mix(sky, uC3, smoothstep(0.62, 1.15, length(q)) * 0.18);
 
-  // 圣光：自“太阳”位置放射的体积光束，随云层湍动
+  // 光束
   vec2 sp = uSun;
   vec2 d = p - sp;
   float ang = atan(d.y, d.x);
@@ -86,7 +82,7 @@ void main(){
   float mote = smoothstep(0.09, 0.0, length(o)) * step(0.93, h) * (0.5 + 0.5 * sin(uTime * 1.7 + h * 50.0));
   light += uC3 * mote * 0.55 * uAmp * (1.0 - 0.4 * uNight);
 
-  // 夜：星野 + 流星
+  // 星野与流星
   if (uNight > 0.01) {
     vec2 sg = p * 150.0;
     vec2 sid = floor(sg);
@@ -97,7 +93,6 @@ void main(){
     float big = smoothstep(0.22, 0.0, length(so)) * step(0.9975, sh);
     vec3 starCol = mix(vec3(0.85, 0.88, 1.0), vec3(1.0, 0.86, 0.6), hash(sid + 9.0));
     light += starCol * (star + big * 1.4) * uNight * (1.0 - smoothstep(0.45, 0.95, f) * 0.8);
-    // 流星：每 ~7 秒一道
     float cyc = floor(uTime / 7.0);
     float lt = fract(uTime / 7.0);
     vec2 s0 = vec2(hash(vec2(cyc, 1.0)) * 1.6 - 0.4, 0.55 - hash(vec2(cyc, 2.0)) * 0.3);
@@ -222,7 +217,7 @@ function frame(t) {
 function start() {
   if (raf || !gl || document.hidden) return
   if (fx.value === 'off') {
-    // 静谧模式：直接定格到目标调色板，只画一帧
+    // 静谧模式只渲染一帧
     pal = palT.map(c => c.slice())
     night = nightT
     draw(12, 0.016)

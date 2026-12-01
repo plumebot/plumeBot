@@ -14,19 +14,13 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// 编译期校验：EinoSummarizer 实现 domain.Summarizer。
-var _ domain.Summarizer = (*EinoSummarizer)(nil)
-
-// EinoSummarizer 是基于原始 ChatModel 的 domain.Summarizer 实现。
-// 与 EinoAgent 刻意分离：不注入人设 Instruction、不注册工具、无 ReAct 循环，
-// 是单次"system + user → 文本"的原始模型调用（窗口压缩专用，行为可预测）。
-// model 为对话模型名（调用度量日志用，复用对话模型条目）。
+// EinoSummarizer 使用原始 ChatModel 执行单次摘要推理。
 type EinoSummarizer struct {
 	cm    model.BaseChatModel
 	model string
 }
 
-// NewSummarizer 依据对话模型条目构建摘要器（与对话 Agent 复用同一 buildModelFromEntry 构造）。
+// NewSummarizer 根据对话模型条目构建摘要器。
 func NewSummarizer(ctx context.Context, cfg config.Config) (domain.Summarizer, error) {
 	entry, err := chatEntry(cfg)
 	if err != nil {
@@ -39,10 +33,9 @@ func NewSummarizer(ctx context.Context, cfg config.Config) (domain.Summarizer, e
 	return &EinoSummarizer{cm: cm, model: entry.Model}, nil
 }
 
-// Summarize 执行一次摘要推理：system 为摘要指令，user 为待压缩文本，返回模型输出文本。
-// 记模型调用度量（架构 §17.2 infra/ai）：model、latency_ms、prompt/completion tokens。
+// Summarize 执行单次摘要推理并返回输出文本。
 func (s *EinoSummarizer) Summarize(ctx context.Context, system, user string) (string, error) {
-	l := logger.From(ctx) // 携带 trace_id（会话键）；未注入时回退全局
+	l := logger.From(ctx)
 	start := time.Now()
 	msg, err := s.cm.Generate(ctx, []*schema.Message{
 		schema.SystemMessage(system),

@@ -1,7 +1,5 @@
 package web
 
-// MemberFactHandler 成员事实域 handler（P7-001）：查询/补记/删除单条（纠错主场景）。
-
 import (
 	"net/http"
 
@@ -12,7 +10,7 @@ import (
 	"plumebot/internal/handler/web/dto/response"
 )
 
-// MemberFactHandler 成员事实域 handler 集。
+// MemberFactHandler 处理成员事实的查询、补记与删除请求。
 type MemberFactHandler struct {
 	svc domain.Admin
 }
@@ -21,14 +19,13 @@ func newMemberFactHandler(svc domain.Admin) *MemberFactHandler {
 	return &MemberFactHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载成员事实路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册成员事实管理路由。
 func (h *MemberFactHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/member-facts", h.list)
 	g.POST("/member-facts", h.add)
 	g.DELETE("/member-facts", h.delete)
 }
 
-// list 按 group_id+user_id 查事实（私聊 group_id 空即查该用户私聊事实）。
 func (h *MemberFactHandler) list(c *gin.Context) {
 	items, err := h.svc.ListMemberFacts(c.Request.Context(), c.Query("group_id"), c.Query("user_id"))
 	if err != nil {
@@ -38,7 +35,6 @@ func (h *MemberFactHandler) list(c *gin.Context) {
 	ok(c, response.Items[string]{Items: items})
 }
 
-// add 管理员补记/纠错一条事实。
 func (h *MemberFactHandler) add(c *gin.Context) {
 	var req request.MemberFact
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -52,7 +48,6 @@ func (h *MemberFactHandler) add(c *gin.Context) {
 	ok(c, response.MemberFact{Fact: req.Fact})
 }
 
-// delete 删除单条（query 取 group_id/user_id/fact；不存在 4041）。
 func (h *MemberFactHandler) delete(c *gin.Context) {
 	groupID, userID, fact := c.Query("group_id"), c.Query("user_id"), c.Query("fact")
 	if err := h.svc.DeleteMemberFact(c.Request.Context(), c.GetString(ctxKeyUsername), groupID, userID, fact); err != nil {

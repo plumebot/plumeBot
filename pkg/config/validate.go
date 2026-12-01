@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/viper"
 )
 
-// Validate 校验无法由消费包通过默认值安全兜底的硬配置约束。
+// Validate 校验配置项的合法性与必要约束。
 func Validate(cfg *Config) error {
 	if cfg == nil {
 		return fmt.Errorf("配置不能为空")
@@ -81,8 +81,7 @@ func Validate(cfg *Config) error {
 	return nil
 }
 
-// CheckFile 以纯只读方式校验指定路径的配置文件：
-// 在内存中模拟缺失必要键补全后再校验，绝不创建缺失文件、绝不写回磁盘、不依赖日志初始化。
+// CheckFile 只读校验指定路径的配置文件，不写入磁盘。
 func CheckFile(path string) error {
 	return checkConfigWithRequiredKeys(path, requiredAfterUpdateKeys)
 }
@@ -179,6 +178,7 @@ func validateMirrorURL(idx int, raw string) error {
 	}
 }
 
+// validateAdminWebDir 防止前端目录覆盖工作目录、配置、数据或插件目录。
 func validateAdminWebDir(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

@@ -39,7 +39,6 @@
 </template>
 
 <script setup>
-// 神谕：Ctrl/⌘+K 唤起的命令面板。跳转页面、切换昼夜、调整特效、召唤羽落风暴。
 import { computed, nextTick, ref, watch } from 'vue'
 
 const props = defineProps({

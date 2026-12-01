@@ -14,20 +14,16 @@ import (
 
 	openai "github.com/meguminnnnnnnnn/go-openai"
 
-	"plumebot/internal/domain"
 	"plumebot/pkg/config"
 )
 
-var _ domain.Embedder = (*OpenAIEmbedder)(nil)
-
-// OpenAIEmbedder 是 OpenAI 兼容 embeddings endpoint 的轻量适配器。
-// 不记录输入文本、API Key 或响应正文。
+// OpenAIEmbedder 适配 OpenAI 兼容 embeddings 接口。
 type OpenAIEmbedder struct {
 	client     *openai.Client
 	model      string
-	modelKey   string // provider/endpoint/model 指纹，不含 API key
+	modelKey   string
 	mu         sync.RWMutex
-	dimensions int // 首次成功响应后纳入 ModelKey，防止同名服务维数变化时混用向量
+	dimensions int
 }
 
 func NewOpenAIEmbedder(entry config.LLMModelConfig, timeoutSeconds int) (*OpenAIEmbedder, error) {

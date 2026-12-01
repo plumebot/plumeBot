@@ -2,10 +2,7 @@ package entity
 
 import sdkentity "github.com/plumebot/plumebot-sdk/plugin"
 
-// 插件协议类型（Reply/Segment/GroupAction/ScheduleOp 等）单一事实来源已迁至 plumebot-sdk
-//（方案 A：方便第三方独立编写插件）。以下为类型别名与常量透传，宿主业务代码
-// 继续经 entity 引用，gob 序列化类型名与插件侧一致（同一 SDK module 路径）。
-
+// 插件协议返回类型别名与常量透传自 plumebot-sdk，保证宿主与插件 gob 类型名一致。
 type (
 	PluginResult   = sdkentity.PluginResult
 	Reply          = sdkentity.Reply

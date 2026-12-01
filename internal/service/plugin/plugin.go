@@ -13,24 +13,22 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// PluginClient 是 service 对单个插件进程句柄的抽象：可执行命令 + 可关闭。
+// PluginClient 抽象单个插件进程句柄。
 type PluginClient interface {
 	domain.Plugin
 	Close()
 }
 
-// ClientFactory 由 main 注入，绑定具体实现（plugin-sdk 的 NewClient），避免 service import SDK。
+// ClientFactory 按可执行路径创建插件客户端。
 type ClientFactory func(exePath string) (PluginClient, error)
 
-// metadata 对应 plugins/<name>/plugin.json（架构 §8.4 插件发现）。
 type metadata struct {
 	Name        string   `json:"name"`
-	Path        string   `json:"path"`        // 相对插件目录的可执行文件
-	Commands    []string `json:"commands"`    // 支持的命令名（不含 /）
-	Description string   `json:"description"` // 一句话描述（/help 使用，可空）
+	Path        string   `json:"path"`
+	Commands    []string `json:"commands"`
+	Description string   `json:"description"`
 }
 
-// handle 记录单个插件进程的客户端句柄与元数据。
 type handle struct {
 	plugin      PluginClient
 	name        string
@@ -38,15 +36,14 @@ type handle struct {
 	commands    []string
 }
 
-// PluginService 负责插件发现与命令路由编排。
+// PluginService 负责插件发现、命令路由与定时回调。
 type PluginService struct {
 	factory  ClientFactory
-	commands map[string]*handle // 命令 → 插件句柄
-	byName   map[string]*handle // 插件名 → 插件句柄（/help 用）
-	handles  []*handle          // 全部插件句柄，供 Close
+	commands map[string]*handle
+	byName   map[string]*handle
+	handles  []*handle
 }
 
-// NewPluginService 创建 PluginService，注入插件进程工厂。
 func NewPluginService(factory ClientFactory) *PluginService {
 	return &PluginService{
 		factory:  factory,
@@ -55,8 +52,7 @@ func NewPluginService(factory ClientFactory) *PluginService {
 	}
 }
 
-// Discover 扫描 rootDir 下的 plugins/<name>/plugin.json，拉起各插件进程并建立命令路由。
-// 目录不存在视为无插件；单个插件加载失败仅告警跳过（不让坏插件阻断 bot 启动）。
+// Discover 扫描插件目录并拉起插件进程，单个加载失败时告警跳过。
 func (s *PluginService) Discover(rootDir string) error {
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
@@ -77,7 +73,6 @@ func (s *PluginService) Discover(rootDir string) error {
 	return nil
 }
 
-// loadPlugin 读取单个插件目录的 plugin.json，解析相对 exe 路径后拉起进程。
 func (s *PluginService) loadPlugin(dir string) error {
 	metaPath := filepath.Join(dir, "plugin.json")
 	b, err := os.ReadFile(metaPath)
@@ -128,13 +123,12 @@ func (s *PluginService) loadPlugin(dir string) error {
 	return nil
 }
 
-// Dispatch 按 req.Command 路由到对应插件执行，并校验返回的指令集。
 func (s *PluginService) Dispatch(ctx context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
 	_, res, err := s.DispatchCommand(ctx, req)
 	return res, err
 }
 
-// DispatchCommand 按 req.Command 路由到对应插件执行，返回命中插件名与经协议版本校验的结果。
+// DispatchCommand 按命令路由到对应插件执行并校验协议版本。
 func (s *PluginService) DispatchCommand(ctx context.Context, req entity.PluginRequest) (string, entity.PluginResult, error) {
 	h, ok := s.commands[req.Command]
 	if !ok {
@@ -150,7 +144,7 @@ func (s *PluginService) DispatchCommand(ctx context.Context, req entity.PluginRe
 	return h.name, res, nil
 }
 
-// ExecuteSchedule 按插件名执行定时计划回调（Trigger=schedule），并校验返回的指令集。
+// ExecuteSchedule 按插件名执行定时计划回调。
 func (s *PluginService) ExecuteSchedule(ctx context.Context, pluginName string, req entity.PluginRequest) (entity.PluginResult, error) {
 	h, ok := s.byName[pluginName]
 	if !ok {
@@ -166,18 +160,13 @@ func (s *PluginService) ExecuteSchedule(ctx context.Context, pluginName string, 
 	return res, nil
 }
 
-// Close 停止全部插件进程。
 func (s *PluginService) Close() {
 	for _, h := range s.handles {
 		h.plugin.Close()
 	}
 }
 
-// Help 生成 /help 帮助文本（宿主内置命令，不经命令路由）：
-//   - 无参数：列出全部已加载插件（名称 + 描述）；
-//   - 指定参数：按插件名（忽略大小写）或命令名定位插件，命中后先向插件请求用法
-//     （Command="help" 直达插件进程，插件可实现专属用法文本），插件不认则回退到
-//     元数据描述 + 命令列表；未命中返回「未找到插件：xxx」。
+// Help 处理内置 /help 命令，返回插件列表或指定插件用法。
 func (s *PluginService) Help(ctx context.Context, req entity.PluginRequest) string {
 	if len(req.Args) == 0 {
 		return s.listPluginsHelp()
@@ -192,7 +181,6 @@ func (s *PluginService) Help(ctx context.Context, req entity.PluginRequest) stri
 	return s.pluginInfoText(h)
 }
 
-// listPluginsHelp 列出全部插件。
 func (s *PluginService) listPluginsHelp() string {
 	var sb strings.Builder
 	sb.WriteString("可用插件：")
@@ -211,7 +199,6 @@ func (s *PluginService) listPluginsHelp() string {
 	return sb.String()
 }
 
-// lookupPlugin 按插件名（忽略大小写）或命令名定位插件。
 func (s *PluginService) lookupPlugin(name string) *handle {
 	if h, ok := s.byName[name]; ok {
 		return h
@@ -224,7 +211,6 @@ func (s *PluginService) lookupPlugin(name string) *handle {
 	return s.commands[name]
 }
 
-// pluginHelp 向插件请求用法（Command="help"），返回其文本回复；失败/空则回退。
 func (s *PluginService) pluginHelp(ctx context.Context, h *handle, req entity.PluginRequest) string {
 	helpReq := entity.PluginRequest{
 		Proto:     req.Proto,
@@ -241,7 +227,6 @@ func (s *PluginService) pluginHelp(ctx context.Context, h *handle, req entity.Pl
 	return replyPlainText(res.Reply)
 }
 
-// pluginInfoText 回退：插件名 + 描述 + 命令列表。
 func (s *PluginService) pluginInfoText(h *handle) string {
 	var sb strings.Builder
 	sb.WriteString(h.name)
@@ -262,7 +247,6 @@ func (s *PluginService) pluginInfoText(h *handle) string {
 	return sb.String()
 }
 
-// replyPlainText 提取 Reply 中的文本段。
 func replyPlainText(r *entity.Reply) string {
 	if r == nil {
 		return ""

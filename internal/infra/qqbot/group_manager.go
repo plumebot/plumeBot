@@ -17,15 +17,10 @@ import (
 )
 
 const (
-	// maxMuteDurationSeconds 是 QQ 单次禁言时长上限（30 天），与 onebot 保持一致。
-	maxMuteDurationSeconds = 30 * 24 * 3600
-
-	// errCodeNoPermission 是腾讯 QQ 开放平台高阶接口未授权白名单常见错误码。
-	errCodeNoPermission = 11253
+	maxMuteDurationSeconds = 30 * 24 * 3600 // 秒
+	errCodeNoPermission    = 11253
 )
 
-// qqGroupManager 是 domain.GroupManager 的 QQBot 实现。
-// 三道护栏集中在 Execute：群聊守卫 + per-group 开关 → 触发者角色校验（fail-closed） → 动作还原与官方 v2 API 执行。
 type qqGroupManager struct {
 	api          *OpenAPIClient
 	idmap        *IDMap
@@ -36,8 +31,6 @@ type qqGroupManager struct {
 	actorOpenID  string
 	authorRole   string
 }
-
-var _ domain.GroupManager = (*qqGroupManager)(nil)
 
 func newEventGroupManager(api *OpenAPIClient, idmap *IDMap, store domain.Storage, conv convertedMessage) domain.GroupManager {
 	return &qqGroupManager{
@@ -52,15 +45,12 @@ func newEventGroupManager(api *OpenAPIClient, idmap *IDMap, store domain.Storage
 	}
 }
 
-// qqSessionGroupManager 用于无入站事件的主动定时回调场景。
 type qqSessionGroupManager struct {
 	api     *OpenAPIClient
 	idmap   *IDMap
 	store   domain.Storage
 	session entity.Session
 }
-
-var _ domain.GroupManager = (*qqSessionGroupManager)(nil)
 
 func (m *qqSessionGroupManager) Execute(ctx context.Context, action entity.GroupAction) error {
 	if m == nil || m.api == nil || m.idmap == nil {
@@ -108,7 +98,7 @@ type qqKickRequest struct {
 	DeleteHistoryMsgDays   int  `json:"delete_history_msg_days"`
 }
 
-// Execute 执行单个群管理动作，并作为群管理动作的唯一审计入口。
+// Execute 校验群管理开关与触发者角色后调用官方接口并记录审计日志。
 func (m *qqGroupManager) Execute(ctx context.Context, action entity.GroupAction) error {
 	l := logger.From(ctx)
 	baseFields := []zap.Field{
@@ -131,7 +121,6 @@ func (m *qqGroupManager) Execute(ctx context.Context, action entity.GroupAction)
 		return errors.New("群管理动作仅支持群聊事件")
 	}
 
-	// 护栏 1：per-group 开关（使用映射后的 800... GroupID 查询，与主库 group_config 完全对齐）。
 	if m.store != nil {
 		cfg, err := m.store.GetGroupConfig(ctx, m.groupShortID)
 		if err != nil && !errors.Is(err, entity.ErrNotFound) {
@@ -144,7 +133,6 @@ func (m *qqGroupManager) Execute(ctx context.Context, action entity.GroupAction)
 		}
 	}
 
-	// 护栏 2：触发者角色校验（fail-closed：优先读入站事件 member_role，缺失时查单成员信息接口）。
 	isAdmin, reason, checkErr := m.verifyTriggererAdmin(ctx)
 	if checkErr != nil {
 		l.Warn("群管理动作被拒绝", append(baseFields, logger.S("reason", reason), logger.Err(checkErr))...)
@@ -155,7 +143,6 @@ func (m *qqGroupManager) Execute(ctx context.Context, action entity.GroupAction)
 		return errors.New("仅群主/管理员可触发群管理动作")
 	}
 
-	// 护栏 3：动作映射、目标 openid 还原与官方 API 调用。
 	if action.Op == entity.GroupOpSetCard {
 		err := errors.New("QQ 官方机器人不支持修改成员群名片")
 		l.Warn("群管理动作被拒绝", append(baseFields, logger.S("reason", "unsupported_op"), logger.Err(err))...)

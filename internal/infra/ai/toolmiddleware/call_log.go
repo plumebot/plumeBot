@@ -28,8 +28,7 @@ type recallCallLog struct {
 	outputTruncated bool
 }
 
-// RecordRecallResult 将召回服务的安全诊断和计数交给当前调用的日志中间件。
-// 不保存查询、错误或结果正文；若调用不经过日志中间件则无操作。
+// RecordRecallResult 记录当次召回的诊断与命中统计。
 func RecordRecallResult(ctx context.Context, diagnostics entity.RecallDiagnostics, hits int, partial bool) {
 	if call, ok := ctx.Value(recallCallContextKey{}).(*recallCallLog); ok {
 		call.mu.Lock()

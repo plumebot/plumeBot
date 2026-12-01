@@ -20,9 +20,7 @@ const (
 	maxLLMTimeoutSec = 3600
 )
 
-// ──────────────────────────── llm_models ────────────────────────────
-
-// ListLLMModels 列出全部模型端点配置视图（密钥已脱敏，含环境变量覆盖标志）。
+// ListLLMModels 列出全部模型端点配置视图。
 func (s *Service) ListLLMModels(ctx context.Context) ([]entity.LLMModelView, error) {
 	models, err := s.store.ListLLMModels(ctx)
 	if err != nil {
@@ -35,7 +33,7 @@ func (s *Service) ListLLMModels(ctx context.Context) ([]entity.LLMModelView, err
 	return views, nil
 }
 
-// CreateLLMModel 校验并新增模型端点配置；重名返回 ConflictError（4091）。
+// CreateLLMModel 校验并新增模型端点配置。
 func (s *Service) CreateLLMModel(ctx context.Context, by string, in entity.LLMModel) (*entity.LLMModelView, error) {
 	norm, err := validateAndNormalizeLLMModel(in)
 	if err != nil {
@@ -57,8 +55,7 @@ func (s *Service) CreateLLMModel(ctx context.Context, by string, in entity.LLMMo
 	return &view, nil
 }
 
-// UpdateLLMModel 校验并更新指定模型端点配置；留空 api_key 保留原值，clear_api_key=true 显式清空。
-// 若该模型正被当前运行态活跃 Agent 引用，先保存后触发热重载，失败则自动回滚数据库记录。
+// UpdateLLMModel 校验并更新指定模型端点配置，涉及活跃 Agent 时触发热重载并在失败时回滚。
 func (s *Service) UpdateLLMModel(ctx context.Context, by string, in entity.LLMModelUpdate) (*entity.LLMModelUpdateResult, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -127,7 +124,7 @@ func (s *Service) UpdateLLMModel(ctx context.Context, by string, in entity.LLMMo
 	}, nil
 }
 
-// DeleteLLMModel 删除指定模型端点配置；被任一 Agent 或全局向量模型引用时返回 ConflictError（4091）。
+// DeleteLLMModel 删除指定模型端点配置。
 func (s *Service) DeleteLLMModel(ctx context.Context, by, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -140,9 +137,7 @@ func (s *Service) DeleteLLMModel(ctx context.Context, by, name string) error {
 	return nil
 }
 
-// ──────────────────────────── llm_settings ────────────────────────────
-
-// GetLLMSettings 返回全局 LLM 与向量设置及已注册的可用工具清单。
+// GetLLMSettings 返回全局 LLM 与向量设置及可用工具清单。
 func (s *Service) GetLLMSettings(ctx context.Context) (*entity.LLMSettingsView, error) {
 	st, err := s.loadEffectiveLLMSettings(ctx)
 	if err != nil {
@@ -152,8 +147,7 @@ func (s *Service) GetLLMSettings(ctx context.Context) (*entity.LLMSettingsView, 
 	return &view, nil
 }
 
-// UpdateLLMSettings 校验并更新全局 LLM 与向量设置：
-// 仅改 timeout_seconds 时热重载当前活跃 Agent；改 embedding_model 或 recall_min_similarity 标记需重启。
+// UpdateLLMSettings 校验并更新全局 LLM 与向量设置，超时变更时触发热重载。
 func (s *Service) UpdateLLMSettings(ctx context.Context, by string, in entity.LLMSettingsUpdate) (*entity.LLMSettingsUpdateResult, error) {
 	prev, prevErr := s.store.GetLLMSettings(ctx)
 	hadPrev := prevErr == nil
@@ -232,9 +226,7 @@ func (s *Service) UpdateLLMSettings(ctx context.Context, by string, in entity.LL
 	}, nil
 }
 
-// ──────────────────────────── agents ────────────────────────────
-
-// ListAgents 列出全部 Agent 聚合视图及当前活跃/运行平台信息（单条 LEFT JOIN 查询）。
+// ListAgents 列出全部 Agent 配置视图及运行平台信息。
 func (s *Service) ListAgents(ctx context.Context) (*entity.AgentList, error) {
 	items, err := s.store.ListAgents(ctx)
 	if err != nil {
@@ -256,7 +248,7 @@ func (s *Service) ListAgents(ctx context.Context) (*entity.AgentList, error) {
 	}, nil
 }
 
-// GetAgent 查询指定 Agent 聚合视图；不存在返回 ErrNotFound（4041）。
+// GetAgent 查询指定 Agent 配置视图。
 func (s *Service) GetAgent(ctx context.Context, name string) (*entity.AgentProfileView, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -270,7 +262,7 @@ func (s *Service) GetAgent(ctx context.Context, name string) (*entity.AgentProfi
 	return &view, nil
 }
 
-// CreateAgent 新增非活跃 Agent（单事务写入 agents + persona + agent_platform）。
+// CreateAgent 新增非活跃 Agent 及其人设与平台绑定。
 func (s *Service) CreateAgent(ctx context.Context, by string, in entity.AgentProfile) (*entity.AgentProfileView, error) {
 	norm, err := s.validateAndNormalizeAgent(ctx, in, true)
 	if err != nil {
@@ -292,8 +284,7 @@ func (s *Service) CreateAgent(ctx context.Context, by string, in entity.AgentPro
 	return &view, nil
 }
 
-// UpdateAgent 一站式更新 Agent 配置、人设与平台绑定；若目标为当前活跃 Agent 且仍在同一运行平台，
-// 自动触发热重载（先验构造失败则回滚数据库记录）。
+// UpdateAgent 更新 Agent 配置、人设与平台绑定，活跃且同平台时触发热重载。
 func (s *Service) UpdateAgent(ctx context.Context, by string, in entity.AgentProfile) (*entity.AgentMutationResult, error) {
 	name := strings.TrimSpace(in.Name)
 	if err := validateAgentName(name); err != nil {
@@ -344,9 +335,7 @@ func (s *Service) UpdateAgent(ctx context.Context, by string, in entity.AgentPro
 	}, nil
 }
 
-// ActivateAgent 切换当前全局唯一活跃 Agent：
-// 同平台即时热重载生效（restart_required=false），热重载失败自动回滚到原活跃 Agent；
-// 跨平台清理未执行定时计划并返回 restart_required=true。
+// ActivateAgent 切换当前活跃 Agent，同平台时即时热重载，跨平台时标记需重启。
 func (s *Service) ActivateAgent(ctx context.Context, by, name string) (*entity.AgentMutationResult, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -394,7 +383,7 @@ func (s *Service) ActivateAgent(ctx context.Context, by, name string) (*entity.A
 	}, nil
 }
 
-// DeleteAgent 删除指定非活跃 Agent；当前生效 Agent 禁删并返回 ConflictError（4091）。
+// DeleteAgent 删除指定非活跃 Agent。
 func (s *Service) DeleteAgent(ctx context.Context, by, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -406,8 +395,6 @@ func (s *Service) DeleteAgent(ctx context.Context, by, name string) error {
 	s.audit(ctx, by, "agent", name)
 	return nil
 }
-
-// ──────────────────────────── 校验、脱敏与运行态辅助 ────────────────────────────
 
 func validateAndNormalizeLLMModel(in entity.LLMModel) (entity.LLMModel, error) {
 	name := strings.TrimSpace(in.Name)

@@ -18,9 +18,6 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// ──────────────────────────── llm_models ────────────────────────────
-
-// GetLLMModel 按名称查询模型端点配置；不存在时返回 entity.ErrNotFound。
 func (s *Storage) GetLLMModel(ctx context.Context, name string) (*entity.LLMModel, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -29,7 +26,6 @@ func (s *Storage) GetLLMModel(ctx context.Context, name string) (*entity.LLMMode
 	return scanLLMModel(s.db.QueryRowContext(ctx, sqlGetLLMModel, name))
 }
 
-// ListLLMModels 列出全部模型端点配置（按 name 升序）。
 func (s *Storage) ListLLMModels(ctx context.Context) ([]entity.LLMModel, error) {
 	rows, err := s.db.QueryContext(ctx, sqlListLLMModels)
 	if err != nil {
@@ -48,7 +44,6 @@ func (s *Storage) ListLLMModels(ctx context.Context) ([]entity.LLMModel, error) 
 	return out, rows.Err()
 }
 
-// CreateLLMModel 新增模型端点配置；重名时返回 entity.ConflictError（匹配 ErrConflict）。
 func (s *Storage) CreateLLMModel(ctx context.Context, model entity.LLMModel) error {
 	norm, err := normalizeLLMModel(model)
 	if err != nil {
@@ -81,7 +76,6 @@ func (s *Storage) CreateLLMModel(ctx context.Context, model entity.LLMModel) err
 	return tx.Commit()
 }
 
-// UpsertLLMModel 幂等写入或更新指定模型端点配置。
 func (s *Storage) UpsertLLMModel(ctx context.Context, model entity.LLMModel) error {
 	norm, err := normalizeLLMModel(model)
 	if err != nil {
@@ -94,8 +88,7 @@ func (s *Storage) UpsertLLMModel(ctx context.Context, model entity.LLMModel) err
 	return err
 }
 
-// DeleteLLMModel 单事务校验存在性与引用关系后删除模型端点；
-// 不存在返回 entity.ErrNotFound，被任一 Agent 或全局向量模型引用返回 entity.ConflictError。
+// DeleteLLMModel 校验未被引用后在单事务内删除模型配置。
 func (s *Storage) DeleteLLMModel(ctx context.Context, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -199,9 +192,6 @@ func collectModelReferences(ctx context.Context, tx *sql.Tx, modelName string) (
 	return refs, nil
 }
 
-// ──────────────────────────── llm_settings ────────────────────────────
-
-// GetLLMSettings 查询全局 LLM 与向量底座设置；尚未初始化时返回 entity.ErrNotFound。
 func (s *Storage) GetLLMSettings(ctx context.Context) (*entity.LLMSettings, error) {
 	var st entity.LLMSettings
 	err := s.db.QueryRowContext(ctx, sqlGetLLMSettings).Scan(
@@ -216,7 +206,6 @@ func (s *Storage) GetLLMSettings(ctx context.Context) (*entity.LLMSettings, erro
 	return &st, nil
 }
 
-// UpsertLLMSettings 写入或更新全局 LLM 与向量底座设置（单行 id=1）。
 func (s *Storage) UpsertLLMSettings(ctx context.Context, settings entity.LLMSettings) error {
 	norm, err := normalizeLLMSettings(settings)
 	if err != nil {
@@ -228,9 +217,6 @@ func (s *Storage) UpsertLLMSettings(ctx context.Context, settings entity.LLMSett
 	return err
 }
 
-// ──────────────────────────── agents（单条 LEFT JOIN + 单事务 CRUD）────────────────────────────
-
-// GetAgent 通过单条 LEFT JOIN 查询完整 Agent 聚合视图；不存在返回 entity.ErrNotFound。
 func (s *Storage) GetAgent(ctx context.Context, name string) (*entity.AgentProfile, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -239,12 +225,10 @@ func (s *Storage) GetAgent(ctx context.Context, name string) (*entity.AgentProfi
 	return queryAgentProfile(ctx, s.db, sqlGetAgentProfile, name)
 }
 
-// GetActiveAgent 通过单条 LEFT JOIN 查询全局唯一活跃（is_active=1）的 Agent；不存在返回 entity.ErrNotFound。
 func (s *Storage) GetActiveAgent(ctx context.Context) (*entity.AgentProfile, error) {
 	return queryAgentProfile(ctx, s.db, sqlGetActiveAgentProfile)
 }
 
-// ListAgents 通过单条 LEFT JOIN 列出全部 Agent 聚合视图（活跃优先，按创建时间与名称升序）。
 func (s *Storage) ListAgents(ctx context.Context) ([]entity.AgentProfile, error) {
 	rows, err := s.db.QueryContext(ctx, sqlListAgentProfiles)
 	if err != nil {
@@ -263,7 +247,6 @@ func (s *Storage) ListAgents(ctx context.Context) ([]entity.AgentProfile, error)
 	return out, rows.Err()
 }
 
-// CreateAgent 单事务创建 Agent 主表、persona 与 agent_platform；重名或活跃冲突返回 entity.ConflictError。
 func (s *Storage) CreateAgent(ctx context.Context, profile entity.AgentProfile) error {
 	norm, err := normalizeAgentProfile(profile)
 	if err != nil {
@@ -325,8 +308,7 @@ func (s *Storage) CreateAgent(ctx context.Context, profile entity.AgentProfile) 
 	return tx.Commit()
 }
 
-// UpdateAgent 单事务更新 Agent 主表、persona 与 agent_platform（保留既有 is_active/created_at/active_platform）；
-// 仅当目标 Agent 为当前生效或待重启核销实例且平台发生变更时，同事务清理未执行 plugin_schedules。
+// UpdateAgent 单事务更新 Agent 配置，必要时清理跨平台定时计划。
 func (s *Storage) UpdateAgent(ctx context.Context, profile entity.AgentProfile) (entity.AgentUpdateResult, error) {
 	norm, err := normalizeAgentProfile(profile)
 	if err != nil {
@@ -392,8 +374,7 @@ func (s *Storage) UpdateAgent(ctx context.Context, profile entity.AgentProfile) 
 	}, nil
 }
 
-// ActivateAgent 单事务将指定 Agent 置为全局唯一生效（is_active=1）；
-// 若目标绑定平台与当前运行平台不同，同事务清理全部未执行 plugin_schedules 并迁移 active_platform 跟踪状态。
+// ActivateAgent 切换全局唯一活跃 Agent，跨平台时清理未执行定时计划。
 func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentActivateResult, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -477,8 +458,6 @@ func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentA
 	}, nil
 }
 
-// DeleteAgent 单事务删除指定非活跃 Agent 及其关联的 persona、agent_platform 记录；
-// 当前活跃 Agent（is_active=1）禁止删除并返回 entity.ConflictError。
 func (s *Storage) DeleteAgent(ctx context.Context, name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -511,8 +490,7 @@ func (s *Storage) DeleteAgent(ctx context.Context, name string) error {
 	return tx.Commit()
 }
 
-// SeedLLMAndAgentIfEmpty 启动期在对应表为空时无感导入模型池、全局设置与默认 Agent。
-// 对 persona 与 agent_platform 严格采用 INSERT OR IGNORE，确保老版本升级时已有自定义人设与平台绑定零覆盖。
+// SeedLLMAndAgentIfEmpty 启动时在空表状态下导入默认模型、设置和 Agent。
 func (s *Storage) SeedLLMAndAgentIfEmpty(ctx context.Context, seed entity.LLMAndAgentSeed) (entity.LLMAndAgentSeedResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -613,8 +591,6 @@ func (s *Storage) SeedLLMAndAgentIfEmpty(ctx context.Context, seed entity.LLMAnd
 	}
 	return result, nil
 }
-
-// ──────────────────────────── 扫描与归一化辅助 ────────────────────────────
 
 type rowScanner interface {
 	Scan(dest ...any) error

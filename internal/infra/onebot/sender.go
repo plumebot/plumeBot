@@ -15,24 +15,17 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// maxAtSegments 是单条回复内允许的 SegmentKindAt 数量上限（防刷屏）。
 const maxAtSegments = 30
 
-// botSender 是 domain.Sender 的 onebot 实现（B-003）：持有当前事件 *zero.Ctx，
-// Send 将结构化 entity.Reply 转换为 OneBot 消息段后 ctx.SendChain 发送到事件来源
-// （群回群、私聊回私聊，与 ctx.Send 同源语义）。
 type botSender struct {
 	ctx *zero.Ctx
 }
 
-// newSender 构造 per-event 的 domain.Sender（matcher 闭包调用，B-003 注入 ctx）。
 func newSender(ctx *zero.Ctx) domain.Sender {
 	return &botSender{ctx: ctx}
 }
 
-// Send 把回复载荷发送到当前事件来源。空 Segments 视为无效回复。
-// 发送成功记 Debug（架构 §17.2 防重复规则 4：成功只 Debug，Info 锚点归调用方的结局行/
-// 命令结局，避免同一事实两层各打一条）；失败原样上抛由调用方按结局处理。
+// Send 将结构化回复转换为 OneBot 消息链并发送到事件来源。
 func (s *botSender) Send(_ context.Context, r entity.Reply) error {
 	if len(r.Segments) == 0 {
 		return errors.New("回复载荷缺少内容段（Segments 为空）")
@@ -45,12 +38,6 @@ func (s *botSender) Send(_ context.Context, r entity.Reply) error {
 	return nil
 }
 
-// replyToChain 将领域层 entity.Reply 转换为 OneBot 消息段链（纯函数，便于单测）。
-// 转换规则（对齐架构 §8.6 / B-003）：
-//   - Quote → message.ReplyWithMessage(触发消息 ID)（触发消息 ID 为空时不引用）；
-//   - At："sender" → @ 触发者（当前事件 UserID）；空 → 不 @；具体 user_id → 解析后 @；
-//   - Segments：text → 纯文本；image → message.Image；face → message.Face；
-//     at → 群聊 message.At(qq)，私聊降级为文本 "@<qq>"；与 Reply.At 联合去重，单条至多 30 个 at 段。
 func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 	chain := make(message.Message, 0, len(r.Segments)+2)
 	if r.Quote && ev != nil && hasMessageID(ev.MessageID) {
@@ -59,9 +46,8 @@ func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 	seenAt := make(map[int64]struct{})
 	switch r.At {
 	case "":
-		// 不 @
 	case "sender":
-		// 防御：事件 UserID 为 0（异常事件）时 message.At(0) 会退化为 AtAll（@全体），跳过不 @。
+		// UserID 为 0 时 message.At(0) 会退化为 @全体，跳过。
 		if ev != nil && ev.UserID > 0 {
 			chain = append(chain, message.At(ev.UserID))
 			seenAt[ev.UserID] = struct{}{}
@@ -71,7 +57,6 @@ func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 			chain = append(chain, message.At(id))
 			seenAt[id] = struct{}{}
 		}
-		// 非法 user_id：忽略（不 @），不报错
 	}
 
 	isPrivate := ev != nil && ev.MessageType == "private" && ev.GroupID == 0
@@ -121,8 +106,6 @@ func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 	return chain
 }
 
-// imageFile 把 ImageRef 转成 OneBot image 段的 file 字段取值。
-// path → "file:///绝对路径"；url → 原样；base64 → "base64://数据"。
 func imageFile(ref *entity.ImageRef) string {
 	if ref == nil {
 		return ""

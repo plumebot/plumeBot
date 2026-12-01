@@ -1,4 +1,4 @@
--- 第二代召回索引。保留原始数据及第一代派生索引，后台完成后才切换读取。
+-- 第二代分块召回索引与增量桶
 CREATE TABLE recall_index_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     active_generation INTEGER NOT NULL CHECK (active_generation IN (1, 2))

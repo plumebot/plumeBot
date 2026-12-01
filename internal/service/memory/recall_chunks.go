@@ -14,7 +14,7 @@ import (
 const (
 	recallChunkRunes    = 600
 	recallChunkMessages = 8
-	recallSpeakerRunes  = 6 // 最多「发言者8：」和换行
+	recallSpeakerRunes  = 6
 )
 
 type recallChunkLine struct {

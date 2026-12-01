@@ -1,6 +1,4 @@
--- Migration: 004_memory_recall
--- 增加显式会话归属、摘要事件时间及本地 RAG 派生索引。
--- 不删除任何历史聊天/摘要；无法确认归属的旧私聊 bot 回复保持 session_key 为空。
+-- 本地记忆召回派生索引与会话归属列扩展
 
 ALTER TABLE messages ADD COLUMN session_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE messages ADD COLUMN content_version INTEGER NOT NULL DEFAULT 1;

@@ -1,8 +1,5 @@
 package web
 
-// PersonaHandler 人格域 handler（P7-001）：人格模板列表/按 agent 查询/按 agent 幂等 upsert。
-// 改即生效（组装每次现查 persona 表，无需缓存失效）。
-
 import (
 	"net/http"
 
@@ -14,7 +11,7 @@ import (
 	"plumebot/internal/handler/web/dto/response"
 )
 
-// PersonaHandler 人格域 handler 集。
+// PersonaHandler 处理人格模板查询与更新请求。
 type PersonaHandler struct {
 	svc domain.Admin
 }
@@ -23,14 +20,13 @@ func newPersonaHandler(svc domain.Admin) *PersonaHandler {
 	return &PersonaHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载人格路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册人格模板管理路由。
 func (h *PersonaHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/personas", h.list)
 	g.GET("/personas/:agent", h.get)
 	g.PUT("/personas/:agent", h.upsert)
 }
 
-// list 全部人格模板。
 func (h *PersonaHandler) list(c *gin.Context) {
 	items, err := h.svc.ListPersonas(c.Request.Context())
 	if err != nil {
@@ -44,7 +40,6 @@ func (h *PersonaHandler) list(c *gin.Context) {
 	ok(c, response.Items[response.Persona]{Items: out})
 }
 
-// get 按 agent 查询；不存在 4041。
 func (h *PersonaHandler) get(c *gin.Context) {
 	p, err := h.svc.GetPersonaByAgent(c.Request.Context(), c.Param("agent"))
 	if err != nil {
@@ -54,7 +49,6 @@ func (h *PersonaHandler) get(c *gin.Context) {
 	ok(c, toPersonaDTO(*p))
 }
 
-// upsert 按 agent 幂等写（存在更新、不存在插入）。
 func (h *PersonaHandler) upsert(c *gin.Context) {
 	var req request.Persona
 	if err := c.ShouldBindJSON(&req); err != nil {

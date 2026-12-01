@@ -15,7 +15,7 @@ import (
 const (
 	groupMemberListTimeout = 3 * time.Second
 	groupMemberPageLimit   = 30
-	// 取 101 页（最多 3030 条），使 >3000 人的超大群能触发上层 RecallService 的 >3000 截断 partial 标记。
+	// 最多拉 101 页（3030 条），超出 3000 人时触发上层截断标记。
 	maxGroupMemberPages = 101
 )
 
@@ -32,15 +32,11 @@ type groupMemberItem struct {
 	ID           string `json:"id"`
 }
 
-// qqGroupMemberReader 实现 domain.GroupMemberReader，按 cursor 分页读取 QQ 官方群成员并映射为 800... 短号。
-// 整体超时 3s，高阶权限不足（如 code=11253）或接口异常时直接返回 error，交由上层 RecallService fail-closed 降级。
 type qqGroupMemberReader struct {
 	api         *OpenAPIClient
 	idmap       *IDMap
 	groupOpenID string
 }
-
-var _ domain.GroupMemberReader = (*qqGroupMemberReader)(nil)
 
 func newGroupMemberReader(api *OpenAPIClient, idmap *IDMap, groupOpenID string) domain.GroupMemberReader {
 	if api == nil || idmap == nil || strings.TrimSpace(groupOpenID) == "" {
@@ -53,7 +49,7 @@ func newGroupMemberReader(api *OpenAPIClient, idmap *IDMap, groupOpenID string) 
 	}
 }
 
-// ListCurrentMembers 分页拉取当前群成员并映射为去重后的 11 位数字短号列表。
+// ListCurrentMembers 分页拉取当前群成员并映射为短号列表。
 func (r *qqGroupMemberReader) ListCurrentMembers(ctx context.Context) ([]string, error) {
 	if r == nil || r.api == nil || r.idmap == nil || r.groupOpenID == "" {
 		return nil, errors.New("当前事件不是有效群聊")

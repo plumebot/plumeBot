@@ -21,7 +21,7 @@ const (
 	scheduleCallTimeout        = 30 * time.Second
 )
 
-// Clock 抽象时间源，便于单测注入可控时钟（无需 sleep）。
+// Clock 抽象时间源，便于测试注入可控时钟。
 type Clock interface {
 	Now() time.Time
 }
@@ -30,13 +30,12 @@ type realClock struct{}
 
 func (realClock) Now() time.Time { return time.Now() }
 
-// SchedulerOptions 配置 PluginScheduler 的可选参数（零值走默认）。
 type SchedulerOptions struct {
 	Clock        Clock
 	PollInterval time.Duration
 }
 
-// PluginScheduler 负责持久化、校验与到点回调插件定时计划（协议 v2，架构 §8.6）。
+// PluginScheduler 负责插件定时计划的持久化、恢复与到期调度。
 type PluginScheduler struct {
 	store        domain.PluginScheduleStore
 	plugins      *plugin.PluginService
@@ -51,7 +50,6 @@ type PluginScheduler struct {
 	done   chan struct{}
 }
 
-// NewPluginScheduler 创建插件定时计划调度器。
 func NewPluginScheduler(
 	store domain.PluginScheduleStore,
 	plugins *plugin.PluginService,
@@ -78,8 +76,7 @@ func NewPluginScheduler(
 	}
 }
 
-// Apply 处理插件声明的定时计划操作；目标会话强制绑定为创建时请求的 session。
-// 单个操作校验/持久化失败仅记 Warn，不阻塞同批其余操作。
+// Apply 校验并持久化插件声明的定时计划操作。
 func (s *PluginScheduler) Apply(ctx context.Context, pluginName string, session entity.Session, ops []entity.ScheduleOp) {
 	if s == nil || s.store == nil || len(ops) == 0 {
 		return
@@ -145,8 +142,7 @@ func (s *PluginScheduler) Apply(ctx context.Context, pluginName string, session 
 	}
 }
 
-// RecoverOnStart 在宿主启动时扫描已有计划：
-// 错过窗口 ≤ 10 分钟立即补发；超过 10 分钟丢弃并记 Info；未到期保留待执行。
+// RecoverOnStart 在启动时补发未超宽限期的到期计划，并丢弃过期计划。
 func (s *PluginScheduler) RecoverOnStart(ctx context.Context) {
 	if s == nil || s.store == nil {
 		return
@@ -188,7 +184,7 @@ func (s *PluginScheduler) RecoverOnStart(ctx context.Context) {
 	}
 }
 
-// Tick 检查并触发全部已到期（fire_at <= now）的定时计划。
+// Tick 触发全部已到期的定时计划。
 func (s *PluginScheduler) Tick(ctx context.Context) {
 	if s == nil || s.store == nil {
 		return
@@ -208,7 +204,6 @@ func (s *PluginScheduler) Tick(ctx context.Context) {
 	}
 }
 
-// fireOne 一次性触发单条计划：先从存储原子删除，再构造绑定会话的上下文回调插件并消费结果。
 func (s *PluginScheduler) fireOne(ctx context.Context, sch entity.PluginSchedule) {
 	claimed, err := s.store.ClaimDuePluginSchedule(ctx, sch.Plugin, sch.ID, sch.FireAt)
 	if err != nil {
@@ -258,7 +253,7 @@ func (s *PluginScheduler) fireOne(ctx context.Context, sch entity.PluginSchedule
 	}
 }
 
-// PurgePluginSchedules 按插件名清理其全部待执行计划（内部清理入口）。
+// PurgePluginSchedules 清理指定插件的全部待执行计划。
 func (s *PluginScheduler) PurgePluginSchedules(ctx context.Context, pluginName string) (int64, error) {
 	if s == nil || s.store == nil {
 		return 0, nil
@@ -270,7 +265,7 @@ func (s *PluginScheduler) PurgePluginSchedules(ctx context.Context, pluginName s
 	return n, err
 }
 
-// Start 启动后台定时调度循环：先执行一次启动恢复，随后按 pollInterval 轮询并在有新计划时提前唤醒。
+// Start 启动后台定时调度循环。
 func (s *PluginScheduler) Start(parent context.Context) {
 	if s == nil || s.store == nil {
 		return
@@ -291,7 +286,7 @@ func (s *PluginScheduler) Start(parent context.Context) {
 	}()
 }
 
-// Close 优雅停止后台定时调度 goroutine 并等待退出。
+// Close 停止后台定时调度并等待退出。
 func (s *PluginScheduler) Close() error {
 	if s == nil {
 		return nil

@@ -1,8 +1,5 @@
 package web
 
-// SystemHandler 系统版本与在线更新域 handler（P8-004）。
-// 全部接口挂载于已鉴权路由组 /api/v1/system。
-
 import (
 	"bytes"
 	"encoding/json"
@@ -21,7 +18,7 @@ import (
 	"plumebot/pkg/version"
 )
 
-// SystemHandler 系统更新域 handler 集。
+// SystemHandler 处理系统版本查询、在线更新与重启请求。
 type SystemHandler struct {
 	svc domain.UpdateService
 }
@@ -30,7 +27,7 @@ func newSystemHandler(svc domain.UpdateService) *SystemHandler {
 	return &SystemHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载系统版本与更新路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册系统版本与更新路由。
 func (h *SystemHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/system/version", h.version)
 	g.GET("/system/releases", h.releases)

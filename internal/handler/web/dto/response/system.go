@@ -1,6 +1,5 @@
 package response
 
-// SystemVersion 当前系统版本与更新能力响应（GET /api/v1/system/version）。
 type SystemVersion struct {
 	Version       string `json:"version"`
 	Commit        string `json:"commit"`
@@ -12,7 +11,6 @@ type SystemVersion struct {
 	DisableReason string `json:"disable_reason,omitempty"`
 }
 
-// ReleaseItem 单个可升级版本摘要。
 type ReleaseItem struct {
 	Tag         string `json:"tag"`
 	Name        string `json:"name"`
@@ -23,7 +21,6 @@ type ReleaseItem struct {
 	AssetSize   int64  `json:"asset_size"`
 }
 
-// ReleaseList 检查更新的版本列表响应（GET /api/v1/system/releases）。
 type ReleaseList struct {
 	CurrentVersion string        `json:"current_version"`
 	LatestVersion  string        `json:"latest_version"`
@@ -33,7 +30,6 @@ type ReleaseList struct {
 	Items          []ReleaseItem `json:"items"`
 }
 
-// UpdateStatus 异步更新任务状态快照（POST /api/v1/system/update 与 GET /api/v1/system/update/status）。
 type UpdateStatus struct {
 	Stage           string `json:"stage"`
 	TargetTag       string `json:"target_tag"`
@@ -46,7 +42,6 @@ type UpdateStatus struct {
 	UpdatedAt       string `json:"updated_at,omitempty"`
 }
 
-// SystemRestart 优雅重启触发响应（POST /api/v1/system/restart）。
 type SystemRestart struct {
 	Restarting bool   `json:"restarting"`
 	Message    string `json:"message"`

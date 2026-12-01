@@ -19,8 +19,7 @@ import (
 	"plumebot/pkg/version"
 )
 
-// handleCLI 处理 --version / --check-config / --bind-platform / --lookup-qqbot-id 等瞬时 CLI 标志。
-// 未传任何参数时返回 handled=false，继续执行正常机器人启动流程。
+// handleCLI 处理瞬时命令行标志，未传参数时返回 handled=false。
 func handleCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int) {
 	return handleCLIWithPaths(args, stdout, stderr, "config.yaml", "data")
 }
@@ -126,14 +125,11 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 	return false, 0
 }
 
-// checkConfigReadOnly 以纯只读方式委托 config.CheckFile 校验指定配置文件。
 func checkConfigReadOnly(path string) error {
 	return config.CheckFile(path)
 }
 
-// runBindPlatformCLI 优先从主库读取当前活跃 Agent（agents WHERE is_active = 1）；
-// 若尚无 DB 记录（全新库或未迁库），回退读取配置文件中的 agent.name（文件不存在或为空时兜底 DefaultAgentName），
-// 执行平台绑定切换并输出提示。
+// runBindPlatformCLI 切换当前活跃 Agent 绑定的 IM 平台。
 func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Writer) error {
 	target := strings.TrimSpace(targetPlatform)
 	if !isSupportedPlatform(target) {
@@ -183,8 +179,7 @@ func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Wr
 	return nil
 }
 
-// readBindConfigContext 只读提取 configPath 中的 agent.name 与 bot.platform；
-// 文件不存在或 agent.name 为空时均兜底 config.DefaultAgentName，绝不在 CLI 运维命令中创建默认配置文件。
+// readBindConfigContext 只读提取配置文件中的 agent.name 与 bot.platform。
 func readBindConfigContext(configPath string) (agentName string, botPlatform string, err error) {
 	info, err := os.Stat(configPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -216,8 +211,7 @@ func readBindConfigContext(configPath string) (agentName string, botPlatform str
 	return name, strings.TrimSpace(partial.Bot.Platform), nil
 }
 
-// runLookupQQBotIDCLI 以纯只读方式打开 dataDir/qqbot_idmap.db 并双向查询 800 号段短号或原始 openid。
-// 当映射库尚不存在时输出提示并正常退出（exit 0），绝不创建目录或数据库文件。
+// runLookupQQBotIDCLI 只读查询 QQBot 短号与原始 openid 的映射记录。
 func runLookupQQBotIDCLI(dataDir, query string, stdout io.Writer) error {
 	query = strings.TrimSpace(query)
 	idmap, err := qqbot.OpenIDMapReadOnly(dataDir)

@@ -6,11 +6,6 @@
 </template>
 
 <script setup>
-// 圣环机关：实时渲染 Blender 导出的 /static/3d/halo.glb（three.js 按需懒加载）。
-// variant:
-//   crest —— 完整机关（外环/断弧/双陀螺仪/棱晶核/羽冠），登录卡冠冕
-//   halo  —— 仅外环与断弧，叠在主视觉天使头顶，让画里的光环“活”过来
-//   mini  —— 顶栏小号，30fps
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { burst, useCelestial } from '../composables/useCelestial.js'
 
@@ -309,7 +304,6 @@ function onTap(e) {
 
 function onVis() { document.hidden ? stop() : start() }
 
-// 登录时的“升天”：机关急速旋转、放大、光核爆亮
 function ascend() {
   ascending.value = true
   boost = 14

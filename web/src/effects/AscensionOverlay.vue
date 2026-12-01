@@ -16,7 +16,6 @@
 </template>
 
 <script setup>
-// 升天转场：光柱自天而降 → 三重圣环冲击波 → 白光爆闪（此刻切换到管理台）→ 光散。
 import { ref } from 'vue'
 import { burst, useCelestial } from '../composables/useCelestial.js'
 

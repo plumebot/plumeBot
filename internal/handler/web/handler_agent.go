@@ -1,7 +1,5 @@
 package web
 
-// AgentHandler 管理多智能体 CRUD 与激活切换路由（P10-002）。
-
 import (
 	"net/http"
 	"strings"
@@ -14,7 +12,7 @@ import (
 	"plumebot/internal/handler/web/dto/response"
 )
 
-// AgentHandler 多智能体管理 handler 集。
+// AgentHandler 处理智能体配置与激活切换请求。
 type AgentHandler struct {
 	svc domain.Admin
 }
@@ -23,7 +21,7 @@ func newAgentHandler(svc domain.Admin) *AgentHandler {
 	return &AgentHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载智能体管理路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册智能体管理路由。
 func (h *AgentHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/agents", h.list)
 	g.GET("/agents/:name", h.get)

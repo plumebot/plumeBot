@@ -11,24 +11,21 @@ import (
 
 const maxSpeakerPrefixRunes = 80
 
-// errEmptyReply 是出站空回复守卫的内部短路哨兵，由 respond 识别为 OutcomeEmptyReply。
 var errEmptyReply = errors.New("outbound: empty reply")
 
-// ReplyDraft 承载 Agent 生成回复的出站加工上下文。
-// 中间件链按序对 Text 清洗并构造 Reply，最终由末端发送处理器投递。
+// ReplyDraft 保存 Agent 回复在出站中间件链中的加工状态。
 type ReplyDraft struct {
-	Trigger entity.Message // 触发本次回复的入站消息（只读参考）
-	Text    string         // 待加工的模型回复文本（中间件原地清洗）
-	Reply   entity.Reply   // 组装后的结构化发送载荷
+	Trigger entity.Message
+	Text    string
+	Reply   entity.Reply
 }
 
-// OutboundHandler 是出站管线的处理函数签名。
+// OutboundHandler 定义出站回复处理函数签名。
 type OutboundHandler func(ctx context.Context, draft *ReplyDraft) error
 
-// OutboundMiddleware 是出站管线的闭包中间件（与入站 Middleware 同构）。
+// OutboundMiddleware 定义出站回复中间件。
 type OutboundMiddleware func(next OutboundHandler) OutboundHandler
 
-// chainOutbound 按给定顺序组合出站中间件：第一个中间件最先执行。
 func chainOutbound(mws []OutboundMiddleware, final OutboundHandler) OutboundHandler {
 	h := final
 	for i := len(mws) - 1; i >= 0; i-- {
@@ -37,7 +34,6 @@ func chainOutbound(mws []OutboundMiddleware, final OutboundHandler) OutboundHand
 	return h
 }
 
-// stripSpeakerPrefixMiddleware 剥除模型模仿上下文可能带出的 "[...]:" 复读前缀。
 func stripSpeakerPrefixMiddleware(botID, botName string) OutboundMiddleware {
 	return func(next OutboundHandler) OutboundHandler {
 		return func(ctx context.Context, draft *ReplyDraft) error {
@@ -47,7 +43,6 @@ func stripSpeakerPrefixMiddleware(botID, botName string) OutboundMiddleware {
 	}
 }
 
-// emptyReplyMiddleware 在发送前拦截纯空白回复，短路返回 errEmptyReply。
 func emptyReplyMiddleware(next OutboundHandler) OutboundHandler {
 	return func(ctx context.Context, draft *ReplyDraft) error {
 		if strings.TrimSpace(draft.Text) == "" {
@@ -57,7 +52,6 @@ func emptyReplyMiddleware(next OutboundHandler) OutboundHandler {
 	}
 }
 
-// buildAgentReplyMiddleware 将清洗后的 Text 组装为待发送的结构化 entity.Reply。
 func buildAgentReplyMiddleware(next OutboundHandler) OutboundHandler {
 	return func(ctx context.Context, draft *ReplyDraft) error {
 		if len(draft.Reply.Segments) == 0 {
@@ -67,7 +61,6 @@ func buildAgentReplyMiddleware(next OutboundHandler) OutboundHandler {
 	}
 }
 
-// sendOutbound 是出站管线末端处理器：取 ctx 内 Sender 发送构造完成的 Reply。
 func sendOutbound(ctx context.Context, draft *ReplyDraft) error {
 	sender, ok := domain.SenderFrom(ctx)
 	if !ok {
@@ -76,11 +69,8 @@ func sendOutbound(ctx context.Context, draft *ReplyDraft) error {
 	return sender.Send(ctx, draft.Reply)
 }
 
-// agentReply 构造 Agent 文本回复载荷（B-003 entity.Reply）。
-// 群聊统一 @ 触发者（mention 与 auto 一致，P6 联调修复「auto 回复对象不明确」）但**不引用
-// 触发消息**——`[CQ:reply]` 引用预览会带出触发消息原文（含剥除前的 @bot），QQ 客户端把 @自己
-// 渲染为 bot 的 QQ 号，出现「人名后跟两个 bot 的 QQ」；私聊对方唯一，纯文本不 @ 不引用。
 func agentReply(msg entity.Message, reply string) entity.Reply {
+	// 群聊仅 @ 触发者而不引用原消息，避免客户端预览重复显示 bot 账号
 	if msg.MessageType == "group" {
 		return entity.Reply{
 			At:       "sender",
@@ -92,9 +82,6 @@ func agentReply(msg entity.Message, reply string) entity.Reply {
 	}
 }
 
-// stripSpeakerPrefix 循环剥除字符串开头连续出现的说话人前缀（如 "[10001(小明)]: "）。
-// 仅识别 QQ 号（5~12 位数字）或已知身份（botID/botName/触发者），避免误伤 "[方案一]: ..." 等普通列表文本；
-// 未命中前缀时保留原始前导空白，避免破坏普通缩进文本。
 func stripSpeakerPrefix(s string, known ...string) string {
 	for {
 		trimmed := strings.TrimLeft(s, " \t")
@@ -107,16 +94,13 @@ func stripSpeakerPrefix(s string, known ...string) string {
 	return s
 }
 
-// matchSpeakerPrefixLen 在首行且不超过 maxSpeakerPrefixRunes 的范围内匹配 "[...]:" 说话人前缀，
-// 命中时连同冒号后紧跟的水平空白一并返回字节长度，否则返回 0。
 func matchSpeakerPrefixLen(s string, known []string) int {
 	if len(s) < 3 || s[0] != '[' {
 		return 0
 	}
 	line := firstLinePrefix(s, maxSpeakerPrefixRunes)
 
-	// 形态 1：复合头 "[uid(name)]:"——仅当 uid 为 QQ 号或已知身份时，才匹配后续 ")]:"
-	//（支持 name 内部含方括号、未闭合 "(" 或 ")]" 颜文字）。
+	// 复合前缀 "[uid(name)]:"，仅当 uid 为 QQ 号或已知身份时匹配
 	if relOpen := strings.IndexByte(line[1:], '('); relOpen >= 0 {
 		openParen := 1 + relOpen
 		uid := line[1:openParen]
@@ -132,7 +116,7 @@ func matchSpeakerPrefixLen(s string, known []string) int {
 		}
 	}
 
-	// 形态 2：简单头 "[speaker]:"——仅匹配无嵌套单层方括号，且 speaker 必须为 QQ 号或已知身份。
+	// 单层前缀 "[speaker]:"，不匹配嵌套方括号
 	for i := 1; i < len(line); i++ {
 		if line[i] == '[' {
 			return 0

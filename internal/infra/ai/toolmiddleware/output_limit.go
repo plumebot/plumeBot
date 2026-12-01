@@ -57,7 +57,7 @@ func (b *toolOutputBudget) reserve(requested int) (reserved int, proceed bool) {
 		b.remaining -= requested
 		return requested, true
 	}
-	// Keep enough of the remaining budget to tell the model why the call was skipped.
+	// 预留最小预算以返回预算耗尽提示。
 	messageChars := utf8.RuneCountInString(budgetMessage)
 	if b.remaining >= messageChars {
 		b.remaining -= messageChars
@@ -247,7 +247,7 @@ func clampToolOutput(text string, limit int) (string, bool) {
 		return text, false
 	}
 	if json.Valid([]byte(text)) {
-		// Truncated JSON stays valid and carries an explicit truncation flag.
+		// 保持截断后的 JSON 合法并显式标记 truncated。
 		return jsonTruncationEnvelope(string(runes), limit), true
 	}
 	return truncatePlainText(string(runes), limit), true
@@ -356,8 +356,7 @@ func limitToolResult(result *schema.ToolResult, limit int) (int, bool) {
 				}
 			}
 		} else if serialized, err := json.Marshal(part); err == nil {
-			// Non-text payloads (including base64 data and metadata) are indivisible;
-			// count their serialized size and replace the whole result if it exceeds the cap.
+			// 非文本负载不可拆分，按序列化长度计入预算。
 			used += len(serialized)
 		}
 		if used > limit {

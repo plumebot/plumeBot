@@ -1,10 +1,3 @@
-/* ════════════════════════════════════════════════════════════════════════
-   PlumeBot · Seraph Orrery 设计系统
-   ─ 主题：天使白 × 鎏金 × 天体机关。昼夜四相（dawn/day/dusk/night）随本地时间流转。
-   ─ 三维资产来自 Blender（tools/blender/seraph_assets.py）：halo.glb / 序列帧 / 静帧。
-   ─ 性能约定：卡片不用 backdrop-filter；装饰动画只动 transform/opacity；
-     重型特效由 <html data-fx="full|soft|off"> 分级，静谧模式下循环动画只播一轮。
-   ════════════════════════════════════════════════════════════════════════ */
 @property --ang { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 
 :root {
@@ -30,7 +23,7 @@
 html[data-phase="dawn"] { --tint: rgba(255,196,186,.16); --gold: #e6a85a; }
 html[data-phase="dusk"] { --tint: rgba(255,170,110,.16); --gold: #e59a4a; --pri: #7d6ff0; }
 
-/* ── 夜幕（暗色主题）── */
+/* 暗色主题 */
 html[data-theme="dark"] {
   --ink: #eceaff; --ink-2: #b7bbe0; --mute: #7d84ad; --line: rgba(255,255,255,.08); --line-2: rgba(255,255,255,.14);
   --bg: #0a0d1f; --card: rgba(17,21,46,.84); --card-2: rgba(22,27,58,.9); --soft: rgba(255,255,255,.04); --input: rgba(8,11,28,.72);
@@ -76,14 +69,14 @@ kbd { font: 600 10.5px/1 Consolas, monospace; padding: 3px 6px; border-radius: 6
 .ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
        stroke-linecap: round; stroke-linejoin: round; }
 
-/* ── Blender 圣环序列帧（8×4 = 32 帧） ── */
+/* 圣环序列帧 */
 .halo-sprite { display: inline-block; background: url(/static/3d/halo-sprite.webp) 0 0 / 800% 400% no-repeat;
   animation: hs-x .45s steps(8) infinite, hs-y 1.8s steps(4) infinite; }
 .halo-sprite.is-still { animation: none; background-position: 0 0; }
 @keyframes hs-x { to { background-position-x: calc(800% / 7); } }
 @keyframes hs-y { to { background-position-y: calc(400% / 3); } }
 
-/* ════════ 卡片：鎏金圣匣 ════════ */
+/* 卡片 */
 .card { position: relative; background: var(--card); border: 1px solid rgba(255,255,255,.9);
         border-radius: var(--r-lg); padding: 24px 26px; margin-bottom: 20px; box-shadow: var(--sh-1);
         outline: 1px solid rgba(214,220,240,.55); outline-offset: -1px;
@@ -131,7 +124,7 @@ label { display: block; font-size: 12px; font-weight: 550; color: var(--ink-2); 
 div:focus-within > label { color: var(--gold-3); }
 html[data-theme="dark"] div:focus-within > label { color: var(--gold); }
 
-/* ── 表单控件 ── */
+/* 表单控件 */
 input, textarea, select { width: 100%; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: var(--r-sm);
   font: inherit; font-size: 13px; color: var(--ink); background-color: var(--input);
   transition: border-color .2s, box-shadow .3s var(--ease), background-color .3s, transform .2s; }
@@ -152,7 +145,7 @@ html[data-theme="dark"] option { background: #141833; color: var(--ink); }
 .cfg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 14px; }
 .row > *, .cfg-grid > *, .auth-stage > * { min-width: 0; }
 
-/* ── 按钮：主=羽光渐变+流光；.gray=描边幽灵；.danger=柔玫瑰 ── */
+/* 按钮 */
 button { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; isolation: isolate;
   background: linear-gradient(135deg, #7d8bf6 0%, var(--pri) 45%, var(--pri-2) 100%); color: #fff;
   border: 0; border-radius: 999px; padding: 9px 18px; font: inherit; font-size: 13px; font-weight: 600;
@@ -180,7 +173,7 @@ td button { padding: 5px 12px; font-size: 12px; margin: 2px 6px 2px 0; }
 button.gray .ripple i { background: radial-gradient(circle, rgba(227,181,82,.45), transparent 70%); }
 @keyframes ripple { to { transform: translate(-50%, -50%) scale(1); opacity: 0; } }
 
-/* ── 表格 ── */
+/* 表格 */
 .tbl-wrap { overflow-x: auto; margin-top: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card-2); }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
@@ -198,7 +191,7 @@ tbody tr:last-child td { border-bottom: 0; }
 html[data-theme="light"] .tbl-wrap:has(tbody:empty)::after { background-blend-mode: normal; filter: saturate(1.1); }
 table:has(tbody:empty) thead { display: none; }
 
-/* ── 提示 / 浮层 ── */
+/* 提示与浮层 */
 .msg { font-size: 13px; padding: 10px 14px 10px 38px; border-radius: 12px; margin: 10px 0; display: none; position: relative; line-height: 1.5; }
 .msg::before { position: absolute; left: 12px; top: 10px; width: 18px; height: 18px; border-radius: 50%;
                display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: #fff; }
@@ -234,12 +227,12 @@ html[data-theme="light"] #app-msg { background-color: rgba(255,255,255,.97); }
 .scroll-rail i { display: block; height: 100%; transform-origin: left; transform: scaleX(0);
   background: linear-gradient(90deg, var(--gold-2), var(--gold), var(--pri-2)); box-shadow: 0 0 10px var(--gold); transition: transform .12s linear; }
 
-/* ════════ 逐字浮现 ════════ */
+/* 逐字浮现 */
 .split { display: inline-block; }
 .split .ch { display: inline-block; animation: ch-rise .75s var(--ease) backwards; animation-delay: calc(var(--i) * 42ms); }
 @keyframes ch-rise { from { opacity: 0; transform: translateY(.55em) rotateX(75deg); filter: blur(6px); } }
 
-/* ════════ 登录 / 注册：炽天使全景舞台 ════════ */
+/* 登录与注册 */
 #auth-view { position: relative; min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; padding: 0 4vw; perspective: 1400px; }
 #auth-bg { position: fixed; inset: 0; z-index: -2; overflow: hidden; background: #efeaf3; }
 html[data-theme="dark"] #auth-bg { background: #0a0d1f; }
@@ -363,7 +356,7 @@ html[data-theme="dark"] .card-feather { opacity: .32; filter: drop-shadow(0 0 12
 .swap-leave-to { opacity: 0; transform: translateX(-16px); filter: blur(4px); }
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } }
 
-/* ── 圣环机关容器（three.js） ── */
+/* 圣环机关容器 */
 .orrery { position: relative; display: block; -webkit-tap-highlight-color: transparent; }
 .orrery canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity 1s var(--ease); }
 .orrery.ready canvas { opacity: 1; }
@@ -372,7 +365,7 @@ html[data-theme="dark"] .card-feather { opacity: .32; filter: drop-shadow(0 0 12
 .orrery.v-halo .orrery-fallback { display: none; }
 .orrery.ascending { z-index: 210; }
 
-/* ════════ 升天转场 ════════ */
+/* 升天转场 */
 .ascension { position: fixed; inset: 0; z-index: 200; pointer-events: none; overflow: hidden; }
 .asc-veil { position: absolute; inset: 0; opacity: 0; transition: opacity .7s var(--ease);
   background: radial-gradient(circle at var(--ox) var(--oy), rgba(255,248,230,.75), rgba(255,240,210,.35) 35%, rgba(255,240,210,0) 70%); }
@@ -408,7 +401,7 @@ html[data-theme="dark"] .ascension.fade .asc-flash { animation-duration: 1.2s; }
 .ascension.peak .asc-words { opacity: 1; transition: opacity .3s, letter-spacing .8s; }
 .ascension.fade .asc-words { opacity: 0; transform: translateY(-80%); transition: opacity .7s, transform .9s var(--ease); }
 
-/* ════════ 管理台：侧栏 + 主区 ════════ */
+/* 管理台布局 */
 #app-bar { position: fixed; top: 0; bottom: 0; left: 0; width: var(--side-w); z-index: 40; display: flex; flex-direction: column;
            background: rgba(255,255,255,.9); border-right: 1px solid var(--line); padding: 18px 14px 14px;
            transition: transform .4s var(--ease), background-color .8s; overflow: hidden; animation: bar-in .8s var(--ease) backwards; }
@@ -548,7 +541,7 @@ html[data-theme="dark"] .hint { background: linear-gradient(90deg, rgba(240,196,
 .foot-orn.r { background: linear-gradient(90deg, rgba(227,181,82,.6), transparent); }
 .foot-k { margin: 0; padding: 4px 10px; font-size: 11px; gap: 4px; letter-spacing: 1px; font-family: system-ui, sans-serif; }
 
-/* ── 日志浏览 ── */
+/* 日志浏览 */
 .lv-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 6px; }
 .lv-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 14px; border-radius: 999px; border: 1px solid var(--line-2);
            background: var(--input); color: var(--mute); font-size: 12px; font-weight: 600; cursor: pointer; user-select: none;
@@ -608,7 +601,7 @@ html[data-theme="dark"] .hint { background: linear-gradient(90deg, rgba(240,196,
 #log-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
 #log-pager button { margin: 0; }
 
-/* ── 对话历史：聊天气泡 ── */
+/* 对话历史 */
 .chat { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; max-height: 62vh; overflow-y: auto;
         padding: 18px 16px; border-radius: var(--r-md); background: linear-gradient(180deg, #fbfcff, #f4f6fd); border: 1px solid var(--line);
         scrollbar-width: thin; scrollbar-color: #d6dbee transparent; }
@@ -638,7 +631,7 @@ html[data-theme="dark"] .chat { background: linear-gradient(180deg, rgba(255,255
 .hist-empty::before { content: ""; display: block; width: 34px; height: 34px; margin: 0 auto 8px; opacity: .5;
   background: var(--gold); -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; animation: feather-bob 4s ease-in-out infinite; }
 
-/* ── 更早的对话纪要 ── */
+/* 对话纪要 */
 .sum-wrap { margin-top: 16px; border: 1px dashed rgba(227,181,82,.5); border-radius: var(--r-md); padding: 12px 14px; background: linear-gradient(180deg, var(--gold-soft), transparent); }
 .sum-head { font-size: 12px; color: var(--gold-ink); display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .sum-head::before { content: ""; width: 14px; height: 14px; background: var(--gold); -webkit-mask: var(--feather) center / contain no-repeat; mask: var(--feather) center / contain no-repeat; }
@@ -652,14 +645,14 @@ html[data-theme="dark"] .chat { background: linear-gradient(180deg, rgba(255,255
 .chipk { font-size: 11px; color: var(--pri-ink); background: var(--pri-soft); border-radius: 999px; padding: 1px 9px; }
 .chipd { font-size: 11px; color: var(--gold-ink); background: var(--gold-soft); border-radius: 999px; padding: 1px 9px; }
 
-/* ── 运行态 ── */
+/* 运行态 */
 #state-summary { font-size: 13px; margin-top: 14px; color: var(--ink-2); line-height: 1.8; }
 #state-view { position: relative; background: #141834; color: #cfd6ff; padding: 16px 18px; border-radius: var(--r-md); margin-top: 12px; font-size: 12px;
               font-family: Consolas, monospace; overflow-x: auto; line-height: 1.6; border: 1px solid rgba(240,196,99,.18);
               box-shadow: inset 0 0 40px rgba(108,123,242,.12); animation: rise .4s var(--ease); }
 #state-view:empty { display: none; }
 
-/* ── 系统更新 ── */
+/* 系统更新 */
 .sys-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 8px; perspective: 900px; }
 .sys-box { position: relative; background: var(--soft); border: 1px solid var(--line); border-radius: var(--r-md); padding: 12px 14px; min-width: 0;
   transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform .45s var(--ease), box-shadow .3s; }
@@ -675,7 +668,7 @@ html[data-theme="dark"] .chat { background: linear-gradient(180deg, rgba(255,255
 .rel-notes { margin-top: 10px; padding: 12px 14px; border-radius: var(--r-sm); background: var(--card-2); border: 1px solid var(--line);
              font-size: 12.5px; line-height: 1.65; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; max-height: 200px; overflow-y: auto; }
 
-/* ════════ 神谕 · 命令面板 ════════ */
+/* 命令面板 */
 .oracle-scrim { position: fixed; inset: 0; z-index: 120; display: flex; justify-content: center; align-items: flex-start; padding-top: 14vh;
   background: radial-gradient(circle at 50% 30%, rgba(255,240,205,.35), rgba(30,34,70,.35)); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 html[data-theme="dark"] .oracle-scrim { background: radial-gradient(circle at 50% 30%, rgba(240,196,99,.12), rgba(3,5,15,.6)); }
@@ -706,7 +699,7 @@ html[data-theme="light"] .oracle { background: rgba(255,255,255,.97); }
 .oracle-enter-from .oracle { transform: translateY(-16px) scale(.94); filter: blur(6px); }
 .oracle-leave-to .oracle { transform: scale(.97); opacity: 0; }
 
-/* ════════ 光标圣辉 ════════ */
+/* 光标特效 */
 .aura-trail { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 9997; pointer-events: none; }
 .aura { position: fixed; left: 0; top: 0; z-index: 9998; pointer-events: none; will-change: transform; }
 .aura i { position: absolute; left: -16px; top: -16px; width: 32px; height: 32px; border-radius: 50%;
@@ -720,13 +713,13 @@ html[data-theme="light"] .oracle { background: rgba(255,255,255,.97); }
 .aura.text i { width: 3px; height: 26px; left: -1.5px; top: -13px; border-radius: 2px; background: rgba(227,181,82,.6); }
 .aura.text i::before, .aura.text i::after, .aura.text b { opacity: 0; }
 
-/* ── 滚动条 ── */
+/* 滚动条 */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #d6dbee; border-radius: 10px; border: 3px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background-color: var(--gold); }
 html[data-theme="dark"] ::-webkit-scrollbar-thumb { background-color: rgba(240,196,99,.25); }
 
-/* ── 多智能体、模型池与全局重启提示横幅（P10-003） ── */
+/* 智能体、模型池与重启横幅 */
 .restart-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px;
   padding: 14px 18px; margin-bottom: 18px; border-radius: var(--r-md);
   background: linear-gradient(95deg, var(--gold-soft), var(--card)); border: 1px solid rgba(227,181,82,.45);
@@ -835,7 +828,7 @@ html[data-theme="dark"] .inline-link:hover { color: var(--gold); }
   font-size: 12.5px; color: var(--ink-2); user-select: none; }
 .cell-break { max-width: 240px; word-break: break-all; }
 
-/* ── 响应式 ── */
+/* 响应式 */
 @media (max-width: 1100px) { .cfg-grid { grid-template-columns: repeat(3, 1fr); } .tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .tb-orrery { display: none; } .topbar { padding-right: 30px; } }
 @media (max-width: 860px) {
   #auth-view { padding: 0 16px; }
@@ -880,7 +873,7 @@ html[data-theme="dark"] .inline-link:hover { color: var(--gold); }
 }
 @media (max-width: 480px) { .row, .cfg-grid, .sys-grid { grid-template-columns: 1fr; } }
 
-/* ── 特效分级 ── */
+/* 特效分级 */
 html[data-fx="off"] *, html[data-fx="off"] *::before, html[data-fx="off"] *::after { animation-iteration-count: 1 !important; }
 html[data-fx="off"] .halo-sprite { animation: none !important; }
 html[data-fx="soft"] .hero-rune-ring, html[data-fx="off"] .hero-rune-ring { display: none; }

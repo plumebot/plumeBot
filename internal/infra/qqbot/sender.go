@@ -14,30 +14,25 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/base64util"
 	"plumebot/pkg/logger"
 )
 
 const (
-	// maxAtSegments 与 onebot 对齐，限制单条回复最多包含 30 个 @ 段。
-	maxAtSegments = 30
-	// maxUploadImageBytes 限制单次上传至 QQ 官方富媒体接口的图片原始字节大小（10 MiB）。
-	maxUploadImageBytes = 10 << 20
+	maxAtSegments       = 30
+	maxUploadImageBytes = 10 << 20 // 10 MiB
 
 	msgTypeText  = 0
 	msgTypeMedia = 7
 )
 
-// outboundURLRe 仅匹配 http/https URL（大小写不敏感，排除尖括号，避免误伤 <@openid> 协议提及标签）。
-var outboundURLRe = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
-
-// outboundMentionTagRe 匹配 <@openid> 协议提及标签，脱敏外链时原样保留。
-var outboundMentionTagRe = regexp.MustCompile(`<@[^>]*>`)
-
-// bareDomainRe 匹配常见裸域名及可选路径（TLD 要求纯字母，避免误伤 3.14 / v1.2 等版本号）。
-var bareDomainRe = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?`)
+var (
+	outboundURLRe        = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
+	outboundMentionTagRe = regexp.MustCompile(`<@[^>]*>`)
+	// 要求纯字母 TLD，避免误伤版本号。
+	bareDomainRe = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{2,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?`)
+)
 
 type sendTarget struct {
 	isGroup      bool
@@ -77,7 +72,6 @@ type sendMessageRequest struct {
 	MsgSeq  int           `json:"msg_seq,omitempty"`
 }
 
-// qqBotSender 是事件级被动回复发送器（每个入站消息闭包持有独立 msg_id 与原子递增 msg_seq）。
 type qqBotSender struct {
 	api        *OpenAPIClient
 	idmap      *IDMap
@@ -86,8 +80,6 @@ type qqBotSender struct {
 	msgID      string
 	msgSeq     atomic.Int32
 }
-
-var _ domain.Sender = (*qqBotSender)(nil)
 
 func newEventSender(api *OpenAPIClient, idmap *IDMap, httpClient *http.Client, conv convertedMessage) *qqBotSender {
 	isGroup := conv.Message.MessageType == "group" && conv.GroupOpenID != ""
@@ -110,7 +102,7 @@ func newEventSender(api *OpenAPIClient, idmap *IDMap, httpClient *http.Client, c
 	}
 }
 
-// Send 仅在发送瞬间拼装 <@openid>、msg_id+msg_seq 及两步法富媒体上传并投递到腾讯 OpenAPI v2。
+// Send 组装被动回复并经 OpenAPI v2 投递。
 func (s *qqBotSender) Send(ctx context.Context, r entity.Reply) error {
 	if s == nil || s.api == nil {
 		return errors.New("qqbot sender: 客户端未初始化")
@@ -121,16 +113,12 @@ func (s *qqBotSender) Send(ctx context.Context, r entity.Reply) error {
 	return sendQQBotReply(ctx, s.api, s.idmap, s.httpClient, s.target, r, s.msgID, &s.msgSeq)
 }
 
-// qqSessionSender 是主动会话发送器（用于 PluginScheduler 定时计划到期回调，无 msg_id）。
-// 发送前强校验目标 ID 必须能在 qqbot_idmap.db 中反查到对应的 qqbot openid，拦截非 qqbot 残留目标。
 type qqSessionSender struct {
 	api        *OpenAPIClient
 	idmap      *IDMap
 	httpClient *http.Client
 	session    entity.Session
 }
-
-var _ domain.Sender = (*qqSessionSender)(nil)
 
 func (s *qqSessionSender) Send(ctx context.Context, r entity.Reply) error {
 	if s == nil || s.api == nil || s.idmap == nil {
@@ -506,7 +494,7 @@ func isURLBlockedAPIError(err *APIError) bool {
 	return false
 }
 
-// sanitizeBlockedURLs 仅脱敏普通文本中的 http/https 外链与裸域名点号（替换为全角点 ．），原样保留 <@openid> 标签。
+// sanitizeBlockedURLs 替换外链与裸域名中的点号，保留 <@openid> 提及标签。
 func sanitizeBlockedURLs(text string) string {
 	locs := outboundMentionTagRe.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {

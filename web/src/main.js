@@ -9,7 +9,6 @@ import { installInteractions } from './effects/interactions.js'
 createApp(App).mount('#app')
 installInteractions()
 
-// 启动幕：圣环描金完成后淡出
 const splash = document.getElementById('splash')
 if (splash) {
   const born = Number(splash.dataset.born || 0)

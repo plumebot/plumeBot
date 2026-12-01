@@ -7,7 +7,7 @@ export default defineConfig({
     outDir: 'dist',
     assetsDir: 'assets',
     emptyOutDir: true,
-    // three.js 只在圣环机关出现时按需加载（独立 chunk），不影响首屏
+    // three.js 独立拆包按需加载
     chunkSizeWarningLimit: 800,
   },
   server: {

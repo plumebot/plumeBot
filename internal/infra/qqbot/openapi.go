@@ -16,16 +16,14 @@ import (
 )
 
 const (
-	// ProdOpenAPIBaseURL 是腾讯 QQ 官方机器人正式环境 REST v2 基础地址。
-	ProdOpenAPIBaseURL = "https://api.sgroup.qq.com"
-	// SandboxOpenAPIBaseURL 是腾讯 QQ 官方机器人沙箱环境 REST v2 基础地址。
+	ProdOpenAPIBaseURL    = "https://api.sgroup.qq.com"
 	SandboxOpenAPIBaseURL = "https://sandbox.api.sgroup.qq.com"
 
 	defaultOpenAPITimeout = 15 * time.Second
 	maxOpenAPIRespBytes   = 4 << 20 // 4 MiB
 )
 
-// APIError 表示腾讯 QQ 开放平台 OpenAPI v2 返回的结构化业务或 HTTP 错误。
+// APIError 表示 QQ 开放平台 OpenAPI v2 返回的错误。
 type APIError struct {
 	StatusCode int
 	Code       int
@@ -48,14 +46,14 @@ func (e *APIError) Error() string {
 	return "qqbot openapi: " + strings.Join(parts, " ")
 }
 
-// OpenAPIOptions 配置 OpenAPIClient 的运行环境与可选测试桩。
+// OpenAPIOptions 配置 OpenAPIClient 的运行环境与测试覆盖项。
 type OpenAPIOptions struct {
 	Sandbox    bool
-	BaseURL    string // 非空时覆盖正式/沙箱地址（供本地 httptest 使用）
+	BaseURL    string
 	HTTPClient *http.Client
 }
 
-// OpenAPIClient 封装腾讯 QQ 官方机器人 OpenAPI v2 轻量 HTTP 客户端（统一鉴权头 + 401 自动失效重刷重试）。
+// OpenAPIClient 封装 QQ 开放平台 REST v2 请求与 401 自动刷新重试。
 type OpenAPIClient struct {
 	appID       string
 	baseURL     string
@@ -63,7 +61,6 @@ type OpenAPIClient struct {
 	httpClient  *http.Client
 }
 
-// NewOpenAPIClient 构造 OpenAPI v2 客户端。
 func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOptions) (*OpenAPIClient, error) {
 	appID = strings.TrimSpace(appID)
 	if appID == "" && tokenSource != nil {
@@ -104,27 +101,22 @@ func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOpt
 	}, nil
 }
 
-// BaseURL 返回当前客户端生效的基础地址（正式或沙箱）。
 func (c *OpenAPIClient) BaseURL() string {
 	return c.baseURL
 }
 
-// Get 发送 GET 请求并反序列化响应 JSON。
 func (c *OpenAPIClient) Get(ctx context.Context, path string, respOut any) error {
 	return c.Do(ctx, http.MethodGet, path, nil, respOut)
 }
 
-// Post 发送 POST 请求并反序列化响应 JSON。
 func (c *OpenAPIClient) Post(ctx context.Context, path string, reqBody, respOut any) error {
 	return c.Do(ctx, http.MethodPost, path, reqBody, respOut)
 }
 
-// Patch 发送 PATCH 请求并反序列化响应 JSON。
 func (c *OpenAPIClient) Patch(ctx context.Context, path string, reqBody, respOut any) error {
 	return c.Do(ctx, http.MethodPatch, path, reqBody, respOut)
 }
 
-// Delete 发送 DELETE 请求并反序列化响应 JSON。
 func (c *OpenAPIClient) Delete(ctx context.Context, path string, reqBody, respOut any) error {
 	return c.Do(ctx, http.MethodDelete, path, reqBody, respOut)
 }
@@ -133,7 +125,7 @@ type gatewayResponse struct {
 	URL string `json:"url"`
 }
 
-// GatewayURL 调用 GET /gateway 获取官方下发的 WebSocket 接入点地址。
+// GatewayURL 获取官方下发的 WebSocket 接入点地址。
 func (c *OpenAPIClient) GatewayURL(ctx context.Context) (string, error) {
 	var out gatewayResponse
 	if err := c.Get(ctx, "/gateway", &out); err != nil {
@@ -154,7 +146,7 @@ type apiErrorEnvelope struct {
 	TraceID string `json:"trace_id"`
 }
 
-// Do 执行一次 OpenAPI v2 请求；若服务端返回 HTTP 401，自动调用 TokenSource.Invalidate 并重刷凭证重试 1 次。
+// Do 执行 OpenAPI v2 请求，遇 HTTP 401 时失效旧凭证并重试一次。
 func (c *OpenAPIClient) Do(ctx context.Context, method, path string, reqBody, respOut any) error {
 	var bodyBytes []byte
 	if reqBody != nil {

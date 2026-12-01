@@ -18,10 +18,8 @@ import (
 )
 
 const (
-	// IntentGroupAndC2C 是腾讯 QQ 官方机器人群聊与 C2C 单聊事件订阅位（1 << 25）。
 	IntentGroupAndC2C = 1 << 25
 
-	// WebSocket Gateway 协议 OpCode 定义（docs/qqbot-plan.md §7.4）。
 	opDispatch       = 0
 	opHeartbeat      = 1
 	opIdentify       = 2
@@ -31,7 +29,6 @@ const (
 	opHello          = 10
 	opHeartbeatACK   = 11
 
-	// WebSocket Gateway 关闭码（腾讯 QQ 官方开放平台网关常见 4xxx 关闭码）。
 	wsCloseAuthFailed        = 4004
 	wsCloseInvalidSession    = 4006
 	wsCloseInvalidSeq        = 4007
@@ -42,19 +39,19 @@ const (
 	wsCloseInvalidIntent     = 4013
 	wsCloseDisallowedIntent  = 4014
 
-	defaultWorkerCount       = 32
-	defaultDispatchQueueSize = 256
-	defaultDrainTimeout      = 15 * time.Second
+	defaultWorkerCount        = 32
+	defaultDispatchQueueSize  = 256
+	defaultDrainTimeout       = 15 * time.Second
 	defaultCancelGraceTimeout = 2 * time.Second
-	defaultInitialBackoff    = 1 * time.Second
-	defaultMaxBackoff        = 30 * time.Second
-	defaultReconnectDelay    = 200 * time.Millisecond
-	defaultHelloTimeout      = 10 * time.Second
-	defaultWSWriteTimeout    = 5 * time.Second
-	defaultHeartbeatFallback = 41250 * time.Millisecond
+	defaultInitialBackoff     = 1 * time.Second
+	defaultMaxBackoff         = 30 * time.Second
+	defaultReconnectDelay     = 200 * time.Millisecond
+	defaultHelloTimeout       = 10 * time.Second
+	defaultWSWriteTimeout     = 5 * time.Second
+	defaultHeartbeatFallback  = 41250 * time.Millisecond
 )
 
-// DispatchEvent 表示网关 op=0 下发的单条业务事件载荷。
+// DispatchEvent 表示网关下发的单条业务事件。
 type DispatchEvent struct {
 	Type      string
 	Seq       int64
@@ -63,10 +60,10 @@ type DispatchEvent struct {
 	BotUserID string
 }
 
-// DispatchHandler 处理异步投递的网关业务事件。
+// DispatchHandler 处理网关异步派发的业务事件。
 type DispatchHandler func(ctx context.Context, event DispatchEvent)
 
-// GatewayOptions 配置 WebSocket Gateway 状态机的运行与测试参数。
+// GatewayOptions 配置 WebSocket Gateway 运行参数。
 type GatewayOptions struct {
 	Intents           int
 	Shard             [2]int
@@ -126,7 +123,7 @@ const (
 	connActionReconnectImmediate
 )
 
-// Gateway 实现腾讯 QQ 官方机器人 WebSocket 长连接状态机（Hello/Identify/Heartbeat/Resume/InvalidSession/异步派发/优雅排空）。
+// Gateway 管理 QQ 官方机器人 WebSocket 长连接、心跳、重连与异步派发。
 type Gateway struct {
 	api         *OpenAPIClient
 	tokenSource *TokenSource
@@ -145,7 +142,6 @@ type Gateway struct {
 	lastACKUnixNano atomic.Int64
 }
 
-// NewGateway 创建 WebSocket Gateway 状态机实例。
 func NewGateway(api *OpenAPIClient, tokenSource *TokenSource, handler DispatchHandler, opts ...GatewayOptions) (*Gateway, error) {
 	if api == nil {
 		return nil, errors.New("qqbot ws: api 客户端不能为空")
@@ -202,35 +198,30 @@ func NewGateway(api *OpenAPIClient, tokenSource *TokenSource, handler DispatchHa
 	}, nil
 }
 
-// SetDispatchHandler 动态更新业务事件异步派发回调（供两阶段 BindHandlers 使用）。
 func (g *Gateway) SetDispatchHandler(h DispatchHandler) {
 	g.mu.Lock()
 	g.handler = h
 	g.mu.Unlock()
 }
 
-// SessionID 返回当前网关会话 ID（READY 事件同步写入，InvalidSession 时清空）。
 func (g *Gateway) SessionID() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.sessionID
 }
 
-// BotUserID 返回 READY 事件下发的机器人网关侧 user.id（用于入站 @bot 双标识自识别）。
 func (g *Gateway) BotUserID() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.botUserID
 }
 
-// LastSeq 返回最近一次收到的下行序列号及是否已收到过序列号。
 func (g *Gateway) LastSeq() (int64, bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.lastSeq, g.hasSeq
 }
 
-// LastHeartbeatACK 返回最近一次收到网关 op=11 Heartbeat ACK（或握手建立）的时间。
 func (g *Gateway) LastHeartbeatACK() time.Time {
 	ns := g.lastACKUnixNano.Load()
 	if ns <= 0 {
@@ -239,7 +230,7 @@ func (g *Gateway) LastHeartbeatACK() time.Time {
 	return time.Unix(0, ns)
 }
 
-// Close 幂等标记网关关闭并通知运行循环收敛。
+// Close 幂等关闭网关并通知主循环退出。
 func (g *Gateway) Close() error {
 	g.closeOnce.Do(func() {
 		g.mu.Lock()
@@ -250,8 +241,7 @@ func (g *Gateway) Close() error {
 	return nil
 }
 
-// Run 启动 WebSocket 长连接主循环并阻塞直至 ctx 取消或 Close 被调用；
-// 退出前主动向网关发送 1000 NormalClosure 帧并等待在途 Dispatch Worker 受控排空。
+// Run 启动长连接主循环并在退出前排空在途派发任务。
 func (g *Gateway) Run(ctx context.Context) error {
 	g.mu.Lock()
 	if g.closed {
@@ -368,7 +358,6 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 	}
 
-	// 连接读循环已彻底退出，安全关闭投递通道并等待在途任务排空。
 	close(dispatchCh)
 
 	workersDone := make(chan struct{})
@@ -411,7 +400,7 @@ func (g *Gateway) serveConn(
 		sc.closeRaw()
 	}()
 
-	// 监听外部停止信号：发送 1000 NormalClosure 控制帧并关闭底层连接以唤醒阻塞的 ReadMessage。
+	// 收到停止信号时发送 1000 关闭帧并断开连接，唤醒阻塞的读循环。
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -771,7 +760,7 @@ func readWSFrame(conn *websocket.Conn) (wsPayload, error) {
 	return frame, nil
 }
 
-// safeWSConn 串行化单个 *websocket.Conn 的全部并发写操作（Identify/Heartbeat/Close 帧）。
+// safeWSConn 串行化单个 WebSocket 连接的并发写操作。
 type safeWSConn struct {
 	conn      *websocket.Conn
 	writeMu   sync.Mutex

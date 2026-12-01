@@ -11,7 +11,6 @@
 </template>
 
 <script setup>
-// 逐字浮现标题：每个字符依次从光中升起；text 变化时 key 变化 → 重播动画。
 import { computed } from 'vue'
 
 const props = defineProps({ text: { type: String, default: '' } })

@@ -12,12 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 )
-
-var _ domain.RecallStore = (*Storage)(nil)
-var _ domain.RecallIndexStore = (*Storage)(nil)
 
 func (s *Storage) ListDirtyRecallSources(ctx context.Context, limit int) ([]entity.RecallSource, error) {
 	if limit < 1 {
@@ -61,7 +57,6 @@ func (s *Storage) ListDirtyRecallSources(ctx context.Context, limit int) ([]enti
 			if err := json.Unmarshal([]byte(decisions), &sum.Decisions); err != nil {
 				return nil, fmt.Errorf("解析归档摘要 %d 的 decisions 失败: %w", source.ID, err)
 			}
-			// 重新读取摘要真实时间范围；Scan 的 NULL 指针由下面的 helper 承载。
 			if eventFrom.Valid {
 				sum.EventFrom = &eventFrom.Int64
 			}

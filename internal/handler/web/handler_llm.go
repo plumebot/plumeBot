@@ -1,7 +1,5 @@
 package web
 
-// LLMHandler 管理 LLM 模型端点池与全局 LLM/向量设置路由（P10-002）。
-
 import (
 	"net/http"
 	"strings"
@@ -14,7 +12,7 @@ import (
 	"plumebot/internal/handler/web/dto/response"
 )
 
-// LLMHandler LLM 模型池与全局设置 handler 集。
+// LLMHandler 处理模型端点池与全局设置请求。
 type LLMHandler struct {
 	svc domain.Admin
 }
@@ -23,7 +21,7 @@ func newLLMHandler(svc domain.Admin) *LLMHandler {
 	return &LLMHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载 LLM 管理路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册 LLM 管理路由。
 func (h *LLMHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/llm/models", h.listModels)
 	g.POST("/llm/models", h.createModel)

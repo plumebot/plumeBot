@@ -12,7 +12,6 @@ import (
 	"plumebot/internal/domain/entity"
 )
 
-// onebotConfigJSON 与 qqbotConfigJSON 仅用于 platform_configs.config_json 列持久化编解码，不暴露给领域实体。
 type onebotConfigJSON struct {
 	SelfID      string `json:"self_id"`
 	WsURL       string `json:"ws_url"`
@@ -25,7 +24,6 @@ type qqbotConfigJSON struct {
 	Sandbox      bool   `json:"sandbox"`
 }
 
-// GetPlatformConfig 按平台标识查询连接配置（首尾空白自动裁剪）；不存在时返回 entity.ErrNotFound。
 func (s *Storage) GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfig, error) {
 	platform = strings.TrimSpace(platform)
 	if platform == "" {
@@ -47,7 +45,6 @@ func (s *Storage) GetPlatformConfig(ctx context.Context, platform string) (*enti
 	return &pc, nil
 }
 
-// UpsertPlatformConfig 按平台标识幂等写入或更新连接配置；UpdatedAt <= 0 时自动填充当前 Unix 秒。
 func (s *Storage) UpsertPlatformConfig(ctx context.Context, cfg entity.PlatformConfig) error {
 	platform := strings.TrimSpace(cfg.Platform)
 	if platform == "" {
@@ -66,7 +63,6 @@ func (s *Storage) UpsertPlatformConfig(ctx context.Context, cfg entity.PlatformC
 	return err
 }
 
-// SeedPlatformConfigIfNotExists 当指定平台尚无持久化记录时写入初始配置；已有记录时幂等跳过并返回 seeded=false。
 func (s *Storage) SeedPlatformConfigIfNotExists(ctx context.Context, cfg entity.PlatformConfig) (bool, error) {
 	platform := strings.TrimSpace(cfg.Platform)
 	if platform == "" {
@@ -92,7 +88,6 @@ func (s *Storage) SeedPlatformConfigIfNotExists(ctx context.Context, cfg entity.
 	return n > 0, nil
 }
 
-// ListPlatformConfigs 列出全部已持久化的平台连接配置（按 platform 升序）。
 func (s *Storage) ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfig, error) {
 	rows, err := s.db.QueryContext(ctx, sqlListPlatformConfigs)
 	if err != nil {

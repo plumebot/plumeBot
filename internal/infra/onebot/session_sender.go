@@ -13,11 +13,7 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// 编译期校验：Client 实现 domain.SessionContextProvider。
-var _ domain.SessionContextProvider = (*Client)(nil)
-
-// SessionContext 为无入站事件的主动场景（插件定时计划回调）构造会话上下文，
-// 注入绑定到目标会话的 Sender、GroupManager 与会话级 trace_id。
+// SessionContext 为主动发送场景构造绑定目标会话的上下文。
 func (c *Client) SessionContext(ctx context.Context, session entity.Session) context.Context {
 	traceID := "private:" + session.UserID
 	if session.GroupID != "" {
@@ -29,7 +25,6 @@ func (c *Client) SessionContext(ctx context.Context, session entity.Session) con
 	return sctx
 }
 
-// botCtx 获取当前活跃的 ZeroBot Ctx；优先匹配 botID，否则回退首个在线连接。
 func (c *Client) botCtx() *zero.Ctx {
 	if c.botID > 0 {
 		if ctx := zero.GetBot(c.botID); ctx != nil {

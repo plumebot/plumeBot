@@ -86,8 +86,7 @@ func (s *Storage) ActivateRecallChunks(ctx context.Context, modelKey string, dim
 	return n == 1, err
 }
 
-// replaceRecallChunkBucket 在同一写事务里认领快照版本、原子替换派生块。
-// 新消息只改动尾块时，前面未改动的块沿用向量，不重复调用 embedding。
+// 同一写事务内认领版本并替换派生块，未改动的块沿用既有向量。
 func (s *Storage) replaceRecallChunkBucket(ctx context.Context, source entity.RecallSource, docs []entity.RecallDocument) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

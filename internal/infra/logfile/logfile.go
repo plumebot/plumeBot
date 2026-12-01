@@ -1,9 +1,4 @@
-// Package logfile 实现 domain.LogReader：读取 pkg/logger 产出的 JSON 日志文件
-//（~/.plumebot/logs/{debug,info,warn,error,fatal}.log + lumberjack 滚动备份），
-// 供管理后端的日志浏览页按「等级 × 时间段 × trace_id」组合筛选（架构 §17.6）。
-//
-// 零第三方依赖（纯标准库）：日志目录经构造函数注入，本包不解析默认目录；
-// 目录内的 gin.log（文本格式）与其它非级别文件天然不被匹配。
+// Package logfile 读取分级 JSON 日志文件并提供分页筛选与指纹能力。
 package logfile
 
 import (
@@ -24,15 +19,11 @@ import (
 )
 
 const (
-	// defaultLimit 是未指定 Limit 时的返回上限（service 侧另有归一，此处兜底直接调用本包的情形）。
-	defaultLimit = 200
-	// readChunkBytes 是尾部逆向分块读取的单次块大小（64KB）。
-	readChunkBytes = 64 * 1024
-	// maxLineBytes 是单行扫描上限（含 stacktrace 的长行预留 1MB）。
-	maxLineBytes = 1024 * 1024
+	defaultLimit   = 200
+	readChunkBytes = 64 * 1024   // 64 KiB
+	maxLineBytes   = 1024 * 1024 // 1 MiB
 )
 
-// levelFiles 是等级 → 文件前缀列表。error 与 fatal 各自独立读取对应日志文件。
 var levelFiles = map[entity.LogLevel][]string{
 	entity.LogLevelDebug: {"debug"},
 	entity.LogLevelInfo:  {"info"},
@@ -49,21 +40,16 @@ var allLevels = []entity.LogLevel{
 	entity.LogLevelFatal,
 }
 
-// Reader 读取注入目录下的 JSON 日志文件（无状态，可并发使用）。
+// Reader 按等级和时间范围逆向读取日志目录中的 JSON 日志。
 type Reader struct {
 	dir string
 }
 
-// New 创建日志读取器；dir 为日志目录（调用方经 logger.Dir() 取实际生效目录后传入）。
 func New(dir string) *Reader {
 	return &Reader{dir: dir}
 }
 
-// Query 实现 domain.LogReader：按条件返回最新在前的一页日志。
-// 策略（架构 §17.6）：按等级前缀分组，同等级内按 (活跃文件优先, mtime 降序, 文件名降序) 扫描
-// → 文件内尾部逆向分块读取（追加写使文件内 ts 单调递增，遇到早于 Begin 的行即可停止读该文件）
-// → 每个等级各自收集够 Offset+Limit+1 条即止（避免跨级别提前截断或高频级别遮蔽）
-// → 跨等级合并后 **按 ts 稳定排序**再切页（消除跨级别写入交错与文件系统时间戳精度影响）。
+// Query 按等级、时间范围与 trace_id 返回最新在前的一页日志。
 func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, error) {
 	if err := ctx.Err(); err != nil {
 		return entity.LogPage{}, err
@@ -74,7 +60,7 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 		limit = defaultLimit
 	}
 	offset := max(q.Offset, 0)
-	need := limit + offset + 1 // 多读一条用于判定 has_more
+	need := limit + offset + 1
 
 	files, err := r.matchFiles(q.Levels)
 	if err != nil {
@@ -100,10 +86,11 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 		err := scanFileReverse(ctx, f.path, func(line string) bool {
 			e, ok := parseLine(line)
 			if !ok {
-				return false // 损坏/非 JSON 行静默跳过
+				return false
 			}
+			// 文件内时间戳单调递增，早于 Begin 时停止扫描当前文件。
 			if q.Begin != nil && e.TS.Before(*q.Begin) {
-				return true // 文件内 ts 递增：更早的行不必再看，换下一个文件
+				return true
 			}
 			if !matchTime(e, q) || !matchTrace(e, q) {
 				return false
@@ -120,7 +107,7 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 			if ctx.Err() != nil {
 				return entity.LogPage{}, err
 			}
-			continue // 读取失败（被清理/权限）跳过该文件，不阻塞浏览
+			continue
 		}
 	}
 
@@ -134,8 +121,7 @@ func (r *Reader) Query(ctx context.Context, q entity.LogQuery) (entity.LogPage, 
 	return entity.LogPage{Items: items, HasMore: hasMore}, nil
 }
 
-// Fingerprint 实现 domain.LogReader：基于规范化查询条件与匹配日志文件元数据计算轻量摘要。
-// 仅读取目录与文件 stat，不扫描文件内容。
+// Fingerprint 基于查询条件与匹配日志文件元数据计算轻量摘要。
 func (r *Reader) Fingerprint(ctx context.Context, q entity.LogQuery) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -213,7 +199,6 @@ func writeTimePtr(h io.Writer, t *time.Time) {
 	writeInt64(h, t.UnixNano())
 }
 
-// logFile 是候选日志文件及其元数据（用于确定性排序与指纹计算）。
 type logFile struct {
 	prefix string
 	name   string
@@ -223,7 +208,6 @@ type logFile struct {
 	active bool
 }
 
-// resolvePrefixes 将等级过滤条件归一为去重、升序的日志前缀列表。
 func resolvePrefixes(levels []entity.LogLevel) []string {
 	target := levels
 	if len(target) == 0 {
@@ -244,14 +228,11 @@ func resolvePrefixes(levels []entity.LogLevel) []string {
 	return prefixes
 }
 
-// matchFiles 返回符合等级筛选的日志文件，先按等级前缀升序分组，同前缀内按 (活跃文件优先, mtime 降序, 文件名降序) 排序。
-// 无 Levels 时读取全部级别；文件名匹配 "<level>.log"（当前）与 "<level>-<时间戳>.log"（滚动备份）。
 func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
 	prefixes := resolvePrefixes(levels)
 
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
-		// 目录不存在（尚未产生日志）视为空结果，不报错阻塞浏览页。
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
@@ -294,7 +275,6 @@ func (r *Reader) matchFiles(levels []entity.LogLevel) ([]logFile, error) {
 	return files, nil
 }
 
-// classifyLogFile 判断文件名是否属于目标等级日志，并返回所属前缀及是否为当前活跃文件（<level>.log）。
 func classifyLogFile(name string, prefixes []string) (prefix string, matched, active bool) {
 	if !strings.HasSuffix(name, ".log") {
 		return "", false, false
@@ -314,16 +294,12 @@ func classifyLogFile(name string, prefixes []string) (prefix string, matched, ac
 	return "", false, false
 }
 
-// hasLevelPrefix 判断文件名是否以某个等级前缀开头且其后是 ".log"（当前文件）
-// 或 "-"（lumberjack 备份名，如 info-2026-09-21T00-00-00.000.log），
-// 避免误匹配（gin.log 不以前缀开头，天然排除）。
 func hasLevelPrefix(name string, prefixes []string) bool {
 	_, matched, _ := classifyLogFile(name, prefixes)
 	return matched
 }
 
-// scanFileReverse 从文件末尾按固定块逆向读取行并回调 fn；若 fn 返回 true 则立即停止扫描。
-// 超过 maxLineBytes 的单行仅丢弃该行本身，不会导致整个文件被跳过。
+// scanFileReverse 从文件末尾分块逆向读行，单行超限时仅丢弃该行。
 func scanFileReverse(ctx context.Context, path string, fn func(line string) (stop bool)) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -433,7 +409,6 @@ func readFullAt(r io.ReaderAt, buf []byte, off int64) error {
 	return nil
 }
 
-// parseLine 解析一行 zap JSON 日志；非 JSON/缺 ts 的行返回 ok=false（静默跳过）。
 func parseLine(line string) (entity.LogEntry, bool) {
 	line = strings.TrimSpace(line)
 	if line == "" || line[0] != '{' {
@@ -465,8 +440,6 @@ func parseLine(line string) (entity.LogEntry, bool) {
 	return e, true
 }
 
-// parseTS 解析 zap 的 ts 字段：NewProductionEncoderConfig 默认 EpochTimeEncoder → 浮点秒。
-// 兼容字符串形式（自定义 encoder 场景），使日志格式演进时不致整页失效。
 func parseTS(v any) (time.Time, bool) {
 	switch t := v.(type) {
 	case float64:
@@ -481,7 +454,6 @@ func parseTS(v any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// toString 把 JSON 值转字符串（level/msg 正常情况下就是字符串）。
 func toString(v any) string {
 	if s, ok := v.(string); ok {
 		return s
@@ -489,7 +461,6 @@ func toString(v any) string {
 	return ""
 }
 
-// matchTime 判断条目是否落在 [Begin, End] 内。
 func matchTime(e entity.LogEntry, q entity.LogQuery) bool {
 	if q.Begin != nil && e.TS.Before(*q.Begin) {
 		return false
@@ -500,7 +471,6 @@ func matchTime(e entity.LogEntry, q entity.LogQuery) bool {
 	return true
 }
 
-// matchTrace 判断条目是否匹配 trace_id 过滤（空 = 不过滤）。
 func matchTrace(e entity.LogEntry, q entity.LogQuery) bool {
 	return q.TraceID == "" || e.TraceID == q.TraceID
 }

@@ -16,7 +16,7 @@ import (
 
 const maxAgentNameLen = 100
 
-// ListPlatformConfigs 列出全部受支持平台的连接配置视图（密钥已脱敏，含环境变量覆盖与就绪态）。
+// ListPlatformConfigs 列出全部受支持平台的连接配置视图。
 func (s *Service) ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfigView, error) {
 	supported := entity.SupportedPlatforms()
 	views := make([]entity.PlatformConfigView, 0, len(supported))
@@ -30,7 +30,7 @@ func (s *Service) ListPlatformConfigs(ctx context.Context) ([]entity.PlatformCon
 	return views, nil
 }
 
-// GetPlatformConfig 查询指定平台的连接配置视图；非法平台返回 ValidationError。
+// GetPlatformConfig 查询指定平台的连接配置视图。
 func (s *Service) GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfigView, error) {
 	cfg, err := s.ensurePlatformConfig(ctx, platform)
 	if err != nil {
@@ -40,7 +40,7 @@ func (s *Service) GetPlatformConfig(ctx context.Context, platform string) (*enti
 	return &view, nil
 }
 
-// UpdatePlatformConfig 校验并更新指定平台的连接配置；密钥留空保留库中原值，clear_* 显式清空。
+// UpdatePlatformConfig 校验并更新指定平台的连接配置。
 func (s *Service) UpdatePlatformConfig(ctx context.Context, by string, in entity.PlatformConfigUpdate) (*entity.PlatformConfigUpdateResult, error) {
 	platform := strings.TrimSpace(in.Platform)
 	existing, err := s.ensurePlatformConfig(ctx, platform)
@@ -141,7 +141,7 @@ func (s *Service) ListAgentPlatforms(ctx context.Context) (*entity.AgentPlatform
 	}, nil
 }
 
-// GetAgentPlatform 查询指定 Agent 的平台绑定关系；agent 为空返回 ValidationError，未找到返回 ErrNotFound。
+// GetAgentPlatform 查询指定 Agent 的平台绑定关系。
 func (s *Service) GetAgentPlatform(ctx context.Context, agent string) (*entity.AgentPlatform, error) {
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
@@ -150,7 +150,7 @@ func (s *Service) GetAgentPlatform(ctx context.Context, agent string) (*entity.A
 	return s.store.GetAgentPlatform(ctx, agent)
 }
 
-// SetAgentPlatform 更新或创建指定 Agent 的平台绑定；跨平台切换时单事务先清理未执行定时计划。
+// SetAgentPlatform 更新或创建指定 Agent 的平台绑定，跨平台切换时清理未执行定时计划。
 func (s *Service) SetAgentPlatform(ctx context.Context, by, agent, platform string) (*entity.AgentPlatformSetResult, error) {
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
@@ -310,7 +310,6 @@ func (s *Service) lookupEnv(key string) string {
 	return strings.TrimSpace(fn(key))
 }
 
-// maskSecret 对敏感凭证进行脱敏处理：空串返回空；长度 < 8 返回 "****"；长度 >= 8 保留前 3 后 4 位。
 func maskSecret(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

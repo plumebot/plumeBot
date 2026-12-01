@@ -16,12 +16,9 @@ import (
 )
 
 const (
-	// EventGroupAtMessageCreate 是 QQ 官方群聊 @机器人消息事件类型。
 	EventGroupAtMessageCreate = "GROUP_AT_MESSAGE_CREATE"
-	// EventGroupMessageCreate 是 QQ 官方群聊全量消息事件类型（需群聊全量消息权限）。
-	EventGroupMessageCreate = "GROUP_MESSAGE_CREATE"
-	// EventC2CMessageCreate 是 QQ 官方单聊 C2C 消息事件类型。
-	EventC2CMessageCreate = "C2C_MESSAGE_CREATE"
+	EventGroupMessageCreate   = "GROUP_MESSAGE_CREATE"
+	EventC2CMessageCreate     = "C2C_MESSAGE_CREATE"
 )
 
 var noticeEventTypes = map[string]struct{}{
@@ -35,7 +32,6 @@ var noticeEventTypes = map[string]struct{}{
 	"GROUP_MSG_RECEIVE": {},
 }
 
-// mentionTagRe 匹配 QQ 官方协议中的 <@openid> / <@!openid> 提及标签。
 var mentionTagRe = regexp.MustCompile(`<@!?([A-Za-z0-9_-]+)>`)
 
 type wsMessageData struct {
@@ -85,17 +81,15 @@ type wsNoticeData struct {
 	Timestamp      json.RawMessage `json:"timestamp"`
 }
 
-// convertedMessage 承载入站 QQ 官方消息转换后的领域消息与发送瞬间所需的原始路由标识。
 type convertedMessage struct {
 	Message      entity.Message
-	RawMsgID     string // 官方原始 d.id（非空时用于被动回复携带 msg_id；合成 ID 不回传给官方 API）
-	GroupOpenID  string // 群聊原始 group_openid（私聊为空）
-	AuthorOpenID string // 发言者原始 member_openid / user_openid
-	AuthorRole   string // 归一化成员角色："owner" | "admin" | "member" | ""
+	RawMsgID     string
+	GroupOpenID  string
+	AuthorOpenID string
+	AuthorRole   string
 }
 
-// convertMessageEvent 将网关下发的消息类事件转换为领域层 entity.Message 与原始开放平台标识。
-// 返回 ok=false 表示非消息类事件；若识别为机器人自回声则返回 ok=false 且 err=nil 跳过。
+// convertMessageEvent 将官方网关消息事件转为领域消息，自回声或非消息事件返回 ok=false。
 func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (convertedMessage, bool, error) {
 	var msgType string
 	var defaultMentioned bool
@@ -214,7 +208,6 @@ func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (converte
 	}, true, nil
 }
 
-// convertNoticeEvent 将网关下发的群/好友通知事件转换为领域层 entity.Event。
 func convertNoticeEvent(ev DispatchEvent, idmap *IDMap) (entity.Event, bool, error) {
 	if _, ok := noticeEventTypes[ev.Type]; !ok {
 		return entity.Event{}, false, nil
@@ -277,7 +270,6 @@ func isMentionBot(m wsMention, appID, botUserID string) bool {
 		isBotIdentity(m.MemberOpenID, appID, botUserID)
 }
 
-// isBotIdentity 判断候选平台 ID 是否命中机器人自身（兼容 cfg.QQBot.AppID 与 READY.user.id 双标识）。
 func isBotIdentity(candidate, appID, botUserID string) bool {
 	c := strings.TrimSpace(candidate)
 	if c == "" {
@@ -327,7 +319,7 @@ func convertContentParts(
 		switch {
 		case isBotIdentity(target, appID, botUserID) || (hasMention && isMentionBot(m, appID, botUserID)):
 			mentionedBot = true
-			// 若 @bot 位于消息最前面（之前未产生有效内容段），移除其自身并同时剥离紧随其后的单个/连续水平空白。
+			// 移除句首 @bot 及其后的水平空白。
 			if len(parts) == 0 && !strippedLeadingBotAt {
 				stripNextLeadingSpace = true
 				strippedLeadingBotAt = true

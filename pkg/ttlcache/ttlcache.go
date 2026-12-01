@@ -1,5 +1,4 @@
-// Package ttlcache 提供基于 Go 标准库的并发安全泛型 LRU + TTL/IdleTTL 有界缓存。
-// 仅依赖 container/list、sync 与 time，无任何第三方库或业务包依赖。
+// Package ttlcache 提供并发安全的泛型 LRU 与 TTL/IdleTTL 有界缓存。
 package ttlcache
 
 import (
@@ -8,32 +7,24 @@ import (
 	"time"
 )
 
-// EvictReason 描述缓存条目被移除的原因。
+// EvictReason 表示缓存条目被移除的原因。
 type EvictReason uint8
 
 const (
-	// EvictExpired 因超过固定 TTL 或滑动 IdleTTL 而过期淘汰。
 	EvictExpired EvictReason = iota + 1
-	// EvictCapacity 因达到 MaxEntries 上限而被 LRU 容量驱逐。
 	EvictCapacity
-	// EvictDelete 因调用方显式调用 Delete 而移除。
 	EvictDelete
 )
 
 const defaultSweepBudget = 8
 
-// Options 配置 Cache 的容量上限、过期策略、时钟与淘汰回调。
+// Options 配置缓存容量、过期时间、时钟与淘汰回调。
 type Options[K comparable, V any] struct {
-	// MaxEntries 为最大驻留条目数；<= 0 表示不按容量驱逐，仅按过期策略淘汰。
 	MaxEntries int
-	// TTL 为固定生存期（自 Set 或 GetOrLoad 写入时刻起算）；<= 0 表示不启用固定 TTL。
-	TTL time.Duration
-	// IdleTTL 为滑动空闲期（每次 Get / GetOrLoad / Set 刷新活跃时刻）；<= 0 表示不启用空闲过期。
-	IdleTTL time.Duration
-	// Now 为可选时钟函数，为空时默认使用 time.Now（便于单测注入虚拟时钟）。
-	Now func() time.Time
-	// OnEvict 为可选淘汰回调。所有回调均在释放内部互斥锁后调用，允许安全重入当前缓存实例。
-	OnEvict func(key K, val V, reason EvictReason)
+	TTL        time.Duration
+	IdleTTL    time.Duration
+	Now        func() time.Time
+	OnEvict    func(key K, val V, reason EvictReason)
 }
 
 type entry[K comparable, V any] struct {
@@ -49,7 +40,7 @@ type evictRecord[K comparable, V any] struct {
 	reason EvictReason
 }
 
-// Cache 是并发安全的泛型 LRU + TTL/IdleTTL 有界缓存。
+// Cache 是并发安全的泛型有界缓存。
 type Cache[K comparable, V any] struct {
 	mu         sync.Mutex
 	maxEntries int
@@ -61,7 +52,6 @@ type Cache[K comparable, V any] struct {
 	items      map[K]*list.Element
 }
 
-// New 创建泛型有界缓存实例。
 func New[K comparable, V any](opts Options[K, V]) *Cache[K, V] {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -78,8 +68,7 @@ func New[K comparable, V any](opts Options[K, V]) *Cache[K, V] {
 	}
 }
 
-// Get 读取键对应的值；命中未过期条目时刷新活跃时刻并移至 LRU 链表头部。
-// 若条目已过期则惰性删除，并在释放锁后触发 OnEvict(EvictExpired)。
+// Get 读取未过期条目并刷新活跃时间，已过期时惰性删除并触发回调。
 func (c *Cache[K, V]) Get(key K) (V, bool) {
 	now := c.now()
 	c.mu.Lock()
@@ -105,7 +94,7 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 	return val, true
 }
 
-// Peek 只读查看键对应的当前未过期值，不刷新活跃时间、不调整 LRU 顺序且不触发淘汰副作用。
+// Peek 只读查看未过期条目，不刷新活跃时间也不触发淘汰。
 func (c *Cache[K, V]) Peek(key K) (V, bool) {
 	now := c.now()
 	c.mu.Lock()
@@ -123,8 +112,7 @@ func (c *Cache[K, V]) Peek(key K) (V, bool) {
 	return ent.val, true
 }
 
-// Set 写入或更新键值对。覆盖既有键时刷新固定 TTL 与空闲活跃时间且不驱逐其他键；
-// 插入新键时按预算摊还清理过期项，超出 MaxEntries 时按 LRU 淘汰尾部最久未访问项。
+// Set 写入或更新键值对，并按预算清理过期项及超限尾部条目。
 func (c *Cache[K, V]) Set(key K, val V) {
 	now := c.now()
 	var evicted []evictRecord[K, V]
@@ -153,8 +141,7 @@ func (c *Cache[K, V]) Set(key K, val V) {
 	c.notifyEvict(evicted)
 }
 
-// GetOrLoad 获取键对应的未过期值；若不存在或已过期，则在锁内调用 loader 构造新值并写入。
-// 注意：loader 在内部锁内执行以保证同键并发请求共享同一实例，仅适用于非阻塞纯内存构造（如令牌桶）。
+// GetOrLoad 获取未过期值，缺失或过期时在锁内调用 loader 构造并写入。
 func (c *Cache[K, V]) GetOrLoad(key K, loader func() V) V {
 	now := c.now()
 	var evicted []evictRecord[K, V]
@@ -183,8 +170,7 @@ func (c *Cache[K, V]) GetOrLoad(key K, loader func() V) V {
 	return val
 }
 
-// Delete 显式移除指定键。仅当键存在且未过期时返回 true（并触发 EvictDelete）；
-// 若键已过期则仍清理内存并触发 EvictExpired，返回值仍为 false。
+// Delete 移除指定键，仅当键存在且未过期时返回 true。
 func (c *Cache[K, V]) Delete(key K) bool {
 	now := c.now()
 	c.mu.Lock()
@@ -207,7 +193,7 @@ func (c *Cache[K, V]) Delete(key K) bool {
 	return !expired
 }
 
-// PurgeExpired 主动扫描并清理当前全部已过期条目，返回清理数量。
+// PurgeExpired 清理当前全部已过期条目并返回清理数量。
 func (c *Cache[K, V]) PurgeExpired() int {
 	now := c.now()
 	var evicted []evictRecord[K, V]
@@ -220,7 +206,7 @@ func (c *Cache[K, V]) PurgeExpired() int {
 			c.removeElementLocked(elem)
 			evicted = append(evicted, evictRecord[K, V]{key: ent.key, val: ent.val, reason: EvictExpired})
 		} else if c.ttl <= 0 {
-			// 仅启用 IdleTTL 时链表按 lastAccess 从新到旧排列，遇未过期项即可提前终止。
+			// 仅启用 IdleTTL 时按访问时间有序，遇到未过期项可提前结束。
 			break
 		}
 		elem = prev
@@ -231,14 +217,13 @@ func (c *Cache[K, V]) PurgeExpired() int {
 	return len(evicted)
 }
 
-// Len 返回当前驻留缓存中的条目数（包含尚未触发惰性/主动清扫的过期条目）。
 func (c *Cache[K, V]) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.items)
 }
 
-// Keys 按最近访问到最久未访问（MRU -> LRU）顺序返回当前未过期的键快照。
+// Keys 按最近访问到最久未访问顺序返回当前未过期的键列表。
 func (c *Cache[K, V]) Keys() []K {
 	now := c.now()
 	c.mu.Lock()

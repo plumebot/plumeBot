@@ -1,5 +1,4 @@
-// Package imagecache 提供图片内容缓存落盘：base64:// 入链图片解码后的本地缓存
-// （data/image_cache/<md5>），URL 存路径闭合（base64 不入库原则不变）。
+// Package imagecache 提供按内容哈希落盘的本地图片缓存。
 package imagecache
 
 import (
@@ -16,37 +15,28 @@ import (
 )
 
 const (
-	// DefaultMaxAge 默认缓存文件最大空闲时长（7 天未命中自动清理）。
-	DefaultMaxAge = 7 * 24 * time.Hour
-	// DefaultMaxBytes 默认缓存目录总容量上限（256 MiB）。
-	DefaultMaxBytes int64 = 256 << 20
-	// DefaultMaxFiles 默认缓存目录最大文件数上限（4096 个）。
-	DefaultMaxFiles = 4096
-	// DefaultPruneInterval 默认两次写入触发自动清理的最短时间间隔。
-	DefaultPruneInterval = 10 * time.Minute
-	// DefaultPruneWriteCount 默认累计写入新文件次数触发自动清理的阈值。
+	DefaultMaxAge          = 7 * 24 * time.Hour
+	DefaultMaxBytes  int64 = 256 << 20 // 256 MiB
+	DefaultMaxFiles        = 4096
+	DefaultPruneInterval   = 10 * time.Minute
 	DefaultPruneWriteCount = 64
 )
 
 // Option 配置 Cache 的清理阈值与时钟函数。
 type Option func(*Cache)
 
-// WithMaxAge 设置缓存文件最大空闲时长（<= 0 表示不按文件年龄淘汰）。
 func WithMaxAge(d time.Duration) Option {
 	return func(c *Cache) { c.maxAge = d }
 }
 
-// WithMaxBytes 设置缓存目录总字节上限（<= 0 表示不按总字节淘汰）。
 func WithMaxBytes(n int64) Option {
 	return func(c *Cache) { c.maxBytes = n }
 }
 
-// WithMaxFiles 设置缓存目录最大文件数上限（<= 0 表示不按文件数淘汰）。
 func WithMaxFiles(n int) Option {
 	return func(c *Cache) { c.maxFiles = n }
 }
 
-// WithPrunePolicy 设置写入期间自动清理的节流触发策略（时间间隔与新写入次数；<= 0 禁用对应条件）。
 func WithPrunePolicy(interval time.Duration, writeCount int) Option {
 	return func(c *Cache) {
 		c.pruneInterval = interval
@@ -54,7 +44,6 @@ func WithPrunePolicy(interval time.Duration, writeCount int) Option {
 	}
 }
 
-// WithNow 注入时钟函数（用于单测与压测控制时间推进）。
 func WithNow(nowFn func() time.Time) Option {
 	return func(c *Cache) {
 		if nowFn != nil {
@@ -63,8 +52,7 @@ func WithNow(nowFn func() time.Time) Option {
 	}
 }
 
-// Cache 将图片字节按内容哈希原子落盘到 <dir>/image_cache/，返回绝对路径。
-// 内容级去重：同内容通过 O_CREATE|O_EXCL 原子去重并刷新 mtime，支持按年龄与容量/文件数淘汰。
+// Cache 按内容 MD5 原子落盘图片，并按年龄与容量策略自动淘汰旧文件。
 type Cache struct {
 	dir              string
 	mu               sync.Mutex
@@ -78,7 +66,7 @@ type Cache struct {
 	writesSincePrune int
 }
 
-// New 创建 Cache，dir 为数据根目录（如 "data"），缓存子目录为 <dir>/image_cache。
+// New 创建图片缓存，文件落在 <dir>/image_cache 下。
 func New(dir string, opts ...Option) *Cache {
 	c := &Cache{
 		dir:              dir,
@@ -98,9 +86,7 @@ func New(dir string, opts ...Option) *Cache {
 	return c
 }
 
-// Save 写入图片字节并返回绝对路径（持久化无歧义，重启/换 cwd 仍可读）。
-// 使用 O_CREATE|O_EXCL 原子创建防并发半写，命中已有完整文件时刷新 mtime 实现磁盘 LRU；
-// 写关失败立即清理残损文件并返回 error（调用方回退占位，不断链）。
+// Save 按内容哈希原子写入图片字节并返回绝对路径。
 func (c *Cache) Save(data []byte) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -125,11 +111,11 @@ func (c *Cache) Save(data []byte) (string, error) {
 			return "", fmt.Errorf("图片缓存路径 %s 非普通文件", path)
 		}
 		if info.Size() == int64(len(data)) {
-			// 已存在完整文件：刷新 mtime 维持真 LRU，不计入新写入触发清理。
+			// 命中已有完整文件时刷新 mtime 维持 LRU。
 			_ = os.Chtimes(path, now, now)
 			return filepath.Abs(path)
 		}
-		// 同名文件大小异常（如上次崩溃残余 0 字节文件）：清理后重建。
+		// 大小不一致视为上次异常中断遗留，清理后重建。
 		if rerr := os.Remove(path); rerr != nil {
 			return "", fmt.Errorf("清理残损图片缓存 %s 失败: %w", path, rerr)
 		}
@@ -143,7 +129,7 @@ func (c *Cache) Save(data []byte) (string, error) {
 	if werr == nil && n < len(data) {
 		werr = io.ErrShortWrite
 	}
-	// Windows 下必须先关闭句柄再执行 os.Remove，否则删除残损文件会因句柄占用失败。
+	// Windows 需先关闭文件句柄，再删除残损文件。
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
 		_ = os.Remove(path)
@@ -162,8 +148,7 @@ func (c *Cache) Save(data []byte) (string, error) {
 	return filepath.Abs(path)
 }
 
-// Prune 按文件年龄与总容量/总文件数双阈值清理 <dir>/image_cache/ 中的过期及最旧缓存文件，
-// 返回实际删除的文件数。目录不存在视为空目录返回 (0, nil)。
+// Prune 按年龄、总字节与文件数上限清理缓存，返回删除数量。
 func (c *Cache) Prune() (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -198,7 +183,7 @@ func (c *Cache) pruneLocked(now time.Time, keepName string) (int, error) {
 	)
 
 	for _, entry := range entries {
-		// 严格保护：仅操作直接子项中的 32 位小写 hex 普通文件，跳过目录、软链与异常文件。
+		// 仅清理 32 位小写 hex 普通文件，跳过目录、软链及其他文件。
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !isLowerHex32(entry.Name()) {
 			continue
 		}

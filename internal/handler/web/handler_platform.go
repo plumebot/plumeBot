@@ -1,7 +1,5 @@
 package web
 
-// PlatformHandler 平台连接配置与 Agent 平台绑定管理域 handler（P9-005）。
-
 import (
 	"net/http"
 
@@ -13,7 +11,7 @@ import (
 	"plumebot/internal/handler/web/dto/response"
 )
 
-// PlatformHandler 平台连接配置与绑定域 handler 集。
+// PlatformHandler 处理平台连接配置与 Agent 绑定请求。
 type PlatformHandler struct {
 	svc domain.Admin
 }
@@ -22,7 +20,7 @@ func newPlatformHandler(svc domain.Admin) *PlatformHandler {
 	return &PlatformHandler{svc: svc}
 }
 
-// RegisterRoutes 挂载平台配置与 Agent 绑定路由（挂载到已鉴权路由组）。
+// RegisterRoutes 注册平台配置与绑定管理路由。
 func (h *PlatformHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.GET("/platforms/configs", h.listConfigs)
 	g.GET("/platforms/configs/:platform", h.getConfig)

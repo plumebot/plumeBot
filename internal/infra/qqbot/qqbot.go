@@ -1,5 +1,4 @@
-// Package qqbot 提供腾讯 QQ 官方机器人（OpenAPI v2 + WebSocket 长连接）的轻量自封装连接器实现，
-// 通过私有 qqbot_idmap.db 的 800 号段 11 位纯数字透明映射，确保上层业务、记忆与 AI 工具零感知。
+// Package qqbot 实现 QQ 官方机器人连接器及私有 ID 映射层。
 package qqbot
 
 import (
@@ -25,7 +24,7 @@ const (
 	defaultMsgDedupCap       = 1024
 )
 
-// ClientOptions 配置 QQBot Client 的可选测试/运行覆盖项。
+// ClientOptions 配置 QQBot Client 的可选运行与测试覆盖项。
 type ClientOptions struct {
 	TokenOptions   *TokenSourceOptions
 	OpenAPIOptions *OpenAPIOptions
@@ -34,7 +33,7 @@ type ClientOptions struct {
 	MsgDedupSize   int
 }
 
-// Client 实现 domain.Connector，提供 QQ 官方机器人的两阶段无环装配、事件分发与优雅排空关闭。
+// Client 实现 QQ 官方机器人连接器，管理网关连接、事件分发与生命周期。
 type Client struct {
 	appID       string
 	selfID      string
@@ -57,11 +56,7 @@ type Client struct {
 	closeErr  error
 }
 
-// 编译期校验：*Client 实现 domain.Connector。
-var _ domain.Connector = (*Client)(nil)
-
-// New 创建第一阶段 QQBot 连接器实例：强校验凭证、打开私有 qqbot_idmap.db 并固化自身 SelfID。
-// 待上层注入 SelfID 构造 EventService 后，再通过 BindHandlers 挂载事件处理入口。
+// New 创建 QQBot 连接器，初始化凭证、映射库与网关客户端。
 func New(cfg config.QQBotConfig, dataDir string, store domain.Storage, opts ...ClientOptions) (*Client, error) {
 	var opt ClientOptions
 	if len(opts) > 0 {
@@ -128,17 +123,15 @@ func New(cfg config.QQBotConfig, dataDir string, store domain.Storage, opts ...C
 	return client, nil
 }
 
-// Platform 返回平台唯一标识 "qqbot"。
 func (c *Client) Platform() string {
 	return entity.PlatformQQBot
 }
 
-// SelfID 返回分配给当前 QQ 官方机器人的 11 位数字短号（800...）。
 func (c *Client) SelfID() string {
 	return c.selfID
 }
 
-// BindHandlers 完成第二阶段事件处理器挂载。
+// BindHandlers 绑定消息与通知事件处理器。
 func (c *Client) BindHandlers(msg *handler.MessageHandler, notice *handler.NoticeHandler) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -150,7 +143,7 @@ func (c *Client) BindHandlers(msg *handler.MessageHandler, notice *handler.Notic
 	c.bound = true
 }
 
-// SessionContext 为无入站事件的主动场景（如插件定时计划回调）构造绑定目标会话的上下文。
+// SessionContext 为主动发送场景构造绑定目标会话的上下文。
 func (c *Client) SessionContext(ctx context.Context, session entity.Session) context.Context {
 	traceID := "private:" + session.UserID
 	if session.GroupID != "" {
@@ -172,7 +165,7 @@ func (c *Client) SessionContext(ctx context.Context, session entity.Session) con
 	return sctx
 }
 
-// Run 启动 WebSocket Gateway 长连接并阻塞至 ctx 取消或 Close 被调用。
+// Run 启动网关长连接并阻塞至 ctx 取消或 Close 被调用。
 func (c *Client) Run(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -205,7 +198,7 @@ func (c *Client) Run(ctx context.Context) error {
 	return c.gateway.Run(ctx)
 }
 
-// Close 幂等关闭连接器：先停 Gateway 并等待在途 Dispatch Worker 排空完毕，再安全关闭私有 qqbot_idmap.db。
+// Close 幂等关闭网关，等待在途任务结束后关闭映射库。
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
@@ -333,7 +326,6 @@ func decideFixedReply(err error) string {
 	return ""
 }
 
-// msgIDDedup 是有界并发安全的入站 RawMsgID 去重器，防止网关重推或 Resume 补发触发重复推理与 msg_seq 冲突。
 type msgIDDedup struct {
 	mu   sync.Mutex
 	ring []string

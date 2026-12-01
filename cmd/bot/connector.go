@@ -24,7 +24,6 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// supportedPlatforms 定义当前支持绑定的平台枚举列表。
 var supportedPlatforms = []string{
 	entity.PlatformOneBot,
 	entity.PlatformQQBot,
@@ -34,13 +33,13 @@ func isSupportedPlatform(platform string) bool {
 	return slices.Contains(supportedPlatforms, platform)
 }
 
-// ManagedConnector 扩展 domain.Connector，补充 cmd/bot 两阶段无环装配所需的事件入口挂载契约。
+// ManagedConnector 扩展 domain.Connector，支持两阶段事件处理器挂载。
 type ManagedConnector interface {
 	domain.Connector
 	BindHandlers(msg *handler.MessageHandler, notice *handler.NoticeHandler)
 }
 
-// ConnectorDeps 聚合实例化连接器所需的宿主配置与基础设施依赖。
+// ConnectorDeps 聚合实例化连接器所需的依赖。
 type ConnectorDeps struct {
 	Config   config.Config
 	DataDir  string
@@ -48,22 +47,21 @@ type ConnectorDeps struct {
 	ImgCache *imagecache.Cache
 }
 
-// ConnectorFactory 根据配置与依赖构造第一阶段连接器实例（此时 SelfID 立即可用）。
+// ConnectorFactory 构造第一阶段连接器实例。
 type ConnectorFactory func(ctx context.Context, deps ConnectorDeps) (ManagedConnector, error)
 
-// ConnectorRegistry 维护平台标识到连接器构造工厂的注册表。
+// ConnectorRegistry 维护平台标识到连接器工厂的映射。
 type ConnectorRegistry struct {
 	factories map[string]ConnectorFactory
 }
 
-// NewConnectorRegistry 创建空的连接器注册表。
 func NewConnectorRegistry() *ConnectorRegistry {
 	return &ConnectorRegistry{
 		factories: make(map[string]ConnectorFactory),
 	}
 }
 
-// Register 注册指定平台的连接器工厂；空平台名、空工厂或重复注册均返回错误。
+// Register 注册指定平台的连接器工厂。
 func (r *ConnectorRegistry) Register(platform string, factory ConnectorFactory) error {
 	name := strings.TrimSpace(platform)
 	if name == "" {
@@ -79,7 +77,7 @@ func (r *ConnectorRegistry) Register(platform string, factory ConnectorFactory) 
 	return nil
 }
 
-// Platforms 返回当前已注册的平台名列表（升序）。
+// Platforms 返回按升序排列的已注册平台名列表。
 func (r *ConnectorRegistry) Platforms() []string {
 	out := make([]string, 0, len(r.factories))
 	for k := range r.factories {
@@ -89,7 +87,7 @@ func (r *ConnectorRegistry) Platforms() []string {
 	return out
 }
 
-// Build 按平台名实例化对应连接器；平台未注册时返回错误。
+// Build 按平台名实例化对应连接器。
 func (r *ConnectorRegistry) Build(ctx context.Context, platform string, deps ConnectorDeps) (ManagedConnector, error) {
 	name := strings.TrimSpace(platform)
 	factory, ok := r.factories[name]
@@ -99,7 +97,6 @@ func (r *ConnectorRegistry) Build(ctx context.Context, platform string, deps Con
 	return factory(ctx, deps)
 }
 
-// newDefaultConnectorRegistry 构建主程序默认连接器注册表（P9-002 注册 onebot；P9-004 追加 qqbot）。
 func newDefaultConnectorRegistry() (*ConnectorRegistry, error) {
 	reg := NewConnectorRegistry()
 	if err := reg.Register(entity.PlatformOneBot, func(_ context.Context, deps ConnectorDeps) (ManagedConnector, error) {
@@ -121,8 +118,7 @@ func newDefaultConnectorRegistry() (*ConnectorRegistry, error) {
 	return reg, nil
 }
 
-// seedAndLoadPlatformConfigs 在启动期从原始未叠加环境变量的 config.yaml 无感 Seed platform_configs，
-// 再从 DB 读取持久化配置并叠加当前环境变量（环境变量值绝不写回数据库），写回 cfg 供后续连接器装配使用。
+// seedAndLoadPlatformConfigs 初始化平台配置表并叠加环境变量。
 func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *config.Config) error {
 	if store == nil || cfg == nil {
 		return nil
@@ -200,9 +196,7 @@ func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *
 	return nil
 }
 
-// peekAgentPlatform 以纯只读方式解析启动期当前 Agent 应当使用的目标绑定平台（不写库、不清理定时计划）：
-//   - DB 无记录时按 cfgPlatform（空兜底 onebot）确定初始平台；
-//   - DB 已有记录时严格以 DB 为唯一生效来源；若 cfgPlatform 非空且与 DB 不一致则输出明确提示日志。
+// peekAgentPlatform 只读解析启动期当前 Agent 的目标平台。
 func peekAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfgPlatform string) (platform string, fromDB bool, err error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
@@ -238,7 +232,7 @@ func peekAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfg
 	return dbPlatform, true, nil
 }
 
-// activateAgentPlatform 在连接器第一阶段构造校验成功后，单事务落库激活当前平台并清理跨平台遗留定时计划。
+// activateAgentPlatform 在连接器校验通过后落库激活平台并清理残留定时计划。
 func activateAgentPlatform(ctx context.Context, store domain.Storage, agentName, platform string) (seeded bool, clearedSchedules int64, err error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
@@ -266,8 +260,7 @@ func activateAgentPlatform(ctx context.Context, store domain.Storage, agentName,
 	return seeded, cleared, nil
 }
 
-// resolveAgentPlatform 解析并立即在存储层激活当前 Agent 生效的绑定平台（docs/qqbot-plan.md §4.3）。
-// 主程序启动路径使用 resolveAndWireConnector 将只读解析与落库激活夹在连接器构造前后，避免连接器构建失败时锁死数据库。
+// resolveAgentPlatform 解析并立即在存储层激活当前 Agent 绑定的平台。
 func resolveAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfgPlatform string) (platform string, seeded bool, clearedSchedules int64, err error) {
 	platform, _, err = peekAgentPlatform(ctx, store, agentName, cfgPlatform)
 	if err != nil {
@@ -280,7 +273,6 @@ func resolveAgentPlatform(ctx context.Context, store domain.Storage, agentName, 
 	return platform, seeded, clearedSchedules, nil
 }
 
-// platformBindResult 描述一次显式平台绑定切换的结果。
 type platformBindResult struct {
 	Agent            string
 	PrevPlatform     string
@@ -290,9 +282,7 @@ type platformBindResult struct {
 	ClearedSchedules int64
 }
 
-// switchAgentPlatform 在单事务内执行 Agent 绑定平台切换（供 CLI --bind-platform 使用）：
-// 若目标平台与当前绑定平台不同（含无 DB 记录且目标非 onebot），原子清理未执行定时计划并更新目标绑定（保留原 active_platform 待重启核销）；
-// 同平台重复绑定不清理定时计划。
+// switchAgentPlatform 在单事务内切换 Agent 绑定平台并按需清理未执行定时计划。
 func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, targetPlatform string) (platformBindResult, error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
@@ -318,8 +308,7 @@ func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, t
 	}, nil
 }
 
-// resolveAndWireConnector 执行完整的启动期「只读解析目标平台 → 连接器构造与两阶段挂载 → 单事务激活落库及残留计划兜底清理」：
-// 确保若连接器未注册或构造失败，绝不误删存量定时计划、绝不将失败平台锁死进 agent_platform 表。
+// resolveAndWireConnector 解析目标平台、装配连接器并在成功后落库激活。
 func resolveAndWireConnector(
 	ctx context.Context,
 	reg *ConnectorRegistry,
@@ -358,10 +347,7 @@ func resolveAndWireConnector(
 	return conn, eventSvc, scheduler, nil
 }
 
-// wireEventAndConnector 执行连接器两阶段无环装配（docs/qqbot-plan.md §3.4）：
-//  1. 从注册表构造连接器，立即取得 SelfID()；
-//  2. 将 SelfID() 注入 EventService 并构造 MessageHandler / NoticeHandler；
-//  3. 调用 BindHandlers 完成事件入口挂载，并构造绑定到该连接器的 PluginScheduler。
+// wireEventAndConnector 执行连接器与事件服务的两阶段无环装配。
 func wireEventAndConnector(
 	ctx context.Context,
 	reg *ConnectorRegistry,
@@ -405,9 +391,7 @@ func wireEventAndConnector(
 	return conn, eventSvc, scheduler, nil
 }
 
-// drainRuntime 按严格依赖逆序收敛运行期动态入口与连接资源（docs/qqbot-plan.md §3.4）：
-// web.Shutdown → pluginScheduler.Close → cancel(runCtx) + <-runDone → connector.Close。
-// 注意对具体指针 *http.Server 先判空再包装回调，避免 Go typed-nil interface 陷阱。
+// drainRuntime 按依赖逆序关闭运行期入口与连接器。
 func drainRuntime(
 	webSrv *http.Server,
 	scheduler interface{ Close() error },

@@ -16,8 +16,7 @@ import (
 	"plumebot/internal/domain/entity"
 )
 
-// VerifyAndExtract 强制比对压缩包 SHA256 后安全解压目标可执行文件至 <exePath>.new 与前端目录至同分区暂存目录。
-// 无论成功或失败均会删除临时压缩包 archivePath。
+// VerifyAndExtract 校验压缩包 SHA256 后解压新二进制与前端资源，并在返回前清理临时包。
 func (u *Updater) VerifyAndExtract(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
 	defer func() {
 		_ = os.Remove(archivePath)

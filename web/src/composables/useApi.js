@@ -10,7 +10,6 @@ const busyCount = ref(0)
 let flashTimer = null
 let unauthorizedHandler = null
 
-// 提示停留时长（App 的提示条倒计时光带与之同步）
 export const TOAST_OK_MS = 1800
 export const TOAST_ERR_MS = 3200
 

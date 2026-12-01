@@ -18,8 +18,7 @@ const (
 	defaultRateLimiterMaxEntries = 4096
 )
 
-// rateLimiter 按会话（群聊=群ID，私聊=用户ID）维护独立令牌桶。
-// 使用有界 IdleTTL + LRU 缓存淘汰长期闲置会话（满桶重建零语义偏差）。
+// rateLimiter 按会话维护带 IdleTTL 与容量上限的令牌桶。
 type rateLimiter struct {
 	cfg        config.RateLimitConfig
 	idleTTL    time.Duration
@@ -43,8 +42,6 @@ func withRateLimiterClock(nowFn func() time.Time) rateLimiterOption {
 	}
 }
 
-// newRateLimiter 创建限流器。空值/非法值兜底由本包负责：
-// rate<=0 → 2/s、burst<=0 → 20、max_wait<=0 → 10s。
 func newRateLimiter(cfg config.RateLimitConfig, opts ...rateLimiterOption) *rateLimiter {
 	if cfg.Rate <= 0 {
 		cfg.Rate = 2
@@ -74,12 +71,11 @@ func newRateLimiter(cfg config.RateLimitConfig, opts ...rateLimiterOption) *rate
 	return r
 }
 
-// wait 为 msg 排队等待令牌。超时返回 entity.ErrRateLimited（已记结局行 rate_limited）。
 func (r *rateLimiter) wait(ctx context.Context, msg entity.Message) error {
 	key := msg.SessionKey()
 	scope := "group"
 	if msg.MessageType != "group" {
-		scope = "user" // 私聊按用户分桶（SessionKey() = "private:"+UserID，群聊 = GroupID）
+		scope = "user"
 	}
 
 	lim := r.limit.GetOrLoad(key, func() *rate.Limiter {
@@ -91,8 +87,7 @@ func (r *rateLimiter) wait(ctx context.Context, msg entity.Message) error {
 	defer cancel()
 
 	if err := lim.Wait(waitCtx); err != nil {
-		// 上游 context 已取消：原样上抛，不按限流丢弃。
-		// 否则视为限流超时（含 x/time/rate 预判超时直接返回错误的情况）。
+		// 上游已取消时原样返回，不按限流丢弃
 		if ctx.Err() != nil {
 			return err
 		}
@@ -103,8 +98,6 @@ func (r *rateLimiter) wait(ctx context.Context, msg entity.Message) error {
 	return nil
 }
 
-// rateLimitMiddleware 为消息排队获取令牌：突发（burst 内）直通，
-// 超出后排队等待，超时则拦截并返回 entity.ErrRateLimited。
 func rateLimitMiddleware(rl *rateLimiter) Middleware {
 	return func(next Handler) Handler {
 		return func(ctx context.Context, msg entity.Message) error {

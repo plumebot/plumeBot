@@ -19,14 +19,7 @@ import (
 	"plumebot/pkg/logger"
 )
 
-var (
-	_ domain.Agent                = (*swappableAgent)(nil)
-	_ domain.Summarizer           = (*swappableSummarizer)(nil)
-	_ domain.MemoryRecaller       = (*swappableRecaller)(nil)
-	_ domain.AgentRuntimeReloader = (*agentRuntimeReloader)(nil)
-)
-
-// swappableAgent 以读写锁包装 domain.Agent，支持运行期原子热替换，且推理期间不持锁。
+// swappableAgent 支持运行期原子热替换的 Agent 代理。
 type swappableAgent struct {
 	mu  sync.RWMutex
 	cur domain.Agent
@@ -59,7 +52,7 @@ func (a *swappableAgent) Current() domain.Agent {
 	return cur
 }
 
-// swappableSummarizer 以读写锁包装 domain.Summarizer，支持运行期原子热替换，且摘要期间不持锁。
+// swappableSummarizer 支持运行期原子热替换的摘要器代理。
 type swappableSummarizer struct {
 	mu  sync.RWMutex
 	cur domain.Summarizer
@@ -92,7 +85,7 @@ func (s *swappableSummarizer) Current() domain.Summarizer {
 	return cur
 }
 
-// swappableRecaller 以读写锁包装 domain.MemoryRecaller，允许在运行时按需激活向量客户端。
+// swappableRecaller 支持运行期原子热替换的记忆召回代理。
 type swappableRecaller struct {
 	mu  sync.RWMutex
 	cur domain.MemoryRecaller
@@ -118,8 +111,7 @@ func (r *swappableRecaller) Swap(next domain.MemoryRecaller) {
 	r.mu.Unlock()
 }
 
-// recallRuntimeController 管理记忆召回服务与后台索引器的启停生命周期，
-// 保持 P6-005「仅启用 recall_memory 时启动索引器」语义并在热切换工具开关时同步状态。
+// recallRuntimeController 管理记忆召回服务与后台索引器的启停。
 type recallRuntimeController struct {
 	mu            sync.Mutex
 	closed        bool
@@ -197,7 +189,7 @@ func (c *recallRuntimeController) initEmbedderLocked(cfg config.Config) {
 		logger.S("reason", "embedding_client_initialized"), logger.S("model", entry.Model))
 }
 
-// SyncToolsEnabled 在热重载后按当前活跃 Agent 的 tools_enabled 同步后台索引器启停。
+// SyncToolsEnabled 按活跃 Agent 的工具配置同步后台索引器启停。
 func (c *recallRuntimeController) SyncToolsEnabled(toolsEnabled []string, baseModelCfg config.Config) {
 	if c == nil {
 		return
@@ -253,9 +245,7 @@ func (c *recallRuntimeController) Close() error {
 	return nil
 }
 
-// agentRuntimeReloader 实现 domain.AgentRuntimeReloader：
-// 从 SQLite 重新加载模型池、全局设置与当前活跃 Agent，先验构建全部运行时组件，
-// 全部成功后再原子替换内存指针；任一步失败立即返回，绝不污染线上正在服务的实例。
+// agentRuntimeReloader 负责先验构建运行时组件，全部成功后原子替换在线实例。
 type agentRuntimeReloader struct {
 	mu              sync.Mutex
 	baseCfg         config.Config
@@ -321,6 +311,7 @@ func newAgentRuntimeReloader(
 	}
 }
 
+// ReloadActiveAgent 重新加载模型池与活跃 Agent，先验构建全部组件后原子切换。
 func (r *agentRuntimeReloader) ReloadActiveAgent(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -379,7 +370,6 @@ func (r *agentRuntimeReloader) ReloadActiveAgent(ctx context.Context) error {
 		}
 	}
 
-	// 全部先验组件构建通过，原子提交到在线实例。
 	r.agentProxy.Swap(nextAgent)
 	r.summarizerProxy.Swap(nextSummarizer)
 	r.describer = nextDescriber
@@ -403,7 +393,7 @@ func (r *agentRuntimeReloader) ReloadActiveAgent(ctx context.Context) error {
 	return nil
 }
 
-// visionModelFingerprint 计算视觉模型条目的稳定指纹（对 api_key 取 SHA256，绝不留存明文密钥）。
+// visionModelFingerprint 计算视觉模型配置指纹（密钥仅参与哈希）。
 func visionModelFingerprint(cfg config.Config) string {
 	entry, ok := cfg.LLM.VisionEntry()
 	if !ok {

@@ -3,9 +3,6 @@
 </template>
 
 <script setup>
-// 羽落：使用 Blender 渲染的 3D 羽毛 16 帧翻转序列（/static/3d/feather-sprite.webp），
-// 每根羽毛按自身相位播放帧 → 真实的“翻滚飘落”。
-// 交互：鼠标划过掀起气流；任意处 plume:burst 事件炸开一簇羽毛；plume:rapture 触发羽落风暴。
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useCelestial } from '../composables/useCelestial.js'
 
@@ -133,7 +130,6 @@ function step(ts, dt) {
 
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i]
-    // 指针气流：靠近时被推开，并顺着划动方向带走
     const dx = p.x - pointer.x
     const dy = p.y - pointer.y
     const d2 = dx * dx + dy * dy

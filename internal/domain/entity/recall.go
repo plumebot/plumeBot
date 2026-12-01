@@ -1,6 +1,6 @@
 package entity
 
-// RecallQuery 是历史召回的归一化查询。From/To 为 Unix 秒，范围左闭右开。
+// RecallQuery 表示历史召回查询，From/To 为左闭右开的 Unix 秒区间。
 type RecallQuery struct {
 	Text            string
 	From            *int64
@@ -9,46 +9,45 @@ type RecallQuery struct {
 	MaxMessages     int
 	Candidates      int
 	MinSimilarity   *float64
-	IndexGeneration int // 服务端锁定的索引代；0 由存储读取当前代
+	IndexGeneration int // 0 表示由存储读取当前代
 }
 
-// RecallScope 是服务端按当前会话和权限算出的可检索会话集合，不接收模型直接提供的范围。
+// RecallScope 表示服务端计算出的可检索会话范围。
 type RecallScope struct {
 	SessionKeys []string
 }
 
 const (
-	RecallSourceMessage      = "message" // 旧索引：单条原始消息
-	RecallSourceSummary      = "summary" // 旧索引：归档摘要
+	RecallSourceMessage      = "message"
+	RecallSourceSummary      = "summary"
 	RecallSourceMessageChunk = "message_chunk"
 	RecallSourceSummaryChunk = "summary_chunk"
 
 	RecallIndexLegacy     = 1
 	RecallIndexChunks     = 2
-	RecallBucketSeconds   = 600 // 与 SQLite 005 迁移的桶边界一致
-	RecallChunkGapSeconds = 120 // 与 SQLite 005 迁移的跨桶重建范围一致
+	RecallBucketSeconds   = 600
+	RecallChunkGapSeconds = 120
 )
 
-// RecallSource 是待构建索引的消息桶或归档摘要；旧索引中的 Message 用于兼容。
+// RecallSource 表示待构建召回索引的消息桶或归档摘要。
 type RecallSource struct {
 	Kind             string
-	ID               int64 // SQLite rowid；不用可能重复/空的 OneBot message_id
+	ID               int64 // SQLite rowid
 	SessionKey       string
 	Version          int64
 	Message          *Message
 	Summary          *Summary
 	BucketStart      int64
-	UnknownMessageID int64 // 非零时独立索引时间未确认的一条消息
+	UnknownMessageID int64 // 非零时独立索引时间未确认的消息
 }
 
-// RecallChunkMessage 是消息桶构建时读取的一条原始消息及其版本。
 type RecallChunkMessage struct {
 	ID      int64
 	Version int64
 	Message Message
 }
 
-// RecallMessageSpan 定位文档 Text 中一条消息的正文，按 Unicode rune、左闭右开计数。
+// RecallMessageSpan 按 Unicode rune 左闭右开区间定位文档中的单条消息。
 type RecallMessageSpan struct {
 	MessageID int64
 	Version   int64
@@ -56,7 +55,6 @@ type RecallMessageSpan struct {
 	ToRune    int
 }
 
-// RecallDocument 是可独立做词法/向量检索的有界内容片段。
 type RecallDocument struct {
 	ID           int64
 	Kind         string
@@ -73,7 +71,6 @@ type RecallDocument struct {
 	MessageSpans []RecallMessageSpan
 }
 
-// RecallMessage 是召回结果中可供模型引用的消息视图。
 type RecallMessage struct {
 	ID        int64
 	Timestamp int64
@@ -81,15 +78,13 @@ type RecallMessage struct {
 	Text      string
 }
 
-// RecallCandidate 是单个词法/向量分支返回的候选；Rank 越小越相关。
 type RecallCandidate struct {
 	Document RecallDocument
-	Rank     int
+	Rank     int // 越小越相关
 	Score    float64
-	Messages []RecallMessage // 原文候选的邻接上下文；摘要候选为空
+	Messages []RecallMessage
 }
 
-// RecallCoverage 描述索引或精确时间范围尚未覆盖的部分。
 type RecallCoverage struct {
 	Indexing         bool
 	UnknownTime      bool
@@ -98,7 +93,6 @@ type RecallCoverage struct {
 	IndexGeneration  int
 }
 
-// RecallItem 是可展示的历史证据；Kind 区分原始对话与摘要。
 type RecallItem struct {
 	Kind      string
 	Messages  []RecallMessage
@@ -107,7 +101,6 @@ type RecallItem struct {
 	EventTo   *int64
 }
 
-// RecallMode 表示本次选定的检索分支；未选定或校验失败时为 none。
 type RecallMode string
 
 const (
@@ -116,7 +109,6 @@ const (
 	RecallModeVector  RecallMode = "vector"
 )
 
-// RecallStatus 表示召回业务结果，不等同于工具调用的执行状态。
 type RecallStatus string
 
 const (
@@ -126,7 +118,7 @@ const (
 	RecallStatusUnavailable RecallStatus = "unavailable"
 )
 
-// RecallDiagnostics 仅供诊断：固定代码与候选数不包含正文、标识或原始错误。
+// RecallDiagnostics 仅包含固定状态码与统计数，不携带消息正文或原始错误。
 type RecallDiagnostics struct {
 	Mode              RecallMode
 	Status            RecallStatus
@@ -138,7 +130,6 @@ type RecallDiagnostics struct {
 	IndexGeneration   int
 }
 
-// RecallResult 是工具可展示的召回结果。
 type RecallResult struct {
 	Items       []RecallItem
 	Partial     bool
@@ -146,7 +137,6 @@ type RecallResult struct {
 	Diagnostics RecallDiagnostics
 }
 
-// RecallVector 是一个文档在特定模型空间中的向量。
 type RecallVector struct {
 	DocumentID     int64
 	ContentVersion int64
