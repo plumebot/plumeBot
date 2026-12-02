@@ -19,16 +19,23 @@ import (
 const (
 	DefaultTokenURL = "https://bots.qq.com/app/getAppAccessToken"
 
-	tokenRefreshSkew        = 60 * time.Second
-	defaultTokenHTTPTimeout = 10 * time.Second
-	maxTokenRespBytes       = 64 << 10 // 64 KiB
+	tokenRefreshSkew              = 60 * time.Second
+	tokenPreRefreshSkew           = 120 * time.Second
+	minTokenPreRefreshTTL         = 180 * time.Second
+	defaultPreRefreshRetryInitial = 5 * time.Second
+	defaultPreRefreshRetryMax     = 30 * time.Second
+	defaultTokenHTTPTimeout       = 10 * time.Second
+	maxTokenRespBytes             = 64 << 10 // 64 KiB
 )
 
 // TokenSourceOptions 配置 TokenSource 的可选参数。
 type TokenSourceOptions struct {
-	TokenURL   string
-	HTTPClient *http.Client
-	Now        func() time.Time
+	TokenURL               string
+	HTTPClient             *http.Client
+	Now                    func() time.Time
+	PreRefreshLead         time.Duration
+	PreRefreshMinTTL       time.Duration
+	PreRefreshRetryBackoff time.Duration
 }
 
 type tokenFlight struct {
@@ -39,16 +46,23 @@ type tokenFlight struct {
 
 // TokenSource 管理 QQBot AppAccessToken 的缓存、单飞刷新与提前续期。
 type TokenSource struct {
-	appID        string
-	clientSecret string
-	tokenURL     string
-	httpClient   *http.Client
-	nowFn        func() time.Time
+	appID                  string
+	clientSecret           string
+	tokenURL               string
+	httpClient             *http.Client
+	nowFn                  func() time.Time
+	preRefreshLead         time.Duration
+	preRefreshMinTTL       time.Duration
+	preRefreshRetryInitial time.Duration
+	preRefreshRetryMax     time.Duration
+	refreshNotifyCh        chan struct{}
 
-	mu          sync.Mutex
-	accessToken string
-	expiresAt   time.Time
-	inflight    *tokenFlight
+	mu           sync.Mutex
+	accessToken  string
+	expiresAt    time.Time
+	preRefreshAt time.Time
+	tokenGen     uint64
+	inflight     *tokenFlight
 }
 
 func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*TokenSource, error) {
@@ -71,19 +85,40 @@ func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*To
 	}
 	httpClient := opt.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultTokenHTTPTimeout}
+		httpClient = newDefaultHTTPClient(defaultTokenHTTPTimeout)
 	}
 	nowFn := opt.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	preRefreshLead := opt.PreRefreshLead
+	if preRefreshLead <= 0 {
+		preRefreshLead = tokenPreRefreshSkew
+	}
+	preRefreshMinTTL := opt.PreRefreshMinTTL
+	if preRefreshMinTTL <= 0 {
+		preRefreshMinTTL = minTokenPreRefreshTTL
+	}
+	retryInitial := opt.PreRefreshRetryBackoff
+	if retryInitial <= 0 {
+		retryInitial = defaultPreRefreshRetryInitial
+	}
+	retryMax := defaultPreRefreshRetryMax
+	if retryMax < retryInitial {
+		retryMax = retryInitial
+	}
 
 	return &TokenSource{
-		appID:        appID,
-		clientSecret: clientSecret,
-		tokenURL:     tokenURL,
-		httpClient:   httpClient,
-		nowFn:        nowFn,
+		appID:                  appID,
+		clientSecret:           clientSecret,
+		tokenURL:               tokenURL,
+		httpClient:             httpClient,
+		nowFn:                  nowFn,
+		preRefreshLead:         preRefreshLead,
+		preRefreshMinTTL:       preRefreshMinTTL,
+		preRefreshRetryInitial: retryInitial,
+		preRefreshRetryMax:     retryMax,
+		refreshNotifyCh:        make(chan struct{}, 1),
 	}, nil
 }
 
@@ -127,11 +162,165 @@ func (t *TokenSource) Invalidate(failedToken string) {
 		return
 	}
 	t.mu.Lock()
+	changed := false
 	if t.accessToken == failedToken {
 		t.accessToken = ""
 		t.expiresAt = time.Time{}
+		t.preRefreshAt = time.Time{}
+		t.tokenGen++
+		changed = true
 	}
 	t.mu.Unlock()
+	if changed {
+		t.notifyRefreshSchedule()
+	}
+}
+
+// RunAutoRefresh 在后台静默预刷新即将过期的凭证，随 ctx 取消退出。
+func (t *TokenSource) RunAutoRefresh(ctx context.Context) {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	var observedGen uint64
+	var retryBackoff time.Duration
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		t.mu.Lock()
+		if t.accessToken == "" || t.preRefreshAt.IsZero() {
+			t.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.refreshNotifyCh:
+				continue
+			}
+		}
+
+		gen := t.tokenGen
+		preAt := t.preRefreshAt
+		expAt := t.expiresAt
+		now := t.nowFn()
+		if !now.Before(expAt) {
+			t.preRefreshAt = time.Time{}
+			t.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.refreshNotifyCh:
+				continue
+			}
+		}
+		if gen != observedGen {
+			observedGen = gen
+			retryBackoff = 0
+		}
+		waitDur := preAt.Sub(now)
+		t.mu.Unlock()
+
+		if waitDur > 0 {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(waitDur)
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.refreshNotifyCh:
+				continue
+			case <-timer.C:
+			}
+		}
+
+		err := t.proactiveRefreshOnce(ctx, gen)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			continue
+		}
+
+		if retryBackoff <= 0 {
+			retryBackoff = t.preRefreshRetryInitial
+		} else {
+			retryBackoff = nextBackoff(retryBackoff, t.preRefreshRetryMax)
+		}
+
+		t.mu.Lock()
+		if t.tokenGen == gen && t.accessToken != "" {
+			nextAt := t.nowFn().Add(retryBackoff)
+			if nextAt.Before(t.expiresAt) {
+				t.preRefreshAt = nextAt
+			} else {
+				t.preRefreshAt = time.Time{}
+			}
+		}
+		t.mu.Unlock()
+	}
+}
+
+func (t *TokenSource) proactiveRefreshOnce(ctx context.Context, expectedGen uint64) error {
+	t.mu.Lock()
+	if t.tokenGen != expectedGen || t.accessToken == "" {
+		t.mu.Unlock()
+		return nil
+	}
+	if !t.nowFn().Before(t.expiresAt) {
+		t.preRefreshAt = time.Time{}
+		t.mu.Unlock()
+		return nil
+	}
+	if t.inflight != nil {
+		flight := t.inflight
+		t.mu.Unlock()
+		_, err := waitTokenFlight(ctx, flight)
+		return err
+	}
+
+	flight := &tokenFlight{done: make(chan struct{})}
+	t.inflight = flight
+	t.mu.Unlock()
+
+	go t.refreshFlight(flight)
+	_, err := waitTokenFlight(ctx, flight)
+	return err
+}
+
+func (t *TokenSource) calcPreRefreshAt(now time.Time, ttl time.Duration, expiresAt time.Time) time.Time {
+	if ttl <= t.preRefreshMinTTL {
+		return time.Time{}
+	}
+	preRefreshTTL := ttl - t.preRefreshLead
+	if preRefreshTTL <= 0 {
+		return time.Time{}
+	}
+	candidate := now.Add(preRefreshTTL)
+	if !candidate.Before(expiresAt) {
+		return time.Time{}
+	}
+	return candidate
+}
+
+func (t *TokenSource) notifyRefreshSchedule() {
+	if t.refreshNotifyCh == nil {
+		return
+	}
+	select {
+	case t.refreshNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func waitTokenFlight(ctx context.Context, flight *tokenFlight) (string, error) {
@@ -154,6 +343,7 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 	tok, expiresIn, err := t.requestToken(reqCtx)
 
 	t.mu.Lock()
+	notify := false
 	if err == nil {
 		now := t.nowFn()
 		ttl := time.Duration(expiresIn) * time.Second
@@ -166,6 +356,9 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 		}
 		t.accessToken = tok
 		t.expiresAt = now.Add(effectiveTTL)
+		t.preRefreshAt = t.calcPreRefreshAt(now, ttl, t.expiresAt)
+		t.tokenGen++
+		notify = true
 		logger.Debug("QQBot access_token 刷新成功",
 			logger.S("app_id", t.appID),
 			logger.I64("expires_in", expiresIn))
@@ -179,6 +372,9 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 	t.inflight = nil
 	close(flight.done)
 	t.mu.Unlock()
+	if notify {
+		t.notifyRefreshSchedule()
+	}
 }
 
 type tokenRequestPayload struct {

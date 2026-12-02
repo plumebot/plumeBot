@@ -1,6 +1,7 @@
 package qqbot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -280,4 +281,246 @@ func TestTokenSourceShortExpiresInClampsMinimumTTL(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "超过上限") {
 		t.Fatalf("expected oversized response error, got %v", err)
 	}
+}
+
+func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
+	t.Run("后台静默预刷新在过期前无感更新凭证", func(t *testing.T) {
+		var callCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := callCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = fmt.Fprint(w, `{"access_token":"pre-tok-1","expires_in":2}`)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"access_token":"pre-tok-%d","expires_in":7200}`, n)
+		}))
+		defer srv.Close()
+
+		ts, err := NewTokenSource("app-pre", "sec-pre", TokenSourceOptions{
+			TokenURL:               srv.URL,
+			HTTPClient:             srv.Client(),
+			PreRefreshMinTTL:       1 * time.Second,
+			PreRefreshLead:         1950 * time.Millisecond,
+			PreRefreshRetryBackoff: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		bgDone := make(chan struct{})
+		go func() {
+			defer close(bgDone)
+			ts.RunAutoRefresh(bgCtx)
+		}()
+		t.Cleanup(func() {
+			bgCancel()
+			<-bgDone
+		})
+
+		tok1, err := ts.Token(t.Context())
+		if err != nil || tok1 != "pre-tok-1" || callCount.Load() != 1 {
+			t.Fatalf("initial Token mismatch: tok=%q calls=%d err=%v", tok1, callCount.Load(), err)
+		}
+
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			tok, tokErr := ts.Token(t.Context())
+			if tokErr != nil {
+				t.Fatalf("unexpected Token error during pre-refresh: %v", tokErr)
+			}
+			if tok == "pre-tok-2" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		tok2, err := ts.Token(t.Context())
+		if err != nil || tok2 != "pre-tok-2" {
+			t.Fatalf("expected silent pre-refreshed token pre-tok-2, got %q err=%v (calls=%d)", tok2, err, callCount.Load())
+		}
+		if callCount.Load() != 2 {
+			t.Fatalf("expected exactly 2 HTTP calls (initial + pre-refresh), got %d", callCount.Load())
+		}
+
+		bgCancel()
+		select {
+		case <-bgDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("RunAutoRefresh did not exit promptly on ctx cancel")
+		}
+	})
+
+	t.Run("预刷新瞬时失败按退避重试并在有效期内恢复", func(t *testing.T) {
+		var callCount atomic.Int32
+		failedOnce := make(chan struct{})
+		var failOnce sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := callCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			switch n {
+			case 1:
+				_, _ = fmt.Fprint(w, `{"access_token":"retry-tok-1","expires_in":2}`)
+			case 2:
+				failOnce.Do(func() { close(failedOnce) })
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = fmt.Fprint(w, `{"code":500,"message":"transient failure"}`)
+			default:
+				_, _ = fmt.Fprint(w, `{"access_token":"retry-tok-2","expires_in":7200}`)
+			}
+		}))
+		defer srv.Close()
+
+		ts, err := NewTokenSource("app-retry", "sec-retry", TokenSourceOptions{
+			TokenURL:               srv.URL,
+			HTTPClient:             srv.Client(),
+			PreRefreshMinTTL:       1 * time.Second,
+			PreRefreshLead:         1960 * time.Millisecond,
+			PreRefreshRetryBackoff: 25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		bgDone := make(chan struct{})
+		go func() {
+			defer close(bgDone)
+			ts.RunAutoRefresh(bgCtx)
+		}()
+		t.Cleanup(func() {
+			bgCancel()
+			<-bgDone
+		})
+
+		tok1, err := ts.Token(t.Context())
+		if err != nil || tok1 != "retry-tok-1" {
+			t.Fatalf("initial Token mismatch: tok=%q err=%v", tok1, err)
+		}
+
+		select {
+		case <-failedOnce:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for first pre-refresh failure")
+		}
+
+		// 预刷新失败期间前台读取仍应命中旧有效凭证且不报错。
+		stillValid, err := ts.Token(t.Context())
+		if err != nil || stillValid == "" {
+			t.Fatalf("expected valid cached token during transient pre-refresh failure, got tok=%q err=%v", stillValid, err)
+		}
+
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			tok, tokErr := ts.Token(t.Context())
+			if tokErr != nil {
+				t.Fatalf("unexpected Token error: %v", tokErr)
+			}
+			if tok == "retry-tok-2" {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		tok2, err := ts.Token(t.Context())
+		if err != nil || tok2 != "retry-tok-2" || callCount.Load() != 3 {
+			t.Fatalf("expected backoff retry recovery to retry-tok-2 in 3 calls, got tok=%q calls=%d err=%v", tok2, callCount.Load(), err)
+		}
+	})
+
+	t.Run("预刷新持续失败越过expiresAt后停止后台轮询并落回同步兜底", func(t *testing.T) {
+		var callCount atomic.Int32
+		var failAll atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := callCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = fmt.Fprint(w, `{"access_token":"fb-tok-1","expires_in":1}`)
+				return
+			}
+			if failAll.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = fmt.Fprint(w, `{"code":502,"message":"upstream down"}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"access_token":"fb-tok-sync","expires_in":7200}`)
+		}))
+		defer srv.Close()
+
+		ts, err := NewTokenSource("app-fb", "sec-fb", TokenSourceOptions{
+			TokenURL:               srv.URL,
+			HTTPClient:             srv.Client(),
+			PreRefreshMinTTL:       500 * time.Millisecond,
+			PreRefreshLead:         960 * time.Millisecond,
+			PreRefreshRetryBackoff: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		bgDone := make(chan struct{})
+		go func() {
+			defer close(bgDone)
+			ts.RunAutoRefresh(bgCtx)
+		}()
+		t.Cleanup(func() {
+			bgCancel()
+			<-bgDone
+		})
+
+		failAll.Store(true)
+		tok1, err := ts.Token(t.Context())
+		if err != nil || tok1 != "fb-tok-1" {
+			t.Fatalf("initial Token mismatch: tok=%q err=%v", tok1, err)
+		}
+
+		// expires_in=1 的 expiresAt 在 +500ms；预刷新在 +40ms 与 +240ms 失败两次后下一次退避 (+640ms) 越界应停止后台重试。
+		time.Sleep(560 * time.Millisecond)
+		callsAfterExpiry := callCount.Load()
+		if callsAfterExpiry < 2 || callsAfterExpiry > 3 {
+			t.Fatalf("expected bounded pre-refresh retries (2..3 total calls) before falling back, got %d", callsAfterExpiry)
+		}
+		// 再静默等待一段，确认越过 expiresAt 后不再空转重试。
+		time.Sleep(150 * time.Millisecond)
+		if callCount.Load() != callsAfterExpiry {
+			t.Fatalf("expected background pre-refresh to stop after expiresAt, calls grew from %d to %d", callsAfterExpiry, callCount.Load())
+		}
+
+		// 服务端恢复后，前台 Token(ctx) 触发同步兜底刷新成功。
+		failAll.Store(false)
+		tokSync, err := ts.Token(t.Context())
+		if err != nil || tokSync != "fb-tok-sync" {
+			t.Fatalf("expected sync fallback token fb-tok-sync, got tok=%q err=%v", tokSync, err)
+		}
+		if callCount.Load() != callsAfterExpiry+1 {
+			t.Fatalf("expected 1 sync fallback call, got total=%d (before=%d)", callCount.Load(), callsAfterExpiry)
+		}
+	})
+
+	t.Run("短TTL不高于阈值时不安排后台预刷新", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"short-no-pre","expires_in":180}`)
+		}))
+		defer srv.Close()
+
+		ts, err := NewTokenSource("app-nopre", "sec-nopre", TokenSourceOptions{
+			TokenURL:   srv.URL,
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ts.Token(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ts.mu.Lock()
+		preAt := ts.preRefreshAt
+		ts.mu.Unlock()
+		if !preAt.IsZero() {
+			t.Fatalf("expected zero preRefreshAt for ttl=180s <= 180s threshold, got %v", preAt)
+		}
+	})
 }

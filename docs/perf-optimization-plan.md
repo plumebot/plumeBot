@@ -1,6 +1,6 @@
 # PlumeBot 第十一阶段：后台索引、存储瘦身与通信链路性能优化计划书
 
-> 状态：**进行中（P11-001～P11-002 已完成，P11-003 待执行）**
+> 状态：**已完成（P11-001～P11-003 全部完结）**
 > 日期：2026-12-02
 > 关联文档：[architecture.md](architecture.md)、[roadmap.md](roadmap.md)、[CLAUDE.md](../CLAUDE.md)
 > 本文档只做**性能归因、SQL 与存储瘦身设计、调度生命周期、通信链优化及分批验证规划**，不含业务代码实现。
@@ -174,7 +174,7 @@ flowchart TB
 |---|---|---|---|:-:|
 | **第一批** | `P11-001` | `internal/domain`<br>`internal/infra/sqlite` | **召回 SQL 执行计划重构、无 BLOB 覆盖索引与旧代派生存储瘦身**：<br>① 新增迁移 `011_recall_perf_and_gc.sql`（`CASE` 视图重写、`idx_recall_vectors_ready` / `idx_recall_documents_gen2`、存量 `active_generation=2` 即时清理）；<br>② 重构 `queries.go` 中 `sqlListPendingRecallChunkVectors` / `sqlActivateRecallChunks` / `sqlRecallCoverageWithVectors` / `sqlListDirtyRecallChunkSources`；<br>③ 扩展 `domain.RecallIndexStore` 与 `sqlite.Storage` 实现 `ActiveRecallGeneration`、`LatestRecallVectorDimensions` 与 `PruneLegacyRecallIndex`（FTS5 `optimize` + 事务外 `VACUUM` + `wal_checkpoint(TRUNCATE)`）；<br>④ 新增 `EXPLAIN QUERY PLAN` 守卫单测与磁盘体积缩减单测；全量 `go build/vet/test -race ./...` 全绿。 | ✅ |
 | **第二批** | `P11-002` | `internal/domain`<br>`internal/service/memory`<br>`internal/service/event`<br>`internal/infra/sqlite`<br>`internal/infra/ai`<br>`cmd/bot` | **`RecallIndexer` 脏标记门控与事件唤醒 + `PluginScheduler` 空表零轮询**：<br>① 修复 `RecallIndexer` `activated` 状态机，落地 `vectorDirty` 门控、`Notify()` 唤醒、60s 空闲兜底、维数预热与二代切换宽限期后触发 `PruneLegacyRecallIndex`；<br>② `cmd/bot` 将消息入库/回填与摘要保存路径接入 `RecallIndexer.Notify()`；<br>③ 新增 `NextPluginScheduleFireAt`，改造 `PluginScheduler` 空表阻塞等待 `wakeCh`；<br>④ 单测验证稳态空闲 `0` 次全表向量扫描与 `0` 次插件定时轮询，写入后即时唤醒；全量 `go build/vet/test -race ./...` 全绿。 | ✅ |
-| **第三批** | `P11-003` | `internal/infra/qqbot`<br>`CLAUDE.md`<br>`docs/roadmap.md`<br>`docs/architecture.md`<br>`docs/perf-optimization-plan.md` | **QQBot 凭证后台预刷新、`/gateway` 接入点缓存、连接池调优与台账收官**：<br>① `TokenSource` 新增生命周期绑定后台预刷新（`ttl - 120s`），保持既有 `ttl - 60s` 边界与虚拟时钟单测全绿；<br>② `Gateway` 缓存 `gwURL`（`15m` TTL，`opReconnect` 直连，握手失败或 `!sessionHealthy` 立即失效）；<br>③ `TokenSource` / `OpenAPIClient` 默认 HTTP `Transport` 连接池保活调优；<br>④ 补齐 `qqbot` 预刷新与网关缓存单测，更新 `CLAUDE.md` 与文档台账并全量 `go build/vet/test -race ./...` 验收收官。 | ⏳ |
+| **第三批** | `P11-003` | `internal/infra/qqbot`<br>`CLAUDE.md`<br>`docs/roadmap.md`<br>`docs/architecture.md`<br>`docs/perf-optimization-plan.md` | **QQBot 凭证后台预刷新、`/gateway` 接入点缓存、连接池调优与台账收官**：<br>① `TokenSource` 新增生命周期绑定后台预刷新（`ttl - 120s`），保持既有 `ttl - 60s` 边界与虚拟时钟单测全绿；<br>② `Gateway` 缓存 `gwURL`（`15m` TTL，`opReconnect` 直连，握手失败或 `!sessionHealthy` 立即失效）；<br>③ `TokenSource` / `OpenAPIClient` 默认 HTTP `Transport` 连接池保活调优；<br>④ 补齐 `qqbot` 预刷新与网关缓存单测，更新 `CLAUDE.md` 与文档台账并全量 `go build/vet/test -race ./...` 验收收官。 | ✅ |
 
 ---
 

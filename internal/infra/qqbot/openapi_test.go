@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -210,5 +211,45 @@ func TestOpenAPIClientUTF8ErrorTruncationAndMaxBytes(t *testing.T) {
 	err = client.Get(ctx, "/v2/oversized", nil)
 	if err == nil || !strings.Contains(err.Error(), "超过上限") {
 		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}
+
+func TestDefaultHTTPTransportPooling(t *testing.T) {
+	ts, err := NewTokenSource("app-pool", "sec-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts.httpClient == nil || ts.httpClient.Timeout != defaultTokenHTTPTimeout {
+		t.Fatalf("unexpected TokenSource default httpClient: %+v", ts.httpClient)
+	}
+	tsTr, ok := ts.httpClient.Transport.(*http.Transport)
+	if !ok || tsTr == nil {
+		t.Fatalf("expected TokenSource default transport to be *http.Transport, got %T", ts.httpClient.Transport)
+	}
+	if tsTr == http.DefaultTransport {
+		t.Fatal("TokenSource default transport must be cloned, not global http.DefaultTransport")
+	}
+	if tsTr.IdleConnTimeout != 5*time.Minute || tsTr.MaxIdleConnsPerHost != 4 || !tsTr.ForceAttemptHTTP2 {
+		t.Fatalf("unexpected TokenSource transport pool settings: idle=%v maxPerHost=%d h2=%v",
+			tsTr.IdleConnTimeout, tsTr.MaxIdleConnsPerHost, tsTr.ForceAttemptHTTP2)
+	}
+
+	api, err := NewOpenAPIClient("app-pool", ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if api.httpClient == nil || api.httpClient.Timeout != defaultOpenAPITimeout {
+		t.Fatalf("unexpected OpenAPIClient default httpClient: %+v", api.httpClient)
+	}
+	apiTr, ok := api.httpClient.Transport.(*http.Transport)
+	if !ok || apiTr == nil {
+		t.Fatalf("expected OpenAPIClient default transport to be *http.Transport, got %T", api.httpClient.Transport)
+	}
+	if apiTr == http.DefaultTransport || apiTr == tsTr {
+		t.Fatal("OpenAPIClient default transport must be an independently cloned *http.Transport")
+	}
+	if apiTr.IdleConnTimeout != 5*time.Minute || apiTr.MaxIdleConnsPerHost != 4 || !apiTr.ForceAttemptHTTP2 {
+		t.Fatalf("unexpected OpenAPIClient transport pool settings: idle=%v maxPerHost=%d h2=%v",
+			apiTr.IdleConnTimeout, apiTr.MaxIdleConnsPerHost, apiTr.ForceAttemptHTTP2)
 	}
 }

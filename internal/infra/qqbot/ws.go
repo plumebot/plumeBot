@@ -49,6 +49,7 @@ const (
 	defaultHelloTimeout       = 10 * time.Second
 	defaultWSWriteTimeout     = 5 * time.Second
 	defaultHeartbeatFallback  = 41250 * time.Millisecond
+	gatewayURLCacheTTL        = 15 * time.Minute
 )
 
 // DispatchEvent 表示网关下发的单条业务事件。
@@ -73,8 +74,10 @@ type GatewayOptions struct {
 	DrainTimeout      time.Duration
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
-	ReconnectDelay    time.Duration
-	HelloTimeout      time.Duration
+	ReconnectDelay     time.Duration
+	HelloTimeout       time.Duration
+	GatewayURLCacheTTL time.Duration
+	Now                func() time.Time
 }
 
 type wsPayload struct {
@@ -129,17 +132,19 @@ type Gateway struct {
 	tokenSource *TokenSource
 	opts        GatewayOptions
 
-	mu              sync.RWMutex
-	handler         DispatchHandler
-	sessionID       string
-	botUserID       string
-	lastSeq         int64
-	hasSeq          bool
-	started         bool
-	closed          bool
-	closeOnce       sync.Once
-	closeCh         chan struct{}
-	lastACKUnixNano atomic.Int64
+	mu                 sync.RWMutex
+	handler            DispatchHandler
+	sessionID          string
+	botUserID          string
+	lastSeq            int64
+	hasSeq             bool
+	cachedGatewayURL   string
+	cachedGatewayURLAt time.Time
+	started            bool
+	closed             bool
+	closeOnce          sync.Once
+	closeCh            chan struct{}
+	lastACKUnixNano    atomic.Int64
 }
 
 func NewGateway(api *OpenAPIClient, tokenSource *TokenSource, handler DispatchHandler, opts ...GatewayOptions) (*Gateway, error) {
@@ -187,6 +192,12 @@ func NewGateway(api *OpenAPIClient, tokenSource *TokenSource, handler DispatchHa
 	}
 	if opt.HelloTimeout <= 0 {
 		opt.HelloTimeout = defaultHelloTimeout
+	}
+	if opt.GatewayURLCacheTTL <= 0 {
+		opt.GatewayURLCacheTTL = gatewayURLCacheTTL
+	}
+	if opt.Now == nil {
+		opt.Now = time.Now
 	}
 
 	return &Gateway{
@@ -289,10 +300,18 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 	}()
 
+	var tokenRefreshWG sync.WaitGroup
+	tokenRefreshWG.Add(1)
+	go func() {
+		defer tokenRefreshWG.Done()
+		g.tokenSource.RunAutoRefresh(loopCtx)
+	}()
+
 	backoff := g.opts.InitialBackoff
+	resumeFastPath := false
 
 	for !g.shouldStop(loopCtx) {
-		gwURL, err := g.api.GatewayURL(loopCtx)
+		gwURL, err := g.resolveGatewayURL(loopCtx, resumeFastPath)
 		if err != nil {
 			if g.shouldStop(loopCtx) {
 				break
@@ -323,6 +342,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 			_ = resp.Body.Close()
 		}
 		if err != nil {
+			g.clearGatewayURLCache()
+			resumeFastPath = false
 			if g.shouldStop(loopCtx) {
 				break
 			}
@@ -338,9 +359,13 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 
 		action, sessionHealthy := g.serveConn(loopCtx, conn, tok, dispatchCh)
+		if !sessionHealthy {
+			g.clearGatewayURLCache()
+		}
 		if sessionHealthy {
 			backoff = g.opts.InitialBackoff
 		}
+		resumeFastPath = action == connActionReconnectImmediate && sessionHealthy && g.SessionID() != ""
 		if g.shouldStop(loopCtx) {
 			break
 		}
@@ -358,6 +383,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 	}
 
+	loopCancel()
+	tokenRefreshWG.Wait()
 	close(dispatchCh)
 
 	workersDone := make(chan struct{})
@@ -572,7 +599,7 @@ func (g *Gateway) serveConn(
 		case opInvalidSession:
 			logger.Warn("QQBot Gateway 收到 Invalid Session (op=9)，清空会话并退避重连")
 			g.clearSession()
-			return connActionBackoff, sessionHealthy
+			return connActionBackoff, false
 		}
 	}
 }
@@ -694,6 +721,42 @@ func (g *Gateway) clearSession() {
 	g.sessionID = ""
 	g.lastSeq = 0
 	g.hasSeq = false
+	g.mu.Unlock()
+}
+
+func (g *Gateway) resolveGatewayURL(ctx context.Context, allowStaleForResume bool) (string, error) {
+	now := g.opts.Now()
+	g.mu.RLock()
+	cached := g.cachedGatewayURL
+	cachedAt := g.cachedGatewayURLAt
+	sessID := g.sessionID
+	g.mu.RUnlock()
+
+	if cached != "" {
+		if allowStaleForResume && sessID != "" {
+			return cached, nil
+		}
+		if !cachedAt.IsZero() && !now.Before(cachedAt) && now.Sub(cachedAt) < g.opts.GatewayURLCacheTTL {
+			return cached, nil
+		}
+	}
+
+	gwURL, err := g.api.GatewayURL(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	g.mu.Lock()
+	g.cachedGatewayURL = gwURL
+	g.cachedGatewayURLAt = g.opts.Now()
+	g.mu.Unlock()
+	return gwURL, nil
+}
+
+func (g *Gateway) clearGatewayURLCache() {
+	g.mu.Lock()
+	g.cachedGatewayURL = ""
+	g.cachedGatewayURLAt = time.Time{}
 	g.mu.Unlock()
 }
 

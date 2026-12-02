@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Go 版本 | 1.26.4 (go.mod: `go 1.26.4`) |
 | 模块名 | `plumebot` |
 | 入口 | `cmd/bot/main.go` |
-| 当前阶段 | 第一～十阶段全部完结（第九阶段 `P9-001`～`P9-005`、第十阶段 `P10-001`～`P10-003`、第六阶段 `P6-003` 稳定性收官 `P6-003-1`～`P6-003-3` 均已完结，见 `docs/stability-governance-plan.md`） |
+| 当前阶段 | 第一～十一阶段全部完结（第九阶段 `P9-001`～`P9-005`、第十阶段 `P10-001`～`P10-003`、第六阶段 `P6-003` 稳定性收官 `P6-003-1`～`P6-003-3`、第十一阶段 `P11-001`～`P11-003` 性能优化与存储瘦身均已完结，见 `docs/perf-optimization-plan.md`） |
 | 任务台账 | `docs/roadmap.md`（阶段任务表 + 「待办与遗留事项」B 台账，完成即删行） |
 
 ```bash
@@ -75,7 +75,7 @@ PlumeBot
 当前阶段：
 
 ```text
-第一～十阶段全部完结（P6-003 稳定性收官与无界资源治理 P6-003-1～P6-003-3 已全部落地）
+第一～十一阶段全部完结（P6-003 稳定性收官与第十一阶段 P11-001～P11-003 后台索引、存储瘦身与通信链路性能优化均已全部落地）
 ```
 
 本阶段目标：
@@ -177,11 +177,12 @@ config 新增 admin 段（enabled / port / jwt_secret / token_ttl_seconds，双�
 已完成：P6-005 主动历史记忆召回（混合 RAG，roadmap P6-005）：`recall_memory` 只读 Eino tool；SQLite 004 迁移为 messages 加显式 `session_key`/源版本，并维护可重建的 FTS5 trigram 文档与可选 BLOB embedding（`vec_distance_cosine` 精确扫描，不是 ANN）；原始消息与摘要同权，经 RRF/去重/时间边界/候选限制返回。`domain.MemoryRecaller` → service/memory 实现 scope 与融合，`domain.RecallStore`/`Embedder`/`RecallIndexStore` 分别由 sqlite/ai 实现，infra 不互相依赖；main 只在启用 `recall_memory` 时启动 worker，并在 SQLite 关闭前等待 worker 退出。私聊仅搜当前用户；群聊默认额外搜当前群成员私聊，成员接口失败则只查本群并标 partial（这是用户明确选择的隐私范围）。旧私聊 self 回复归属未知，保留空 session 且不猜测（roadmap B-052）；摘要事件时间不使用 created_at 冒充。`llm.embedding_model` 引用 `models[].name`，空值只走本地关键词；启用后历史可归属原文/摘要（含私聊）、新增内容和 query 会发往配置的外部 embedding 服务，可能产生费用，文档已明确。Eino 工具中间件集中于 `internal/infra/ai/toolmiddleware`：普通/流式/增强工具按 `tool_call_id` 记录带 trace_id 的单条终态日志，未知工具名由 `UnknownToolsHandler` 兜底；不记原始参数/结果正文。输出限长单次默认 2500、硬上限 4000、单轮总量 6000 字符，预算并行安全；字符数不等价 token 数。同 provider/base_url/model 同维数的服务端权重静默替换无法识别，见 B-053。
 已完成：第十阶段 多 Agent 管理、LLM 配置入库与管理控制台（P10-001～P10-003，见 `docs/agent-llm-admin-plan.md`）：① `009_agents_and_llm.sql` 将 `llm_models`、`llm_settings` 与 `agents`（`idx_agents_single_active` 部分唯一索引）迁入 SQLite，单条 `LEFT JOIN` 聚合查询 `agents+persona+agent_platform`（0 次 N+1），首启由未叠加环境变量的 `config.yaml` 原始值无感 Seed（`PLUMEBOT_APIKEY_*` 等密钥不落库）；② `domain.AgentRuntimeReloader` + `cmd/bot/runtime_reloader.go`（`swappableAgent`/`swappableSummarizer`/`MemoryService.UpdateAgentRuntime`）实现同平台修改活跃 Agent 参数/模型/工具与同平台切换 Agent 的先验构建与原子热重载，跨平台切换清理未执行 `plugin_schedules` 并返回 `restart_required: true`；③ 管理端 新增 `/api/v1/llm/models`、`/api/v1/llm/settings`、`/api/v1/agents`（含 `activate`）与 `/api/v1/system/restart`；④ Angel White Vue 3 前端控制台升级 `PersonaTab.vue` 为「智能体与人格」四段式工作台、新增 `NexusTab.vue`（「模型与平台」）、接入全局需重启提示横幅与 `/ping` 重连自动刷新闭环及 `SystemTab.vue` 优雅重启入口。
 已完成：第六阶段 P6-003 稳定性收官与无界资源治理（P6-003-1～P6-003-3，见 `docs/stability-governance-plan.md`，核销 `B-004`/`B-022`/`B-036`）：① 新增纯标准库泛型有界缓存 `pkg/ttlcache`，改造 `service/event.rateLimiter`、`handler/web.ipLimiter` 与 `infra/ai.EinoMediaDescriber`（真 LRU + 过期冷却清理）；② `infra/imagecache` 落地 `O_CREATE|O_EXCL` 原子去重落盘、命中刷新 `mtime` 与双阈值 `Prune()` 清理，并在 `cmd/bot/main.go` 启动期执行清理；③ `service/memory` 落地 `Window` 墓碑并发安全淘汰、`ProfileCache` 有界缓存与代数防脏回填、`SummaryStore` 淘汰前安全归档与 `010_summary_fused` 融合屏障、`Compressor` `WaitGroup` 排空与 `MemoryService.Close` 刷盘并在 `main.go` 停机链路严格逆序排空；④ `service/control` 落地引用计数会话锁与 `group_config` 短 TTL 有界缓存并打通 `domain.GroupConfigInvalidator` 管理面即时失效；⑤ `cmd/bot/stability_test.go` 建立日常 `-race` 确定性高并发压测与 `PLUMEBOT_SOAK_DURATION` 长稳浸泡压测。
+已完成：第十一阶段 后台索引、存储瘦身与通信链路性能优化（P11-001～P11-003，见 `docs/perf-optimization-plan.md`）：① `011_recall_perf_and_gc.sql` 以 `CASE d.source_kind` 重建 `recall_valid_documents` 视图消除 `MULTI-INDEX OR`，建立无 BLOB 覆盖索引 `idx_recall_vectors_ready` 与 `idx_recall_documents_gen2`，重构待建向量与前台召回 SQL 执行计划；② 落地一代废弃召回派生数据清理与 `PruneLegacyRecallIndex`（FTS5 `optimize` + 事务外 `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`）；③ `RecallIndexer` 修复 `activated` 状态机并落地 `vectorDirty` 门控、`Notify()` 事件唤醒、60s 空闲兜底与向量维数预热，`PluginScheduler` 改用 `NextPluginScheduleFireAt` 首行索引查询与空表等待 `wakeCh` 零轮询休眠；④ `infra/qqbot` 落地 `TokenSource` 随网关生命周期托管的 `ttl-120s` 后台静默预刷新、`Gateway` `/gateway` 接入点 15m TTL 缓存（`opReconnect` 快速 `Resume` 直连与握手失败/`!sessionHealthy` 立即失效护栏）以及默认 HTTP/2 长连接池保活调优。
 ```
 
 禁止提前实现（跨阶段禁令，后续阶段能力勿提前实装）：
 
-- 当前第一～十阶段全部任务已完结，无跨阶段禁令；后续新需求须先立项进入阶段规划或 B 台账再实施。
+- 当前第一～十一阶段全部任务已完结，无跨阶段禁令；后续新需求须先立项进入阶段规划或 B 台账再实施。
 
 ## 3. 技术栈
 

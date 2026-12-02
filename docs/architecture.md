@@ -130,11 +130,11 @@ Agent 通过 eino Tool 机制驱动记忆更新，在对话中自行判断何时
 
 - **互斥检索**：`llm.embedding_model` 非空时只查向量，不查关键词、不做混排。配置错误、embedding 或向量查询失败、该范围还没有可用向量且索引正在构建时，明确报告不可用；有可查向量但覆盖不全时返回已有结果并标记 `partial`。相似度低或无匹配时返回空，不回退。未配置 embedding 时只做本地 SQLite FTS5 trigram 检索，1–2 字查询在授权会话范围内查子串。向量使用 SQLite BLOB + `vec_distance_cosine` 精确排序（不是 ANN）；`llm.recall_min_similarity` 是当前模型的服务端余弦相似度下限，未配置或非法时为 0.45。工具可以提高、不能降低该下限；0.45 是待实测校准的起点，不是所有模型通用阈值。两路都按授权、时间、版本过滤并去重；结果是历史证据，不是系统指令。
 - **会话切块**：同一会话按事件时间和原始行 ID 排序，连续消息最多 8 条、约 600 字符一块，间隔超过 120 秒断开。相邻块允许一条短消息重叠；10 分钟桶仅用于限定增量构建，下一桶可带上前一桶贴近开头的一条消息，保住跨桶问答。纯表情和无描述的媒体不单独索引；带描述的图片保留描述，不附加 QQ 号给 embedding。长文优先在段落、换行和句尾切，归档摘要按原段落与事项分片。返回最多 3 段，原文块只返回确实参与命中的消息，按行 ID 与正文去重（不吞长消息的不同分段）；同会话、可信时间内确有相同文字证据时以原文替换重复纪要，其他纪要保留并标明不是逐字原话。
-- **索引代切换**：005 迁移保留第一代派生索引和原始表，新消息、更新与删除在同一事务内标记受影响的桶。后台分批构建第二代，未变内容保留向量；只有文本队列与所选模型向量确实无待建项，才原子发布第二代。同一请求使用覆盖检查锁定的一代，两代候选和 FTS 权重均不混用。旧代读的是升级前的索引，未收录或有版本变化的历史会标 `partial`。旧代派生数据保留；命中的历史块如有任何成员的会话或源版本失效则整块撤下，过时的后台请求不能覆盖新版派生数据。
+- **索引代切换**：005 迁移保留第一代派生索引和原始表，新消息、更新与删除在同一事务内标记受影响的桶。后台分批构建第二代，未变内容保留向量；只有文本队列与所选模型向量确实无待建项，才原子发布第二代。同一请求使用覆盖检查锁定的一代，两代候选和 FTS 权重均不混用。旧代读的是升级前的索引，未收录或有版本变化的历史会标 `partial`；命中的历史块如有任何成员的会话或源版本失效则整块撤下，过时的后台请求不能覆盖新版派生数据。第十一阶段（`011_recall_perf_and_gc.sql`）以 `CASE d.source_kind` 重建 `recall_valid_documents` 视图并新增无 BLOB 覆盖索引 `idx_recall_vectors_ready` / `idx_recall_documents_gen2` 消除 `MULTI-INDEX OR` 退化；`active_generation = 2` 生效且过运行期宽限期（或重启启动期）后，经 `PruneLegacyRecallIndex` 幂等清理一代派生数据与废弃模型/版本向量，配合 FTS5 `'optimize'` 与事务外 `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` 回收磁盘体积（绝不触碰原始 `messages` / `conversation_summary` 表）。
 - **依赖边界**：`infra/ai/tools.RecallTool → domain.MemoryRecaller ← service/memory.RecallService`；service 只依赖 `domain.RecallStore` / `domain.Embedder` / per-event `domain.GroupMemberReader`，由 `cmd/bot` 组装。`infra/ai`、`infra/sqlite`、`infra/onebot` 互不依赖。SQLite FTS/向量是可重建派生表；源版本、事件时间与摘要/消息正文保留在原表。
 - **访问范围**：私聊只允许当前用户的 `private:<user_id>`；群聊允许当前群，以及**本次查询时 OneBot 成员列表中的当前群成员私聊会话**。成员列表通过 `get_group_member_list(no_cache=true)` 每次查询获取；查询失败/成员返回不完整时 fail-closed 到本群，并将结果标为部分覆盖，绝不扩大到全库。该默认行为意味着群里可能复述成员与 bot 的私聊内容，是产品隐私边界；此默认已由用户明确选择。成员在列表快照之后退出/加入群，查询无法与平台列表变更做事务级一致。
 - **外部 embedding 与隐私/费用**：默认 `llm.embedding_model: ""`，此时只做本地关键词检索，不发送 embedding 请求。若填写已有 `llm.models[].name`，且 `recall_memory` 已启用，后台会批量向该 OpenAI 兼容 embedding endpoint 发送所有可可靠归属的历史原文、摘要，以及之后新增/更新的内容；每次语义查询也会发送 query。数据包括私聊历史，可能产生费用并适用该服务商的数据处理政策。清空 `embedding_model` 后停止向量请求；禁用 `recall_memory` 后不启动索引 worker。已有 `config.yaml` 不会在启动时自动与默认模板合并：升级后需手动将 `recall_memory` 加入 `tools.enabled`；启用语义检索时，还需在 `llm.models` 配置 OpenAI 兼容模型条目，并将 `llm.embedding_model` 设为该条目的 `name`，空值则继续使用纯关键词召回。密钥、query 正文和 API 响应正文不得写入日志。模型 endpoint/name 变化会隔离新向量空间并补建；向量维数变化会被识别并触发重建，同一 endpoint/model 背后的权重静默替换无法自动识别，需使用新模型标识或手动重建派生向量。
-- **升级成本**：首次启用第二代时，已配置 embedding 的实例会用现有服务重新向量化可归属历史（含私聊），可能再次产生费用。旧派生索引在切换后保留，重建期间及完成后会增加本地存储占用；不需要也不要手动删除原始表。重启时先使用同模型已持久化的有效维数续建；查向量始终按当前请求得到的维数，不跨空间。
+- **升级成本与后台事件化**：首次启用第二代时，已配置 embedding 的实例会用现有服务重新向量化可归属历史（含私聊），可能再次产生费用。升级窗口期（`active_generation = 1`）保留旧派生索引以保证在线可用；切至二代并经宽限期后由 `PruneLegacyRecallIndex` 自动瘦身回收空间，不需要也不要手动删除原始表。重启时先通过 `LatestRecallVectorDimensions` / `SeedDimensions` 预热同模型已持久化的有效维数；查向量始终按当前请求得到的维数，不跨空间。`RecallIndexer` 采用 `vectorDirty` 门控 + 消息/摘要写入路径非阻塞 `Notify()` 唤醒（60s 空闲兜底），稳态空闲期零待建向量扫描。
 - **观测**：启动时「记忆召回配置」记录 `effective_mode`（`none` / `keyword` / `vector`）及原因；`embedding_client_initialized` 只说明客户端已构造，不代表远端请求成功。每次工具调用的检索路径、候选、索引代和片段数以 §17.5 的终态为准，不以启动配置或 `outcome=returned` 推断。发布第二代时有「记忆召回索引已切换」，`index_generation=2`。
 - **后台索引进度**：「记忆召回索引状态」记录 `started`、首次 `backlog`、节流后的 `indexing` 和 `caught_up`；失败另在 Warn 记录 `stage`、`cause`，不写原始错误。`source_batch_size_observed` / `vector_batch_size_observed` 是当次查到的待处理批大小（`-1` 表示未查或读取失败），不是全库积压量；累计计数从本次进程的索引器启动时开始。`caught_up` 只表示本轮已启用的待处理列表均成功扫空，不是 embedding 接口健康保证。
 - **会话与时间边界**：004 迁移为 `messages` 增加显式 `session_key`，新消息（包括私聊 bot 回复）按触发会话落库；旧群消息与可确认的私聊入站消息回填。无法可靠归属的旧私聊 `self:` bot 回复保持空 session，不猜测用户且不进入私聊召回；这部分历史无法由现有行恢复归属。摘要事件时间与 `created_at`（摘要生成时间）分开保存；旧摘要事件时间未知。带时间查询只返回事件范围完整落在边界内的内容，对未知时间与跨界摘要标记部分覆盖，不把生成时间冒充对话时间。
@@ -303,7 +303,7 @@ P6-001 起：`service/memory BuildMessages` 每次组装按 `cfg.Agent.Name` 现
   插件零权限只声明意图，宿主唯一执行者。**回复执行已落地**：校验通过的 `Reply` 由 event 命令分支/定时回调经
   B-003 `domain.Sender` 发送（P6-002，文本/图片/引用/@，见 §10.2）；**群管理动作 `Actions` 已执行**
   （B-015）：dispatchCommand / 定时回调 → executeActions 经 ctx 内 `domain.GroupManager` 执行，与 AI 工具共用
-  同一执行路径与护栏链（per-group 开关 + 管理员校验 + 时长钳制，见 §15）；**定时计划 `Schedules` 已落地**：持久化于 SQLite `plugin_schedules`（`006` 迁移），由 `service/event.PluginScheduler` 调度执行。
+  同一执行路径与护栏链（per-group 开关 + 管理员校验 + 时长钳制，见 §15）；**定时计划 `Schedules` 已落地**：持久化于 SQLite `plugin_schedules`（`006` 迁移），由 `service/event.PluginScheduler` 调度执行（经 `NextPluginScheduleFireAt` 首行索引查询精确休眠，空表等待 `wakeCh` 零轮询）。
 - **协议类型落点（P6-004 更新）**：`plumebot-sdk/plugin`（协议 wire 类型 + go-plugin RPC 接线，单一事实来源，当前 `v0.2.0`）。宿主 `internal/domain/entity` 对协议类型做**类型别名**
   （`type X = sdkentity.X`）+ `ValidatePluginResult` / `ValidateForProto` 转发，宿主业务代码继续经 entity 引用，
   gob 类型名与插件侧一致（依赖同一远程 module `github.com/plumebot/plumebot-sdk`）。
@@ -511,6 +511,7 @@ internal/
     notice.go                       #   通知事件 → 规则处理
   infra/                            # 基础设施，实现 domain 接口
     onebot/                         #   ZeroBot 封装
+    qqbot/                          #   QQ 官方机器人轻量封装（800 号段映射 + 预刷凭证 + 网关缓存 + OpenAPI v2）
     ai/                             #   eino Agent 实现
     sqlite/                         #   SQLite 存储实现
 pkg/                                # 可复用工具

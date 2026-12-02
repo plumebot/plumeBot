@@ -19,8 +19,10 @@ const (
 	ProdOpenAPIBaseURL    = "https://api.sgroup.qq.com"
 	SandboxOpenAPIBaseURL = "https://sandbox.api.sgroup.qq.com"
 
-	defaultOpenAPITimeout = 15 * time.Second
-	maxOpenAPIRespBytes   = 4 << 20 // 4 MiB
+	defaultOpenAPITimeout          = 15 * time.Second
+	defaultHTTPIdleConnTimeout     = 5 * time.Minute
+	defaultHTTPMaxIdleConnsPerHost = 4
+	maxOpenAPIRespBytes            = 4 << 20 // 4 MiB
 )
 
 // APIError 表示 QQ 开放平台 OpenAPI v2 返回的错误。
@@ -90,7 +92,7 @@ func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOpt
 
 	httpClient := opt.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultOpenAPITimeout}
+		httpClient = newDefaultHTTPClient(defaultOpenAPITimeout)
 	}
 
 	return &OpenAPIClient{
@@ -99,6 +101,29 @@ func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOpt
 		tokenSource: tokenSource,
 		httpClient:  httpClient,
 	}, nil
+}
+
+func newDefaultHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: newPooledTransport(),
+	}
+}
+
+func newPooledTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr := base.Clone()
+		tr.IdleConnTimeout = defaultHTTPIdleConnTimeout
+		tr.MaxIdleConnsPerHost = defaultHTTPMaxIdleConnsPerHost
+		tr.ForceAttemptHTTP2 = true
+		return tr
+	}
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		IdleConnTimeout:     defaultHTTPIdleConnTimeout,
+		MaxIdleConnsPerHost: defaultHTTPMaxIdleConnsPerHost,
+		ForceAttemptHTTP2:   true,
+	}
 }
 
 func (c *OpenAPIClient) BaseURL() string {

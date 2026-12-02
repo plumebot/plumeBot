@@ -139,7 +139,7 @@ llm:
 Built-in tools:
 
 - Memory: `store_fact` / `learn_jargon` / `forget_fact` (the agent writes `member_facts` / `group_jargon` via tool calling);
-- History recall: `recall_memory`. With vector search enabled, queries and history pending indexing (including private chats with known ownership) go to the configured embedding endpoint. The second-generation index rebuild can incur embedding costs again. An `index_generation=2` recall log confirms the new index is in use;
+- History recall: `recall_memory`. With vector search enabled, queries and history pending indexing (including private chats with known ownership) go to the configured embedding endpoint. The second-generation index rebuild can incur embedding costs again. An `index_generation=2` recall log confirms the new index is in use. On startup, the indexer preheats the persisted vector dimensions for the configured `model_key` from SQLite to guard consistency; if you switch to an embedding model with different dimensions or weights under the same endpoint, update `models[].model` (or `base_url`) to create an isolated vector space rather than restarting with the same name;
 - Group management: `group_mute` / `group_unmute` / `group_kick` / `group_set_card` (guarded by the per-group switch and admin check — see [features](features.md)).
 
 ## `agent`
