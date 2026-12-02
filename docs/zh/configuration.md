@@ -141,7 +141,7 @@ llm:
 内置工具：
 
 - 记忆更新：`store_fact` / `learn_jargon` / `forget_fact`（Agent 在对话中经 tool calling 写 `member_facts` / `group_jargon`）；
-- 历史召回：`recall_memory`，读取权限范围内的历史。启用向量时，查询以及待建立索引的历史（含可归属私聊）会发往配置的 embedding 服务。升级到第二代索引会重新向量化，可能重复计费；日志出现「记忆召回索引已切换」或 `index_generation=2` 后即可确认启用新版；
+- 历史召回：`recall_memory`，读取权限范围内的历史。启用向量时，查询以及待建立索引的历史（含可归属私聊）会发往配置的 embedding 服务。升级到第二代索引会重新向量化，可能重复计费；日志出现「记忆召回索引已切换」或 `index_generation=2` 后即可确认启用新版。启动时会从 SQLite 预热该 `model_key` 已落库的向量维数以校验一致性；若在同端点下更换不同维数或不同权重的 embedding 模型，须同步修改 `models[].model`（或 `base_url`）生成独立向量空间，仅原名重启不会原地覆盖旧空间；
 - 群管理：`group_mute` / `group_unmute` / `group_kick` / `group_set_card`（受 `group_config.group_mgmt_enabled` 开关与管理员校验双重护栏，见 [功能指南](features.md)）。
 
 ## `agent`

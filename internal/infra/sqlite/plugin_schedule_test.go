@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"plumebot/internal/domain/entity"
@@ -118,5 +119,18 @@ func TestPluginScheduleCRUDAndQuota(t *testing.T) {
 	}
 	if fireAt, ok, err := s.NextPluginScheduleFireAt(ctx); err != nil || ok || fireAt != 0 {
 		t.Fatalf("清空后 NextPluginScheduleFireAt 应返回 false: fireAt=%d ok=%v err=%v", fireAt, ok, err)
+	}
+}
+
+func TestNextPluginScheduleFireAtQueryPlanUsesCoveringIndex(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	defer s.Close()
+
+	plan := explainQueryPlanDetails(t, s.db, sqlNextPluginScheduleFireAt)
+	if !strings.Contains(plan, "COVERING INDEX idx_plugin_schedules_fire_at") {
+		t.Fatalf("sqlNextPluginScheduleFireAt 应命中覆盖索引 idx_plugin_schedules_fire_at，实际执行计划:\n%s", plan)
 	}
 }

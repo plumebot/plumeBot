@@ -527,3 +527,34 @@ func TestScheduleEmptyTableZeroPollingAndWakeOnApply(t *testing.T) {
 			afterFireNext, store.nextFireCalls.Load(), afterFireDue, store.listDueCalls.Load())
 	}
 }
+
+// TestScheduleDefaultExactDelayWithout15sClamp 验证生产默认配置下按 fire_at - now 精确休眠，不再被 15s 截断。
+func TestScheduleDefaultExactDelayWithout15sClamp(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock(time.Unix(1700000000, 0))
+	store := newMemScheduleStore()
+	sch := NewPluginScheduler(store, nil, nil, nil, SchedulerOptions{Clock: clk})
+
+	if delay, hasNext := sch.stepAndNextDelay(ctx); hasNext || delay != 0 {
+		t.Fatalf("空表应进入无定时器休眠: delay=%v hasNext=%v", delay, hasNext)
+	}
+
+	now := clk.Now().Unix()
+	sch.Apply(ctx, "csstats", entity.Session{GroupID: "g1", UserID: "u1"}, []entity.ScheduleOp{{
+		Op:     entity.ScheduleOpCreate,
+		ID:     "exact-2m",
+		FireAt: now + 120,
+	}})
+	if delay, hasNext := sch.stepAndNextDelay(ctx); !hasNext || delay != 120*time.Second {
+		t.Fatalf("2 分钟后的计划应按 fire_at - now 精确休眠，期望 2m0s，实际 delay=%v hasNext=%v", delay, hasNext)
+	}
+
+	sch.Apply(ctx, "csstats", entity.Session{GroupID: "g1", UserID: "u1"}, []entity.ScheduleOp{{
+		Op:     entity.ScheduleOpCreate,
+		ID:     "exact-2m",
+		FireAt: now + 3600,
+	}})
+	if delay, hasNext := sch.stepAndNextDelay(ctx); !hasNext || delay != defaultScheduleMaxSleep {
+		t.Fatalf("远期计划应受挂钟漂移兜底上限 %v 约束，实际 delay=%v hasNext=%v", defaultScheduleMaxSleep, delay, hasNext)
+	}
+}

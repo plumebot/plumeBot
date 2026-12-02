@@ -690,6 +690,7 @@ func (i *RecallIndexer) run(ctx context.Context) {
 				prunePending = true
 			}
 		}
+		var pruneErr error
 		if activated && prunePending && source.err == nil && source.observed == 0 &&
 			(!vectorEnabled || !vectorDirty) &&
 			(pruneDueAt.IsZero() || !i.now().Before(pruneDueAt)) {
@@ -697,11 +698,11 @@ func (i *RecallIndexer) run(ctx context.Context) {
 			if vectorEnabled {
 				keepKey = i.embedder.ModelKey()
 			}
-			_, pErr := i.store.PruneLegacyRecallIndex(ctx, keepKey)
+			_, pruneErr = i.store.PruneLegacyRecallIndex(ctx, keepKey)
 			if ctx.Err() != nil {
 				return
 			}
-			if pErr == nil {
+			if pruneErr == nil {
 				prunePending = false
 			} else {
 				pruneDueAt = i.now().Add(i.pruneGrace)
@@ -715,6 +716,9 @@ func (i *RecallIndexer) run(ctx context.Context) {
 		}
 		if vector.err != nil {
 			stats.log(ctx, "retrying", vector.stage, vector.err)
+		}
+		if pruneErr != nil {
+			stats.log(ctx, "retrying", "prune_legacy", pruneErr)
 		}
 		if source.err != nil || vector.err != nil {
 			if !wait(errorBackoff, false) {
@@ -830,6 +834,12 @@ func (i *RecallIndexer) indexVectors(ctx context.Context) recallIndexBatchResult
 	if err := i.store.SaveRecallVectors(ctx, out); err != nil {
 		batch.stage, batch.err = "save_vectors", err
 		return batch
+	}
+	if dimensions > 0 {
+		i.mu.Lock()
+		i.knownDims = dimensions
+		i.dimsProbed = true
+		i.mu.Unlock()
 	}
 	batch.applied = len(out)
 	return batch

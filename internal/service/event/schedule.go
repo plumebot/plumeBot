@@ -17,7 +17,8 @@ const (
 	maxSchedulesPerPlugin      = 200
 	maxSchedulesPerPluginGroup = 20
 	misfireGrace               = 10 * time.Minute
-	defaultSchedulePoll        = 15 * time.Second
+	defaultScheduleErrorRetry  = 15 * time.Second
+	defaultScheduleMaxSleep    = 15 * time.Minute
 	scheduleCallTimeout        = 30 * time.Second
 )
 
@@ -37,13 +38,14 @@ type SchedulerOptions struct {
 
 // PluginScheduler 负责插件定时计划的持久化、恢复与到期调度。
 type PluginScheduler struct {
-	store        domain.PluginScheduleStore
-	plugins      *plugin.PluginService
-	ctxProvider  domain.SessionContextProvider
-	events       *EventService
-	clock        Clock
-	pollInterval time.Duration
-	wakeCh       chan struct{}
+	store       domain.PluginScheduleStore
+	plugins     *plugin.PluginService
+	ctxProvider domain.SessionContextProvider
+	events      *EventService
+	clock       Clock
+	errorRetry  time.Duration
+	maxSleep    time.Duration
+	wakeCh      chan struct{}
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -61,18 +63,21 @@ func NewPluginScheduler(
 	if clk == nil {
 		clk = realClock{}
 	}
-	poll := opts.PollInterval
-	if poll <= 0 {
-		poll = defaultSchedulePoll
+	errorRetry := defaultScheduleErrorRetry
+	maxSleep := defaultScheduleMaxSleep
+	if opts.PollInterval > 0 {
+		errorRetry = opts.PollInterval
+		maxSleep = opts.PollInterval
 	}
 	return &PluginScheduler{
-		store:        store,
-		plugins:      plugins,
-		ctxProvider:  ctxProvider,
-		events:       events,
-		clock:        clk,
-		pollInterval: poll,
-		wakeCh:       make(chan struct{}, 1),
+		store:       store,
+		plugins:     plugins,
+		ctxProvider: ctxProvider,
+		events:      events,
+		clock:       clk,
+		errorRetry:  errorRetry,
+		maxSleep:    maxSleep,
+		wakeCh:      make(chan struct{}, 1),
 	}
 }
 
@@ -348,58 +353,43 @@ func (s *PluginScheduler) run(ctx context.Context) {
 	}
 }
 
-func (s *PluginScheduler) stepAndNextDelay(ctx context.Context) (time.Duration, bool) {
-	for {
-		select {
-		case <-s.wakeCh:
-		default:
-		}
-		fireAt, ok, err := s.store.NextPluginScheduleFireAt(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				logger.Warn("查询最近插件定时计划失败", logger.Err(err))
-			}
-			return s.pollInterval, true
-		}
-		if !ok {
-			return 0, false
-		}
-		now := s.clock.Now().Unix()
-		if fireAt > now {
-			d := time.Duration(fireAt-now) * time.Second
-			if s.pollInterval > 0 && d > s.pollInterval {
-				d = s.pollInterval
-			}
-			return d, true
-		}
-		s.Tick(ctx)
-		if ctx.Err() != nil {
-			return 0, false
-		}
-		select {
-		case <-s.wakeCh:
-		default:
-		}
-		nextFireAt, stillOK, nextErr := s.store.NextPluginScheduleFireAt(ctx)
-		if nextErr != nil {
-			if ctx.Err() == nil {
-				logger.Warn("查询最近插件定时计划失败", logger.Err(nextErr))
-			}
-			return s.pollInterval, true
-		}
-		if !stillOK {
-			return 0, false
-		}
-		nowAfter := s.clock.Now().Unix()
-		if nextFireAt <= nowAfter {
-			return 100 * time.Millisecond, true
-		}
-		d := time.Duration(nextFireAt-nowAfter) * time.Second
-		if s.pollInterval > 0 && d > s.pollInterval {
-			d = s.pollInterval
-		}
-		return d, true
+func (s *PluginScheduler) queryNextDelay(ctx context.Context, dueDelay time.Duration) (time.Duration, bool, bool) {
+	select {
+	case <-s.wakeCh:
+	default:
 	}
+	fireAt, ok, err := s.store.NextPluginScheduleFireAt(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Warn("查询最近插件定时计划失败", logger.Err(err))
+		}
+		return s.errorRetry, true, false
+	}
+	if !ok {
+		return 0, false, false
+	}
+	now := s.clock.Now().Unix()
+	if fireAt <= now {
+		return dueDelay, true, true
+	}
+	d := time.Duration(fireAt-now) * time.Second
+	if s.maxSleep > 0 && d > s.maxSleep {
+		d = s.maxSleep
+	}
+	return d, true, false
+}
+
+func (s *PluginScheduler) stepAndNextDelay(ctx context.Context) (time.Duration, bool) {
+	delay, hasNext, due := s.queryNextDelay(ctx, 0)
+	if !due {
+		return delay, hasNext
+	}
+	s.Tick(ctx)
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	delay, hasNext, _ = s.queryNextDelay(ctx, 100*time.Millisecond)
+	return delay, hasNext
 }
 
 func (s *PluginScheduler) notifyWake() {

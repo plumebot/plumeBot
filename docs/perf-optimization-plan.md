@@ -150,7 +150,7 @@ flowchart TB
    - 对应 SQL 常量 `SELECT fire_at FROM plugin_schedules ORDER BY fire_at ASC LIMIT 1`，直接命中 `idx_plugin_schedules_fire_at` 首行返回，取代原 `nextDelay()` 全表扫描 `ListPluginSchedules`。
 2. **空表事件驱动休眠**：
    - 当 `NextPluginScheduleFireAt` 返回 `ok == false`（表空）时，不再每 15s 触发定时器执行 `Tick` + `nextDelay` 双查，而是停止短周期定时器并阻塞等待 `wakeCh`（`Apply` 创建计划时立即 `notifyWake()` 重新计算精确触发时间）；
-   - 有待执行计划时按 `fire_at - now` 精确设定下一次唤醒，避免每 15s 无效轮询。
+   - 有待执行计划时按 `fire_at - now` 精确设定下一次唤醒（默认附带 `15m` 挂钟漂移兜底上限与独立 `15s` 错误重试间隔），避免每 15s 无效轮询。
 
 ### 4.5 `infra/qqbot` 凭证后台预刷新、`/gateway` 缓存与连接池调优（`P11-003`）
 

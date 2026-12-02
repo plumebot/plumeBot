@@ -40,6 +40,10 @@ type recallIndexStoreStub struct {
 	latestDimsCalls  int
 	lastPendingDims  int
 	consumeOnApply   bool
+	switchOnActivate bool
+	pruneErr         error
+	activatedAt      time.Time
+	firstPruneAt     time.Time
 }
 
 func (s *recallIndexStoreStub) ListDirtyRecallChunkSources(context.Context, int) ([]entity.RecallSource, error) {
@@ -85,6 +89,11 @@ func (s *recallIndexStoreStub) ActivateRecallChunks(context.Context, string, int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activateCalls++
+	if s.switchOnActivate && s.activeGen != entity.RecallIndexChunks {
+		s.activeGen = entity.RecallIndexChunks
+		s.activatedAt = time.Now()
+		return true, nil
+	}
 	return false, nil
 }
 
@@ -108,7 +117,10 @@ func (s *recallIndexStoreStub) PruneLegacyRecallIndex(context.Context, string) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneCalls++
-	return false, nil
+	if s.firstPruneAt.IsZero() {
+		s.firstPruneAt = time.Now()
+	}
+	return false, s.pruneErr
 }
 
 func (s *recallIndexStoreStub) SaveRecallVectors(_ context.Context, vectors []entity.RecallVector) error {
@@ -459,5 +471,119 @@ func TestMemoryServiceNotifiesRecallOnPersistDescribeAndSummaryArchive(t *testin
 	}
 	if got := notifies.Load(); got != 3 {
 		t.Fatalf("SaveSummary 归档后应唤醒第 3 次，实际=%d", got)
+	}
+}
+
+func TestRecallIndexerGenerationSwitchPruneGraceAndKnownDimsWriteback(t *testing.T) {
+	core, observed := observer.New(zapcore.InfoLevel)
+	ctx := logger.WithLogger(context.Background(), zap.New(core))
+
+	store := &recallIndexStoreStub{
+		activeGen:        entity.RecallIndexLegacy,
+		switchOnActivate: true,
+		latestDims:       0,
+		applied:          map[int64]bool{31: true},
+		pending:          []entity.RecallDocument{{ID: 1, Version: 1, Text: "首条分块"}},
+		consumeOnApply:   true,
+		pruneErr:         errors.New("private prune detail"),
+	}
+	embedder := recallBatchEmbedderStub{vectors: [][]float32{{1, 0, 0}}}
+	indexer := NewRecallIndexer(store, embedder, RecallIndexerOptions{
+		IdleInterval:  10 * time.Second,
+		BatchInterval: 10 * time.Millisecond,
+		PruneGrace:    60 * time.Millisecond,
+	})
+	indexer.Start(ctx)
+	defer indexer.Close()
+
+	// 1. 等待完成首轮向量化、切至二代，并在满首个 PruneGrace 后执行第 1 次清理（预期失败并输出脱敏 Warn）。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		ready := store.activateCalls == 1 && store.pruneCalls >= 1
+		store.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	store.mu.Lock()
+	actCalls, firstPruneCalls := store.activateCalls, store.pruneCalls
+	actAt, firstPruneAt := store.activatedAt, store.firstPruneAt
+	store.pruneErr = nil
+	store.mu.Unlock()
+
+	if actCalls != 1 {
+		t.Fatalf("应恰好触发 1 次 ActivateRecallChunks 切换，实际=%d", actCalls)
+	}
+	if firstPruneCalls < 1 || actAt.IsZero() || firstPruneAt.IsZero() {
+		t.Fatalf("满 PruneGrace 后应自动触发旧代清理: pruneCalls=%d actAt=%v pruneAt=%v", firstPruneCalls, actAt, firstPruneAt)
+	}
+	if gap := firstPruneAt.Sub(actAt); gap < 40*time.Millisecond {
+		t.Fatalf("二代切换后应等待 PruneGrace 宽限期再清理，实际间隔过短: %v", gap)
+	}
+
+	foundPruneWarn := false
+	for _, entry := range observed.All() {
+		if strings.Contains(fmt.Sprint(entry), "private") {
+			t.Fatalf("后台索引日志不得泄露错误正文: %+v", entry)
+		}
+		if entry.Level == zapcore.WarnLevel &&
+			entry.ContextMap()["stage"] == "prune_legacy" &&
+			entry.ContextMap()["cause"] == "error" {
+			foundPruneWarn = true
+		}
+	}
+	if !foundPruneWarn {
+		t.Fatalf("PruneLegacyRecallIndex 失败应输出 stage=prune_legacy 的脱敏 Warn，实际=%+v", observed.All())
+	}
+
+	// 2. 清除故障后，等待下一个 PruneGrace 重试成功并停止重复清理。
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		retried := store.pruneCalls > firstPruneCalls
+		store.mu.Unlock()
+		if retried {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	store.mu.Lock()
+	afterSuccessPrunes := store.pruneCalls
+	store.mu.Unlock()
+	if afterSuccessPrunes <= firstPruneCalls {
+		t.Fatalf("清除故障后应在下个宽限期重试成功: before=%d after=%d", firstPruneCalls, afterSuccessPrunes)
+	}
+	time.Sleep(100 * time.Millisecond)
+	store.mu.Lock()
+	stablePrunes := store.pruneCalls
+	store.mu.Unlock()
+	if stablePrunes != afterSuccessPrunes {
+		t.Fatalf("清理成功后不应重复触发 PruneLegacyRecallIndex: %d -> %d", afterSuccessPrunes, stablePrunes)
+	}
+
+	// 3. 空库首启（latestDims=0 且 embedder.Dimensions()=0）在首批写入后应回写 knownDims=3。
+	store.mu.Lock()
+	store.sources = []entity.RecallSource{{Kind: entity.RecallSourceMessageChunk, ID: 31, Version: 1, SessionKey: "g1"}}
+	store.pending = []entity.RecallDocument{{ID: 2, Version: 1, Text: "新增分块"}}
+	store.mu.Unlock()
+	indexer.Notify()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		saved := len(store.saved)
+		store.mu.Unlock()
+		if saved >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	store.mu.Lock()
+	savedCount, lastDims := len(store.saved), store.lastPendingDims
+	store.mu.Unlock()
+	if savedCount != 2 || lastDims != 3 {
+		t.Fatalf("首批写入后应回写 knownDims=3 并在后续查询复用: saved=%d lastPendingDims=%d", savedCount, lastDims)
 	}
 }
