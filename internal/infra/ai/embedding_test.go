@@ -85,3 +85,35 @@ func TestNewOpenAIEmbedderRejectsUnsupportedProvider(t *testing.T) {
 		t.Fatal("不支持的 embedding provider 应返回错误")
 	}
 }
+
+func TestOpenAIEmbedderSeedDimensions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"model":  "embed-v2",
+			"data":   []map[string]any{{"index": 0, "embedding": []float32{1, 0, 0}}},
+		})
+	}))
+	defer server.Close()
+
+	adapter, err := NewOpenAIEmbedder(config.LLMModelConfig{
+		Name: "embed", Provider: "openai", BaseURL: server.URL + "/v1", APIKey: "k", Model: "embed-v2",
+	}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.SeedDimensions(0)
+	adapter.SeedDimensions(-1)
+	if adapter.Dimensions() != 0 {
+		t.Fatalf("无效维数不应写入: %d", adapter.Dimensions())
+	}
+	adapter.SeedDimensions(2)
+	adapter.SeedDimensions(1536)
+	if adapter.Dimensions() != 2 {
+		t.Fatalf("已有维数不应被二次覆盖: %d", adapter.Dimensions())
+	}
+	if _, err := adapter.Embed(context.Background(), []string{"触发维数校验"}); err == nil {
+		t.Fatal("预热维数与服务端返回不一致时必须报错")
+	}
+}

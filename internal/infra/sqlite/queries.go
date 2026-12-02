@@ -354,6 +354,7 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlClaimDuePluginSchedule        = `DELETE FROM plugin_schedules WHERE plugin = ? AND id = ? AND fire_at = ?`
 	sqlListPluginSchedules           = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules ORDER BY fire_at, plugin, id`
 	sqlListDuePluginSchedules        = `SELECT plugin, id, fire_at, group_id, user_id, created_at FROM plugin_schedules WHERE fire_at <= ? ORDER BY fire_at, plugin, id`
+	sqlNextPluginScheduleFireAt      = `SELECT fire_at FROM plugin_schedules ORDER BY fire_at ASC LIMIT 1`
 	sqlDeletePluginSchedulesByPlugin = `DELETE FROM plugin_schedules WHERE plugin = ?`
 	sqlDeleteAllPluginSchedules      = `DELETE FROM plugin_schedules`
 

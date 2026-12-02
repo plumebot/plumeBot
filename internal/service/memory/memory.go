@@ -30,6 +30,7 @@ type serviceOptions struct {
 	summaryIdleTTL     time.Duration
 	summaryMaxSessions int
 	drainTimeout       time.Duration
+	recallNotifier     func()
 }
 
 func WithServiceClock(nowFn func() time.Time) ServiceOption {
@@ -62,17 +63,40 @@ func WithServiceDrainTimeout(d time.Duration) ServiceOption {
 	}
 }
 
+func WithRecallNotifier(fn func()) ServiceOption {
+	return func(o *serviceOptions) {
+		o.recallNotifier = fn
+	}
+}
+
 // MemoryService 统筹上下文窗口、群画像缓存、窗口压缩与消息组装。
 type MemoryService struct {
-	memory         domain.Memory
-	store          domain.Storage
-	profiles       *ProfileCache
-	compressor     *Compressor
-	runtimeMu      sync.RWMutex
-	describer      domain.MediaDescriber
-	prompt         config.PromptConfig
-	agentName      string
-	defaultPersona string
+	memory                domain.Memory
+	store                 domain.Storage
+	profiles              *ProfileCache
+	compressor            *Compressor
+	runtimeMu             sync.RWMutex
+	describer             domain.MediaDescriber
+	prompt                config.PromptConfig
+	agentName             string
+	defaultPersona        string
+	onRecallSourceChanged func()
+}
+
+// SetRecallNotifier 注入消息/摘要写入后的召回索引唤醒回调。
+func (s *MemoryService) SetRecallNotifier(fn func()) {
+	s.runtimeMu.Lock()
+	s.onRecallSourceChanged = fn
+	s.runtimeMu.Unlock()
+}
+
+func (s *MemoryService) notifyRecallSourceChanged() {
+	s.runtimeMu.RLock()
+	fn := s.onRecallSourceChanged
+	s.runtimeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 type builderRuntime struct {
@@ -137,17 +161,20 @@ func NewMemoryServiceWithOptions(memory domain.Memory, store domain.Storage, sum
 		compOpts = append(compOpts, WithCompressorDrainTimeout(cfg.drainTimeout))
 	}
 
-	summaries := NewSummaryStore(store, sumOpts...)
-	return &MemoryService{
-		memory:         memory,
-		store:          store,
-		profiles:       NewProfileCache(store, profOpts...),
-		compressor:     NewCompressor(memory, summarizer, summaries, compOpts...),
-		describer:      describer,
-		prompt:         builder.Prompt,
-		agentName:      builder.AgentName,
-		defaultPersona: builder.DefaultPersona,
+	ms := &MemoryService{
+		memory:                memory,
+		store:                 store,
+		profiles:              NewProfileCache(store, profOpts...),
+		describer:             describer,
+		prompt:                builder.Prompt,
+		agentName:             builder.AgentName,
+		defaultPersona:        builder.DefaultPersona,
+		onRecallSourceChanged: cfg.recallNotifier,
 	}
+	sumOpts = append(sumOpts, WithSummaryStoreOnArchive(ms.notifyRecallSourceChanged))
+	summaries := NewSummaryStore(store, sumOpts...)
+	ms.compressor = NewCompressor(memory, summarizer, summaries, compOpts...)
+	return ms
 }
 
 // PersistMessage 持久化消息到自身会话窗口与存储，返回窗口是否达到压缩阈值。
@@ -168,6 +195,7 @@ func (s *MemoryService) persist(ctx context.Context, sessionID string, msg entit
 	if err := s.store.SaveMessage(ctx, sessionID, msg); err != nil {
 		return false, err
 	}
+	s.notifyRecallSourceChanged()
 	s.profiles.TouchMessage(ctx, msg)
 	return full, nil
 }

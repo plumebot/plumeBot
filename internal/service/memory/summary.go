@@ -38,6 +38,12 @@ func WithSummaryStoreClock(nowFn func() time.Time) SummaryStoreOption {
 	}
 }
 
+func WithSummaryStoreOnArchive(fn func()) SummaryStoreOption {
+	return func(s *SummaryStore) {
+		s.onArchive = fn
+	}
+}
+
 type summaryLock struct {
 	mu   sync.Mutex
 	refs int
@@ -57,6 +63,7 @@ type SummaryStore struct {
 	idleTTL     time.Duration
 	maxSessions int
 	now         func() time.Time
+	onArchive   func()
 
 	lockMu sync.Mutex
 	locks  map[string]*summaryLock
@@ -575,6 +582,9 @@ func (s *SummaryStore) saveSummaryOutsideLock(ctx context.Context, sum entity.Su
 		logger.Warn("归档摘要失败",
 			logger.S("chat_id", sum.ChatID), logger.I64("seq", sum.Seq), logger.Err(err))
 		return err
+	}
+	if s.onArchive != nil {
+		s.onArchive()
 	}
 	return nil
 }

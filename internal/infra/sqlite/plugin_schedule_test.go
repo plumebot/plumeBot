@@ -17,6 +17,11 @@ func TestPluginScheduleCRUDAndQuota(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 
+	// 0. 空表时 NextPluginScheduleFireAt 返回 false。
+	if fireAt, ok, err := s.NextPluginScheduleFireAt(ctx); err != nil || ok || fireAt != 0 {
+		t.Fatalf("空表 NextPluginScheduleFireAt 异常: fireAt=%d ok=%v err=%v", fireAt, ok, err)
+	}
+
 	// 1. 写入两条同群计划（每群上限 2，每插件上限 3）。
 	for i := 1; i <= 2; i++ {
 		err := s.UpsertPluginSchedule(ctx, entity.PluginSchedule{
@@ -60,7 +65,10 @@ func TestPluginScheduleCRUDAndQuota(t *testing.T) {
 		t.Fatalf("插件超限应返回 ErrScheduleLimit，实际 %v", err)
 	}
 
-	// 5. ListDuePluginSchedules 按 fire_at 升序返回到期项。
+	// 5. ListDuePluginSchedules 按 fire_at 升序返回到期项，NextPluginScheduleFireAt 返回最早时间。
+	if nextAt, ok, err := s.NextPluginScheduleFireAt(ctx); err != nil || !ok || nextAt != 1020 {
+		t.Fatalf("NextPluginScheduleFireAt 应返回最早 1020: fireAt=%d ok=%v err=%v", nextAt, ok, err)
+	}
 	due, err := s.ListDuePluginSchedules(ctx, 1050)
 	if err != nil {
 		t.Fatalf("ListDuePluginSchedules 失败: %v", err)
@@ -104,5 +112,11 @@ func TestPluginScheduleCRUDAndQuota(t *testing.T) {
 	rem, err := s.ListPluginSchedules(ctx)
 	if err != nil || len(rem) != 1 || rem[0].Plugin != "other" {
 		t.Fatalf("剩余计划应仅含 other: %+v (%v)", rem, err)
+	}
+	if err := s.DeletePluginSchedule(ctx, "other", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if fireAt, ok, err := s.NextPluginScheduleFireAt(ctx); err != nil || ok || fireAt != 0 {
+		t.Fatalf("清空后 NextPluginScheduleFireAt 应返回 false: fireAt=%d ok=%v err=%v", fireAt, ok, err)
 	}
 }

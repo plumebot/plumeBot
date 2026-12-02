@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"plumebot/internal/domain/entity"
@@ -80,6 +81,18 @@ func (s *Storage) ListDuePluginSchedules(ctx context.Context, nowUnix int64) ([]
 		return nil, err
 	}
 	return scanPluginSchedules(rows)
+}
+
+func (s *Storage) NextPluginScheduleFireAt(ctx context.Context) (int64, bool, error) {
+	var fireAt int64
+	err := s.db.QueryRowContext(ctx, sqlNextPluginScheduleFireAt).Scan(&fireAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return fireAt, true, nil
 }
 
 func (s *Storage) DeletePluginSchedulesByPlugin(ctx context.Context, plugin string) (int64, error) {

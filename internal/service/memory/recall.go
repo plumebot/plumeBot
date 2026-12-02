@@ -26,12 +26,14 @@ const (
 	recallMaxCandidates        = 100
 	recallMaxQueryRunes        = 256
 	recallMaxScopeMembers      = 3000
-	recallIndexBatch           = 32
-	recallEmbedBatch           = 24
-	recallIndexInterval        = 3 * time.Second
-	recallIndexBatchInterval   = 1 * time.Second
-	recallIndexMaxBackoff      = 1 * time.Minute
-	recallIndexReportEvery     = 30 * time.Second
+	recallIndexBatch               = 32
+	recallEmbedBatch               = 24
+	recallIndexIdleInterval        = 60 * time.Second
+	recallIndexErrorInitialBackoff = 3 * time.Second
+	recallIndexBatchInterval       = 1 * time.Second
+	recallIndexMaxBackoff          = 1 * time.Minute
+	recallLegacyPruneGrace         = 1 * time.Minute
+	recallIndexReportEvery         = 30 * time.Second
 	recallCallTimeout          = 8 * time.Second
 	recallServiceTimeout       = 20 * time.Second
 	recallDefaultMinSimilarity = 0.45
@@ -393,18 +395,72 @@ func valueOrZero(v *int64) int64 {
 	return *v
 }
 
-// RecallIndexer 以可重入、可恢复的批处理维护 FTS 与 embedding 派生索引。
-type RecallIndexer struct {
-	store    domain.RecallIndexStore
-	embedder domain.Embedder
-
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+// RecallIndexerOptions 配置后台召回索引器的轮询间隔与时钟，零值走默认生产配置。
+type RecallIndexerOptions struct {
+	IdleInterval  time.Duration
+	BatchInterval time.Duration
+	PruneGrace    time.Duration
+	Now           func() time.Time
 }
 
-func NewRecallIndexer(store domain.RecallIndexStore, embedder domain.Embedder) *RecallIndexer {
-	return &RecallIndexer{store: store, embedder: embedder}
+// RecallIndexer 以可重入、可恢复的批处理维护 FTS 与 embedding 派生索引。
+type RecallIndexer struct {
+	store         domain.RecallIndexStore
+	embedder      domain.Embedder
+	idleInterval  time.Duration
+	batchInterval time.Duration
+	pruneGrace    time.Duration
+	now           func() time.Time
+	wakeCh        chan struct{}
+
+	mu         sync.Mutex
+	cancel     context.CancelFunc
+	done       chan struct{}
+	knownDims  int
+	dimsProbed bool
+}
+
+func NewRecallIndexer(store domain.RecallIndexStore, embedder domain.Embedder, opts ...RecallIndexerOptions) *RecallIndexer {
+	var opt RecallIndexerOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	idle := opt.IdleInterval
+	if idle <= 0 {
+		idle = recallIndexIdleInterval
+	}
+	batch := opt.BatchInterval
+	if batch <= 0 {
+		batch = recallIndexBatchInterval
+	}
+	pruneGrace := opt.PruneGrace
+	if pruneGrace <= 0 {
+		pruneGrace = recallLegacyPruneGrace
+	}
+	nowFn := opt.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &RecallIndexer{
+		store:         store,
+		embedder:      embedder,
+		idleInterval:  idle,
+		batchInterval: batch,
+		pruneGrace:    pruneGrace,
+		now:           nowFn,
+		wakeCh:        make(chan struct{}, 1),
+	}
+}
+
+// Notify 在消息或摘要写入后非阻塞唤醒后台索引器，缩短空闲等待延迟。
+func (i *RecallIndexer) Notify() {
+	if i == nil || i.wakeCh == nil {
+		return
+	}
+	select {
+	case i.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (i *RecallIndexer) Start(parent context.Context) {
@@ -515,27 +571,98 @@ func (p *recallIndexProgress) log(ctx context.Context, state, stage string, err 
 	entry.Info("记忆召回索引状态")
 }
 
+func (i *RecallIndexer) resolveDimensions(ctx context.Context) int {
+	if i.embedder == nil {
+		return 0
+	}
+	if d := i.embedder.Dimensions(); d > 0 {
+		i.mu.Lock()
+		i.knownDims = d
+		i.mu.Unlock()
+		return d
+	}
+	i.mu.Lock()
+	cached, probed := i.knownDims, i.dimsProbed
+	i.mu.Unlock()
+	if cached > 0 || probed {
+		return cached
+	}
+	if i.store == nil {
+		return 0
+	}
+	d, err := i.store.LatestRecallVectorDimensions(ctx, i.embedder.ModelKey())
+	if err != nil {
+		return 0
+	}
+	i.mu.Lock()
+	i.dimsProbed = true
+	if d > 0 {
+		i.knownDims = d
+	}
+	i.mu.Unlock()
+	return d
+}
+
 func (i *RecallIndexer) run(ctx context.Context) {
-	backoff := recallIndexInterval
-	wait := func(duration time.Duration) bool {
+	errorBackoff := recallIndexErrorInitialBackoff
+	wait := func(duration time.Duration, allowWake bool) bool {
+		if duration <= 0 {
+			return ctx.Err() == nil
+		}
 		timer := time.NewTimer(duration)
 		defer timer.Stop()
+		if !allowWake {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-timer.C:
+				return true
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
 			return true
+		case <-i.wakeCh:
+			return true
 		}
 	}
 	vectorEnabled := i.embedder != nil
-	stats := newRecallIndexProgress(vectorEnabled, time.Now())
+	stats := newRecallIndexProgress(vectorEnabled, i.now())
 	stats.log(ctx, "started", "", nil)
+
 	activated := false
+	prunePending := false
+	var pruneDueAt time.Time
+	if gen, err := i.store.ActiveRecallGeneration(ctx); err == nil && gen == entity.RecallIndexChunks {
+		activated = true
+		prunePending = true
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	vectorDirty := vectorEnabled
 	for {
+		select {
+		case <-i.wakeCh:
+		default:
+		}
 		source := i.indexSources(ctx)
+		if source.applied > 0 {
+			vectorDirty = true
+		}
 		vector := recallIndexBatchResult{observed: -1}
 		if vectorEnabled {
-			vector = i.indexVectors(ctx)
+			if vectorDirty {
+				vector = i.indexVectors(ctx)
+				if vector.err == nil && vector.observed == 0 && source.err == nil && source.observed == 0 {
+					vectorDirty = false
+				}
+			} else {
+				vector = recallIndexBatchResult{observed: 0}
+			}
 		}
 		// 正常关闭产生的取消不是后台故障。
 		if ctx.Err() != nil {
@@ -545,7 +672,7 @@ func (i *RecallIndexer) run(ctx context.Context) {
 			(!vectorEnabled || (vector.err == nil && vector.observed == 0)) {
 			modelKey, dimensions := "", 0
 			if vectorEnabled {
-				modelKey, dimensions = i.embedder.ModelKey(), i.embedder.Dimensions()
+				modelKey, dimensions = i.embedder.ModelKey(), i.resolveDimensions(ctx)
 			}
 			switched, err := i.store.ActivateRecallChunks(ctx, modelKey, dimensions)
 			if ctx.Err() != nil {
@@ -555,10 +682,32 @@ func (i *RecallIndexer) run(ctx context.Context) {
 				source.stage, source.err = "activate", err
 			} else if switched {
 				activated = true
+				prunePending = true
+				pruneDueAt = i.now().Add(i.pruneGrace)
 				logger.From(ctx).Info("记忆召回索引已切换", logger.I("index_generation", entity.RecallIndexChunks), logger.S("mode", stats.mode))
+			} else if gen, gErr := i.store.ActiveRecallGeneration(ctx); gErr == nil && gen == entity.RecallIndexChunks {
+				activated = true
+				prunePending = true
 			}
 		}
-		if state := stats.observe(time.Now(), source, vector, vectorEnabled); state != "" {
+		if activated && prunePending && source.err == nil && source.observed == 0 &&
+			(!vectorEnabled || !vectorDirty) &&
+			(pruneDueAt.IsZero() || !i.now().Before(pruneDueAt)) {
+			keepKey := ""
+			if vectorEnabled {
+				keepKey = i.embedder.ModelKey()
+			}
+			_, pErr := i.store.PruneLegacyRecallIndex(ctx, keepKey)
+			if ctx.Err() != nil {
+				return
+			}
+			if pErr == nil {
+				prunePending = false
+			} else {
+				pruneDueAt = i.now().Add(i.pruneGrace)
+			}
+		}
+		if state := stats.observe(i.now(), source, vector, vectorEnabled); state != "" {
 			stats.log(ctx, state, "", nil)
 		}
 		if source.err != nil {
@@ -568,23 +717,33 @@ func (i *RecallIndexer) run(ctx context.Context) {
 			stats.log(ctx, "retrying", vector.stage, vector.err)
 		}
 		if source.err != nil || vector.err != nil {
-			if !wait(backoff) {
+			if !wait(errorBackoff, false) {
 				return
 			}
-			backoff *= 2
-			if backoff > recallIndexMaxBackoff {
-				backoff = recallIndexMaxBackoff
+			errorBackoff *= 2
+			if errorBackoff > recallIndexMaxBackoff {
+				errorBackoff = recallIndexMaxBackoff
 			}
 			continue
 		}
-		backoff = recallIndexInterval
+		errorBackoff = recallIndexErrorInitialBackoff
 		if source.applied > 0 || vector.applied > 0 {
-			if !wait(recallIndexBatchInterval) {
+			if !wait(i.batchInterval, true) {
 				return
 			}
 			continue
 		}
-		if !wait(recallIndexInterval) {
+		delay := i.idleInterval
+		if prunePending && !pruneDueAt.IsZero() {
+			rem := pruneDueAt.Sub(i.now())
+			if rem < 10*time.Millisecond {
+				rem = 10 * time.Millisecond
+			}
+			if rem < delay {
+				delay = rem
+			}
+		}
+		if !wait(delay, true) {
 			return
 		}
 	}
@@ -629,7 +788,7 @@ func (i *RecallIndexer) indexSources(ctx context.Context) recallIndexBatchResult
 
 func (i *RecallIndexer) indexVectors(ctx context.Context) recallIndexBatchResult {
 	batch := recallIndexBatchResult{observed: -1}
-	docs, err := i.store.ListPendingRecallChunkVectors(ctx, i.embedder.ModelKey(), i.embedder.Dimensions(), recallEmbedBatch)
+	docs, err := i.store.ListPendingRecallChunkVectors(ctx, i.embedder.ModelKey(), i.resolveDimensions(ctx), recallEmbedBatch)
 	if err != nil {
 		batch.stage, batch.err = "list_vectors", err
 		return batch

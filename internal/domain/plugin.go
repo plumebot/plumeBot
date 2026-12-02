@@ -20,5 +20,7 @@ type PluginScheduleStore interface {
 	ClaimDuePluginSchedule(ctx context.Context, plugin, id string, fireAt int64) (bool, error)
 	ListPluginSchedules(ctx context.Context) ([]entity.PluginSchedule, error)
 	ListDuePluginSchedules(ctx context.Context, nowUnix int64) ([]entity.PluginSchedule, error)
+	// NextPluginScheduleFireAt 返回最早一条待执行计划的触发时间戳；无计划时返回 (0, false, nil)。
+	NextPluginScheduleFireAt(ctx context.Context) (int64, bool, error)
 	DeletePluginSchedulesByPlugin(ctx context.Context, plugin string) (int64, error)
 }

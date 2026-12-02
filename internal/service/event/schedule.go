@@ -147,6 +147,10 @@ func (s *PluginScheduler) RecoverOnStart(ctx context.Context) {
 	if s == nil || s.store == nil {
 		return
 	}
+	fireAt, ok, err := s.store.NextPluginScheduleFireAt(ctx)
+	if err == nil && (!ok || fireAt > s.clock.Now().Unix()) {
+		return
+	}
 	list, err := s.store.ListPluginSchedules(ctx)
 	if err != nil {
 		logger.Warn("启动加载插件定时计划失败", logger.Err(err))
@@ -303,42 +307,99 @@ func (s *PluginScheduler) Close() error {
 }
 
 func (s *PluginScheduler) run(ctx context.Context) {
-	timer := time.NewTimer(s.nextDelay(ctx))
-	defer timer.Stop()
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	defer stopTimer()
 
 	for {
+		delay, hasNext := s.stepAndNextDelay(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		var timerCh <-chan time.Time
+		if hasNext {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				stopTimer()
+				timer.Reset(delay)
+			}
+			timerCh = timer.C
+		} else {
+			stopTimer()
+		}
+
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
-			s.Tick(ctx)
+		case <-timerCh:
 		case <-s.wakeCh:
-			s.Tick(ctx)
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 		}
-		timer.Reset(s.nextDelay(ctx))
 	}
 }
 
-func (s *PluginScheduler) nextDelay(ctx context.Context) time.Duration {
-	delay := s.pollInterval
-	list, err := s.store.ListPluginSchedules(ctx)
-	if err != nil || len(list) == 0 {
-		return delay
+func (s *PluginScheduler) stepAndNextDelay(ctx context.Context) (time.Duration, bool) {
+	for {
+		select {
+		case <-s.wakeCh:
+		default:
+		}
+		fireAt, ok, err := s.store.NextPluginScheduleFireAt(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Warn("查询最近插件定时计划失败", logger.Err(err))
+			}
+			return s.pollInterval, true
+		}
+		if !ok {
+			return 0, false
+		}
+		now := s.clock.Now().Unix()
+		if fireAt > now {
+			d := time.Duration(fireAt-now) * time.Second
+			if s.pollInterval > 0 && d > s.pollInterval {
+				d = s.pollInterval
+			}
+			return d, true
+		}
+		s.Tick(ctx)
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		select {
+		case <-s.wakeCh:
+		default:
+		}
+		nextFireAt, stillOK, nextErr := s.store.NextPluginScheduleFireAt(ctx)
+		if nextErr != nil {
+			if ctx.Err() == nil {
+				logger.Warn("查询最近插件定时计划失败", logger.Err(nextErr))
+			}
+			return s.pollInterval, true
+		}
+		if !stillOK {
+			return 0, false
+		}
+		nowAfter := s.clock.Now().Unix()
+		if nextFireAt <= nowAfter {
+			return 100 * time.Millisecond, true
+		}
+		d := time.Duration(nextFireAt-nowAfter) * time.Second
+		if s.pollInterval > 0 && d > s.pollInterval {
+			d = s.pollInterval
+		}
+		return d, true
 	}
-	d := time.Duration(list[0].FireAt-s.clock.Now().Unix()) * time.Second
-	if d <= 0 {
-		return 100 * time.Millisecond
-	}
-	if d < delay {
-		return d
-	}
-	return delay
 }
 
 func (s *PluginScheduler) notifyWake() {

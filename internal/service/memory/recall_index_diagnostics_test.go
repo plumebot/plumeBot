@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,67 +14,113 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/logger"
 )
 
 type recallIndexStoreStub struct {
-	sources      []entity.RecallSource
-	sourceErr    error
-	onListSource func()
-	applied      map[int64]bool
-	replaceAt    int
-	replaceCalls int
-	pending      []entity.RecallDocument
-	pendingErr   error
-	saveErr      error
-	saved        []entity.RecallVector
+	mu               sync.Mutex
+	sources          []entity.RecallSource
+	sourceErr        error
+	onListSource     func()
+	applied          map[int64]bool
+	replaceAt        int
+	replaceCalls     int
+	pending          []entity.RecallDocument
+	pendingErr       error
+	saveErr          error
+	saved            []entity.RecallVector
+	activeGen        int
+	latestDims       int
+	listSourceCalls  int
+	listPendingCalls int
+	activateCalls    int
+	pruneCalls       int
+	latestDimsCalls  int
+	lastPendingDims  int
+	consumeOnApply   bool
 }
 
 func (s *recallIndexStoreStub) ListDirtyRecallChunkSources(context.Context, int) ([]entity.RecallSource, error) {
-	if s.onListSource != nil {
-		s.onListSource()
+	s.mu.Lock()
+	s.listSourceCalls++
+	onList := s.onListSource
+	sources := append([]entity.RecallSource(nil), s.sources...)
+	err := s.sourceErr
+	s.mu.Unlock()
+	if onList != nil {
+		onList()
 	}
-	return s.sources, s.sourceErr
+	return sources, err
 }
 
 func (s *recallIndexStoreStub) ReplaceRecallDocuments(_ context.Context, source entity.RecallSource, _ []entity.RecallDocument) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.replaceCalls++
 	if s.replaceAt == s.replaceCalls {
 		return false, errors.New("replace private detail")
 	}
-	return s.applied[source.ID], nil
+	ok := s.applied[source.ID]
+	if ok && s.consumeOnApply {
+		s.sources = nil
+	}
+	return ok, nil
 }
 
-func (s *recallIndexStoreStub) ListPendingRecallChunkVectors(context.Context, string, int, int) ([]entity.RecallDocument, error) {
-	return s.pending, s.pendingErr
+func (s *recallIndexStoreStub) ListPendingRecallChunkVectors(_ context.Context, _ string, dims int, _ int) ([]entity.RecallDocument, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.listPendingCalls++
+	s.lastPendingDims = dims
+	return append([]entity.RecallDocument(nil), s.pending...), s.pendingErr
 }
 
 func (*recallIndexStoreStub) LoadRecallChunkMessages(context.Context, entity.RecallSource) ([]entity.RecallChunkMessage, error) {
 	return nil, nil
 }
 
-func (*recallIndexStoreStub) ActivateRecallChunks(context.Context, string, int) (bool, error) {
+func (s *recallIndexStoreStub) ActivateRecallChunks(context.Context, string, int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activateCalls++
 	return false, nil
 }
 
-func (*recallIndexStoreStub) ActiveRecallGeneration(context.Context) (int, error) {
-	return entity.RecallIndexLegacy, nil
+func (s *recallIndexStoreStub) ActiveRecallGeneration(context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeGen == 0 {
+		return entity.RecallIndexLegacy, nil
+	}
+	return s.activeGen, nil
 }
 
-func (*recallIndexStoreStub) LatestRecallVectorDimensions(context.Context, string) (int, error) {
-	return 0, nil
+func (s *recallIndexStoreStub) LatestRecallVectorDimensions(context.Context, string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latestDimsCalls++
+	return s.latestDims, nil
 }
 
-func (*recallIndexStoreStub) PruneLegacyRecallIndex(context.Context, string) (bool, error) {
+func (s *recallIndexStoreStub) PruneLegacyRecallIndex(context.Context, string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneCalls++
 	return false, nil
 }
 
 func (s *recallIndexStoreStub) SaveRecallVectors(_ context.Context, vectors []entity.RecallVector) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.saveErr != nil {
 		return s.saveErr
 	}
 	s.saved = append(s.saved, vectors...)
+	if s.consumeOnApply {
+		s.pending = nil
+	}
 	return nil
 }
 
@@ -234,5 +282,182 @@ func TestRecallIndexShutdownCancellationIsNotFailure(t *testing.T) {
 	entries := observed.All()
 	if len(entries) != 1 || entries[0].Level != zapcore.InfoLevel || entries[0].ContextMap()["state"] != "started" {
 		t.Fatalf("关闭取消不应记故障: %+v", entries)
+	}
+}
+
+func TestRecallIndexerSteadyStateSkipsVectorAndStatePollingAndWakesOnNotify(t *testing.T) {
+	store := &recallIndexStoreStub{
+		activeGen:      entity.RecallIndexChunks,
+		latestDims:     3,
+		applied:        map[int64]bool{11: true},
+		consumeOnApply: true,
+	}
+	embedder := recallBatchEmbedderStub{vectors: [][]float32{{1, 0, 0}}}
+	indexer := NewRecallIndexer(store, embedder, RecallIndexerOptions{
+		IdleInterval:  25 * time.Millisecond,
+		BatchInterval: 10 * time.Millisecond,
+		PruneGrace:    10 * time.Millisecond,
+	})
+	indexer.Start(context.Background())
+	defer indexer.Close()
+
+	// 等待经历至少 3 轮空闲周期。
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		srcCalls := store.listSourceCalls
+		store.mu.Unlock()
+		if srcCalls >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	store.mu.Lock()
+	if store.listSourceCalls < 3 {
+		store.mu.Unlock()
+		t.Fatalf("未观测到预期空闲周期: %d", store.listSourceCalls)
+	}
+	if store.activateCalls != 0 {
+		store.mu.Unlock()
+		t.Fatalf("二代已激活态不应重复调用 ActivateRecallChunks，实际=%d", store.activateCalls)
+	}
+	if store.listPendingCalls != 1 {
+		store.mu.Unlock()
+		t.Fatalf("稳态空闲期间不应重复扫描待建向量，期望仅首轮 1 次，实际=%d", store.listPendingCalls)
+	}
+	if store.latestDimsCalls != 1 || store.lastPendingDims != 3 {
+		store.mu.Unlock()
+		t.Fatalf("向量维数应仅预热探测 1 次并复用: calls=%d dims=%d", store.latestDimsCalls, store.lastPendingDims)
+	}
+	if store.pruneCalls != 1 {
+		store.mu.Unlock()
+		t.Fatalf("启动已处于二代时应自动触发 1 次旧代清理，实际=%d", store.pruneCalls)
+	}
+	store.mu.Unlock()
+	if err := indexer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 验证长空闲间隔下 Notify 立即唤醒并执行增量源 + 向量化。
+	store2 := &recallIndexStoreStub{
+		activeGen:      entity.RecallIndexChunks,
+		latestDims:     3,
+		applied:        map[int64]bool{21: true},
+		consumeOnApply: true,
+	}
+	longIndexer := NewRecallIndexer(store2, embedder, RecallIndexerOptions{
+		IdleInterval:  10 * time.Second,
+		BatchInterval: 10 * time.Millisecond,
+	})
+	longIndexer.Start(context.Background())
+	defer longIndexer.Close()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		store2.mu.Lock()
+		doneInit := store2.listPendingCalls == 1 && store2.pruneCalls == 1
+		store2.mu.Unlock()
+		if doneInit {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	store2.mu.Lock()
+	store2.sources = []entity.RecallSource{{Kind: entity.RecallSourceMessageChunk, ID: 21, Version: 1, SessionKey: "g1"}}
+	store2.pending = []entity.RecallDocument{{ID: 99, Version: 1, Text: "新消息分块"}}
+	store2.mu.Unlock()
+
+	wakeStart := time.Now()
+	longIndexer.Notify()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		store2.mu.Lock()
+		savedCount := len(store2.saved)
+		store2.mu.Unlock()
+		if savedCount == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	store2.mu.Lock()
+	savedCount := len(store2.saved)
+	store2.mu.Unlock()
+	if savedCount != 1 {
+		t.Fatalf("Notify 唤醒后应立即完成增量向量化，saved=%d", savedCount)
+	}
+	if elapsed := time.Since(wakeStart); elapsed > 2*time.Second {
+		t.Fatalf("Notify 唤醒延迟过高: %v", elapsed)
+	}
+}
+
+type stubMediaDescriber struct{}
+
+func (stubMediaDescriber) Describe(context.Context, entity.ContentPart) (string, error) {
+	return "测试图片描述", nil
+}
+
+type notifyTestStorage struct {
+	domain.Storage
+}
+
+func (*notifyTestStorage) SaveMessage(context.Context, string, entity.Message) error { return nil }
+func (*notifyTestStorage) UpdateMessageParts(context.Context, string, []entity.ContentPart) error {
+	return nil
+}
+func (*notifyTestStorage) SaveSummary(context.Context, entity.Summary) error { return nil }
+func (*notifyTestStorage) ListSummaries(context.Context, string, int) ([]entity.Summary, error) {
+	return nil, nil
+}
+func (*notifyTestStorage) GetGroupProfile(context.Context, string) (*entity.GroupProfile, error) {
+	return nil, entity.ErrNotFound
+}
+func (*notifyTestStorage) GetPersonaByAgent(context.Context, string) (*entity.Persona, error) {
+	return nil, entity.ErrNotFound
+}
+func (*notifyTestStorage) ListMemberFacts(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+func (*notifyTestStorage) ListConfirmedJargon(context.Context, string) ([]string, error) {
+	return nil, nil
+}
+
+func TestMemoryServiceNotifiesRecallOnPersistDescribeAndSummaryArchive(t *testing.T) {
+	var notifies atomic.Int32
+	svc := NewMemoryServiceWithOptions(
+		NewWindow(),
+		&notifyTestStorage{},
+		nil,
+		BuilderConfig{AgentName: "bot", DefaultPersona: "persona"},
+		stubMediaDescriber{},
+		WithRecallNotifier(func() { notifies.Add(1) }),
+	)
+
+	ctx := context.Background()
+	msg := entity.Message{
+		MessageID: "m-img-1", GroupID: "g1", UserID: "u1", MessageType: "group", Timestamp: 100,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeImage, URL: "https://example.com/a.png"}},
+	}
+	if _, err := svc.PersistMessage(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := notifies.Load(); got != 1 {
+		t.Fatalf("PersistMessage 后应唤醒 1 次，实际=%d", got)
+	}
+
+	if _, err := svc.BuildMessages(ctx, msg, "bot-id"); err != nil {
+		t.Fatal(err)
+	}
+	if got := notifies.Load(); got != 2 {
+		t.Fatalf("UpdateMessageParts 描述回填后应唤醒第 2 次，实际=%d", got)
+	}
+
+	if err := svc.compressor.summaries.saveSummaryOutsideLock(ctx, entity.Summary{ChatID: "g1", Seq: 1, Text: "摘要"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := notifies.Load(); got != 3 {
+		t.Fatalf("SaveSummary 归档后应唤醒第 3 次，实际=%d", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,8 +43,11 @@ func (c *fakeClock) Advance(d time.Duration) {
 
 // memScheduleStore 是内存实现的 domain.PluginScheduleStore，供 service 单测使用（遵守 service 不 import infra 规则）。
 type memScheduleStore struct {
-	mu   sync.Mutex
-	rows map[string]entity.PluginSchedule
+	mu            sync.Mutex
+	rows          map[string]entity.PluginSchedule
+	nextFireCalls atomic.Int64
+	listDueCalls  atomic.Int64
+	listAllCalls  atomic.Int64
 }
 
 func newMemScheduleStore() *memScheduleStore {
@@ -97,6 +101,7 @@ func (m *memScheduleStore) ClaimDuePluginSchedule(_ context.Context, plugin, id 
 }
 
 func (m *memScheduleStore) ListPluginSchedules(_ context.Context) ([]entity.PluginSchedule, error) {
+	m.listAllCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]entity.PluginSchedule, 0, len(m.rows))
@@ -108,6 +113,7 @@ func (m *memScheduleStore) ListPluginSchedules(_ context.Context) ([]entity.Plug
 }
 
 func (m *memScheduleStore) ListDuePluginSchedules(_ context.Context, nowUnix int64) ([]entity.PluginSchedule, error) {
+	m.listDueCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []entity.PluginSchedule
@@ -118,6 +124,21 @@ func (m *memScheduleStore) ListDuePluginSchedules(_ context.Context, nowUnix int
 	}
 	sortSchedules(out)
 	return out, nil
+}
+
+func (m *memScheduleStore) NextPluginScheduleFireAt(_ context.Context) (int64, bool, error) {
+	m.nextFireCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var earliest int64
+	found := false
+	for _, r := range m.rows {
+		if !found || r.FireAt < earliest {
+			earliest = r.FireAt
+			found = true
+		}
+	}
+	return earliest, found, nil
 }
 
 func (m *memScheduleStore) DeletePluginSchedulesByPlugin(_ context.Context, plugin string) (int64, error) {
@@ -419,5 +440,90 @@ func TestScheduleV1CompatAndLifecycle(t *testing.T) {
 	}
 	if err := sch.Close(); err != nil {
 		t.Fatalf("Close 失败: %v", err)
+	}
+}
+
+// TestScheduleEmptyTableZeroPollingAndWakeOnApply 验证空表期间零周期轮询，新增计划后立即唤醒并触发，清空后重新进入零轮询。
+func TestScheduleEmptyTableZeroPollingAndWakeOnApply(t *testing.T) {
+	fired := make(chan string, 2)
+	_, _, store, clk, _, _ := newSchedulerFixture(t, func(_ context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
+		if req.Trigger == entity.TriggerSchedule {
+			fired <- req.ScheduleID
+		}
+		return entity.PluginResult{}, nil
+	})
+	// 重新构造带短 PollInterval 的调度器，以放大检验空表期是否发生周期轮询。
+	dir := t.TempDir()
+	plugDir := filepath.Join(dir, "csstats")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(map[string]any{"name": "csstats", "path": "csstats.exe", "commands": []string{"team"}})
+	if err := os.WriteFile(filepath.Join(plugDir, "plugin.json"), meta, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plugSvc := plugin.NewPluginService(func(string) (plugin.PluginClient, error) {
+		return &stubPluginClient{fn: func(_ context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
+			if req.Trigger == entity.TriggerSchedule {
+				fired <- req.ScheduleID
+			}
+			return entity.PluginResult{}, nil
+		}}, nil
+	})
+	if err := plugSvc.Discover(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(plugSvc.Close)
+
+	sch := NewPluginScheduler(store, plugSvc, &fakeSessionCtxProvider{}, nil, SchedulerOptions{
+		Clock:        clk,
+		PollInterval: 15 * time.Millisecond,
+	})
+	sch.Start(context.Background())
+	defer sch.Close()
+
+	// 等待启动完成首查并进入空表休眠。
+	deadline := time.Now().Add(time.Second)
+	for store.nextFireCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	afterStartNext := store.nextFireCalls.Load()
+	time.Sleep(90 * time.Millisecond)
+
+	if got := store.listDueCalls.Load(); got != 0 {
+		t.Fatalf("空表休眠期不应查询 ListDuePluginSchedules，实际=%d", got)
+	}
+	if got := store.listAllCalls.Load(); got != 0 {
+		t.Fatalf("空表休眠期不应查询 ListPluginSchedules，实际=%d", got)
+	}
+	if got := store.nextFireCalls.Load(); got != afterStartNext {
+		t.Fatalf("空表休眠期不应周期轮询 NextPluginScheduleFireAt: start=%d after90ms=%d", afterStartNext, got)
+	}
+
+	// 新增计划应立即唤醒调度器，推进虚拟时钟后按期触发并重新回落至空表休眠。
+	sch.Apply(context.Background(), "csstats", entity.Session{GroupID: "g1", UserID: "u1"}, []entity.ScheduleOp{{
+		Op:     entity.ScheduleOpCreate,
+		ID:     "wake-job",
+		FireAt: clk.Now().Unix() + 60,
+	}})
+	clk.Advance(61 * time.Second)
+
+	select {
+	case id := <-fired:
+		if id != "wake-job" {
+			t.Fatalf("触发计划 ID 异常: %q", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Apply 后调度器未及时唤醒触发计划")
+	}
+
+	// 触发清空后应恢复零轮询。
+	time.Sleep(30 * time.Millisecond)
+	afterFireNext := store.nextFireCalls.Load()
+	afterFireDue := store.listDueCalls.Load()
+	time.Sleep(80 * time.Millisecond)
+	if store.nextFireCalls.Load() != afterFireNext || store.listDueCalls.Load() != afterFireDue {
+		t.Fatalf("计划执行清空后应恢复空表零轮询: next %d->%d due %d->%d",
+			afterFireNext, store.nextFireCalls.Load(), afterFireDue, store.listDueCalls.Load())
 	}
 }

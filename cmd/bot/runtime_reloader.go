@@ -173,6 +173,19 @@ func (c *recallRuntimeController) Recaller() domain.MemoryRecaller {
 	return c.recaller
 }
 
+// Notify 唤醒当前运行的后台召回索引器，支持热重载切换后的最新实例。
+func (c *recallRuntimeController) Notify() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	idx := c.indexer
+	c.mu.Unlock()
+	if idx != nil {
+		idx.Notify()
+	}
+}
+
 func (c *recallRuntimeController) initEmbedderLocked(cfg config.Config) {
 	entry, ok := cfg.LLM.EmbeddingEntry()
 	if !ok {
@@ -183,6 +196,11 @@ func (c *recallRuntimeController) initEmbedderLocked(cfg config.Config) {
 	if err != nil {
 		logger.Warn("记忆召回配置：向量客户端不可用，索引器未启动", logger.S("effective_mode", "vector"), logger.S("reason", "embedding_init_failed"))
 		return
+	}
+	if c.store != nil && c.store.index != nil {
+		if dims, dErr := c.store.index.LatestRecallVectorDimensions(c.rootCtx, embedder.ModelKey()); dErr == nil && dims > 0 {
+			embedder.SeedDimensions(dims)
+		}
 	}
 	c.embedder = embedder
 	logger.Info("记忆召回配置", logger.S("effective_mode", "vector"),

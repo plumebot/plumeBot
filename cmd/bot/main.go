@@ -216,6 +216,7 @@ func run() (bool, string) {
 		},
 		describerInfra,
 	)
+	memorySvc.SetRecallNotifier(recallCtrl.Notify)
 	// 依赖顺序：记忆压缩排空需在关闭召回索引和 SQLite 之前执行。
 	defer closeMemoryService(memorySvc)
 	reloader := newAgentRuntimeReloader(

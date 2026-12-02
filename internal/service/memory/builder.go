@@ -103,6 +103,8 @@ func (s *MemoryService) describeMessage(ctx context.Context, describer domain.Me
 		}
 		if err := s.store.UpdateMessageParts(ctx, m.MessageID, m.Parts); err != nil {
 			logger.Warn("持久化图片描述失败", logger.S("message_id", m.MessageID), logger.Err(err))
+		} else {
+			s.notifyRecallSourceChanged()
 		}
 		s.backfillParts(ctx, m.SessionKey(), m.MessageID, m.Parts)
 	}

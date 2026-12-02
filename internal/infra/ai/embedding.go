@@ -62,6 +62,18 @@ func (e *OpenAIEmbedder) Dimensions() int {
 	return e.dimensions
 }
 
+// SeedDimensions 在尚未发起请求前预热历史已知向量维数；已有维数时不覆盖。
+func (e *OpenAIEmbedder) SeedDimensions(dimensions int) {
+	if e == nil || dimensions <= 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.dimensions == 0 {
+		e.dimensions = dimensions
+	}
+	e.mu.Unlock()
+}
+
 func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
