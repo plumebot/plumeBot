@@ -58,8 +58,20 @@ func TestRecallQueryPlansAvoidMultiIndexOrAndUseCoveringIndexes(t *testing.T) {
 			mustHave: []string{
 				"COVERING INDEX idx_recall_documents_gen2",
 				"COVERING INDEX idx_recall_vectors_ready",
+				"SCAN m",
 			},
-			forbidAll: []string{"MULTI-INDEX OR"},
+			forbidAll: []string{"MULTI-INDEX OR", "USE TEMP B-TREE", "AUTOMATIC COVERING INDEX"},
+		},
+		{
+			name:  "sqlActivateRecallChunks",
+			query: sqlActivateRecallChunks,
+			args:  []any{"model-v1", 0, 0},
+			mustHave: []string{
+				"COVERING INDEX idx_recall_documents_gen2",
+				"COVERING INDEX idx_recall_vectors_ready",
+				"COVERING INDEX idx_conversation_summary_version",
+			},
+			forbidAll: []string{"MULTI-INDEX OR", "AUTOMATIC COVERING INDEX"},
 		},
 		{
 			name:  "sqlRecallVectorWithDimensions",
@@ -76,6 +88,7 @@ func TestRecallQueryPlansAvoidMultiIndexOrAndUseCoveringIndexes(t *testing.T) {
 			args:  []any{`["g1"]`, "model-v1", 3, nil, nil},
 			mustHave: []string{
 				"idx_recall_documents_session_time",
+				"COVERING INDEX idx_recall_vectors_ready",
 			},
 			forbidAll: []string{"MULTI-INDEX OR", "SCAN m"},
 		},
@@ -281,6 +294,17 @@ func TestMigration011AndPruneLegacyRecallIndexShrinksDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO recall_fts(rowid, content) VALUES (9999, '历史孤儿 FTS 条目')`); err != nil {
+		tx.Rollback()
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO recall_document_messages(document_id, message_row_id, source_version, position, from_rune, to_rune) VALUES (9999, 1, 1, 0, 0, 4)`); err != nil {
+		tx.Rollback()
+		rawDB.Close()
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		rawDB.Close()
 		t.Fatal(err)
@@ -318,12 +342,18 @@ func TestMigration011AndPruneLegacyRecallIndexShrinksDatabase(t *testing.T) {
 		t.Fatalf("未知模型维数应为 0: dims=%d err=%v", unknownDims, err)
 	}
 
-	var legacyDocs, legacySources int
+	var legacyDocs, legacySources, legacyFTS, orphanSpans int
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_documents WHERE source_kind IN ('message', 'summary')`).Scan(&legacyDocs); err != nil || legacyDocs != 0 {
 		t.Fatalf("011 迁移后不应残留一代文档: count=%d err=%v", legacyDocs, err)
 	}
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_indexed_sources WHERE source_kind IN ('message', 'summary')`).Scan(&legacySources); err != nil || legacySources != 0 {
 		t.Fatalf("011 迁移后不应残留一代来源状态: count=%d err=%v", legacySources, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_fts`).Scan(&legacyFTS); err != nil || legacyFTS != 0 {
+		t.Fatalf("011 迁移后不应残留一代 FTS 条目（含孤儿）: count=%d err=%v", legacyFTS, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_document_messages WHERE NOT EXISTS (SELECT 1 FROM recall_documents d WHERE d.id = recall_document_messages.document_id)`).Scan(&orphanSpans); err != nil || orphanSpans != 0 {
+		t.Fatalf("011 迁移后不应残留孤儿 span: count=%d err=%v", orphanSpans, err)
 	}
 
 	infoAfterOpen, err := os.Stat(dbPath)
@@ -351,6 +381,12 @@ func TestMigration011AndPruneLegacyRecallIndexShrinksDatabase(t *testing.T) {
 			}
 		}
 	}
+	if _, err := tx2.ExecContext(ctx,
+		`INSERT INTO recall_vectors(document_id, model_key, content_version, dimensions, vector) VALUES (?, 'model-partial', 1, ?, ?)`,
+		2001, vectorDims, vecBlob); err != nil {
+		tx2.Rollback()
+		t.Fatal(err)
+	}
 	if err := tx2.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +396,21 @@ func TestMigration011AndPruneLegacyRecallIndexShrinksDatabase(t *testing.T) {
 	infoBeforePrune, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// 验证目标模型尚无向量或仅部分构建完成时，不得误删既有模型向量。
+	for _, unreadyModel := range []string{"model-missing", "model-partial"} {
+		reclaimedUnready, err := store.PruneLegacyRecallIndex(ctx, unreadyModel)
+		if err != nil || reclaimedUnready {
+			t.Fatalf("目标模型 %s 未就绪时不应清理既有模型向量: reclaimed=%v err=%v", unreadyModel, reclaimedUnready, err)
+		}
+	}
+	var currentBeforePrune, oldBeforePrune int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_vectors WHERE model_key='model-current'`).Scan(&currentBeforePrune); err != nil || currentBeforePrune != totalChunks {
+		t.Fatalf("未就绪模型保护期应保留 model-current 向量: count=%d err=%v", currentBeforePrune, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_vectors WHERE model_key LIKE 'model-old-%'`).Scan(&oldBeforePrune); err != nil || oldBeforePrune != totalChunks*5 {
+		t.Fatalf("未就绪模型保护期应保留历史模型向量: count=%d err=%v", oldBeforePrune, err)
 	}
 
 	reclaimed, err := store.PruneLegacyRecallIndex(ctx, "model-current")

@@ -1,8 +1,7 @@
 -- 重写召回有效文档视图消除 MULTI-INDEX OR、建立无 BLOB 覆盖索引并清理存量二代库的一代废弃派生数据
 
 DELETE FROM recall_fts
-WHERE (SELECT active_generation FROM recall_index_state WHERE id = 1) = 2
-  AND rowid IN (SELECT id FROM recall_documents WHERE source_kind IN ('message', 'summary'));
+WHERE (SELECT active_generation FROM recall_index_state WHERE id = 1) = 2;
 
 DELETE FROM recall_document_messages
 WHERE (SELECT active_generation FROM recall_index_state WHERE id = 1) = 2
@@ -19,6 +18,12 @@ WHERE (SELECT active_generation FROM recall_index_state WHERE id = 1) = 2
 DELETE FROM recall_indexed_sources
 WHERE (SELECT active_generation FROM recall_index_state WHERE id = 1) = 2
   AND source_kind IN ('message', 'summary');
+
+DELETE FROM recall_document_messages
+WHERE NOT EXISTS (
+    SELECT 1 FROM recall_documents d
+    WHERE d.id = recall_document_messages.document_id
+);
 
 DELETE FROM recall_vectors
 WHERE NOT EXISTS (

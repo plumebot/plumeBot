@@ -126,7 +126,7 @@ SELECT ?, id, content_version, ?, ?, ? FROM messages WHERE id=? AND session_key=
 
 	// 重启还未请求 embedding 时，用同模型的最近有效向量维数续建，不混用多个空间。
 	sqlLatestRecallChunkDimensions = `SELECT v.dimensions FROM recall_vectors v INDEXED BY idx_recall_vectors_ready
-JOIN recall_valid_documents d ON d.id=v.document_id AND d.source_version=v.content_version
+CROSS JOIN recall_valid_documents d ON d.id=v.document_id AND d.source_version=v.content_version
 WHERE v.model_key=?1 AND v.dimensions>0 AND length(v.vector)=v.dimensions*4 AND d.index_generation=2
 ORDER BY v.document_id DESC LIMIT 1`
 
@@ -145,7 +145,7 @@ missing(id) AS MATERIALIZED (
  ORDER BY d.id
 )
 SELECT d.id, d.source_kind, d.source_id, d.segment_no, d.session_key, d.source_version, d.content, d.event_from, d.event_to
-FROM missing m JOIN recall_valid_documents d ON d.id=m.id
+FROM missing m CROSS JOIN recall_valid_documents d ON d.id=m.id
 LIMIT ?4`
 
 	// 读写同条语句，发布时重新确认所有目标索引均已就绪，不依赖 worker 的分次快照。
@@ -170,20 +170,37 @@ WHERE id=1 AND active_generation=1
    WHERE i.source_kind='summary_chunk' AND i.source_id=s.id AND i.source_version>=s.content_version
   )
  )
- AND (?1='' OR NOT EXISTS (SELECT 1 FROM missing m JOIN recall_valid_documents d ON d.id=m.id))`
+ AND (?1='' OR NOT EXISTS (SELECT 1 FROM missing m CROSS JOIN recall_valid_documents d ON d.id=m.id))`
 
-	sqlPruneLegacyRecallFTS = `DELETE FROM recall_fts
-WHERE rowid IN (SELECT id FROM recall_documents WHERE source_kind IN ('message', 'summary'))`
+	sqlPruneLegacyRecallFTS   = `DELETE FROM recall_fts`
 	sqlPruneLegacyRecallSpans = `DELETE FROM recall_document_messages
 WHERE document_id IN (SELECT id FROM recall_documents WHERE source_kind IN ('message', 'summary'))`
 	sqlPruneLegacyRecallVectors = `DELETE FROM recall_vectors
 WHERE document_id IN (SELECT id FROM recall_documents WHERE source_kind IN ('message', 'summary'))`
 	sqlPruneLegacyRecallDocuments = `DELETE FROM recall_documents WHERE source_kind IN ('message', 'summary')`
 	sqlPruneLegacyRecallSources   = `DELETE FROM recall_indexed_sources WHERE source_kind IN ('message', 'summary')`
-	sqlPruneStaleRecallVectors    = `DELETE FROM recall_vectors
+	sqlPruneOrphanRecallSpans     = `DELETE FROM recall_document_messages
+WHERE NOT EXISTS (
+ SELECT 1 FROM recall_documents d WHERE d.id=recall_document_messages.document_id)`
+	sqlPruneStaleRecallVectors = `DELETE FROM recall_vectors
 WHERE NOT EXISTS (
  SELECT 1 FROM recall_documents d WHERE d.id=recall_vectors.document_id AND d.source_version=recall_vectors.content_version)`
-	sqlPruneAbandonedModelVectors = `DELETE FROM recall_vectors WHERE model_key <> ?`
+	sqlPruneAbandonedModelVectors = `WITH expected(dimensions) AS MATERIALIZED (
+ SELECT (` + sqlLatestRecallChunkDimensions + `)
+),
+missing(id) AS MATERIALIZED (
+ SELECT d.id FROM recall_documents d INDEXED BY idx_recall_documents_gen2
+ CROSS JOIN expected e
+ WHERE d.source_kind IN ('message_chunk', 'summary_chunk')
+   AND NOT EXISTS (
+    SELECT 1 FROM recall_vectors v INDEXED BY idx_recall_vectors_ready
+    WHERE v.model_key=?1 AND v.document_id=d.id AND v.content_version=d.source_version
+      AND v.dimensions=e.dimensions AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+   )
+)
+DELETE FROM recall_vectors
+WHERE ?1<>'' AND model_key<>?1
+  AND NOT EXISTS (SELECT 1 FROM missing m CROSS JOIN recall_valid_documents d ON d.id=m.id)`
 	sqlOptimizeRecallFTS          = `INSERT INTO recall_fts(recall_fts) VALUES('optimize')`
 	sqlOptimizeRecallChunkFTS     = `INSERT INTO recall_chunk_fts(recall_chunk_fts) VALUES('optimize')`
 	sqlFreelistCount              = `PRAGMA freelist_count`
@@ -265,16 +282,19 @@ ORDER BY d.event_from DESC, d.id DESC LIMIT ?`
 	        (SELECT active_generation FROM recall_index_state WHERE id=1) AS generation
 	), scoped AS MATERIALIZED (
 	 SELECT d.id, d.source_version, d.event_from, d.event_to
-	 FROM recall_valid_documents d CROSS JOIN p
+	 FROM p CROSS JOIN recall_valid_documents d
 	 WHERE d.index_generation=p.generation AND d.session_key IN (SELECT value FROM json_each(?1))
 	), eligible AS MATERIALIZED (
 	 SELECT d.id, d.source_version FROM scoped d
 	 WHERE (?4 IS NULL AND ?5 IS NULL) OR
 	       (d.event_from IS NOT NULL AND d.event_to IS NOT NULL AND (?4 IS NULL OR d.event_from>=?4) AND (?5 IS NULL OR d.event_to<?5))
 	), vector_state AS MATERIALIZED (
-	 SELECT v.document_id FROM eligible d
-	 LEFT JOIN recall_vectors v ON v.model_key=?2 AND v.document_id=d.id AND v.content_version=d.source_version
-	  AND (?3<=0 OR v.dimensions=?3) AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+	 SELECT EXISTS(
+	  SELECT 1 FROM recall_vectors v INDEXED BY idx_recall_vectors_ready
+	  WHERE v.model_key=?2 AND v.document_id=d.id AND v.content_version=d.source_version
+	    AND (?3<=0 OR v.dimensions=?3) AND v.dimensions>0 AND length(v.vector)=v.dimensions*4
+	 ) AS ready
+	 FROM eligible d
 	 WHERE ?2<>''
 	)
 	SELECT
@@ -291,11 +311,11 @@ ORDER BY d.event_from DESC, d.id DESC LIMIT ?`
 	   LEFT JOIN recall_indexed_sources i ON i.source_kind=CASE p.generation WHEN 1 THEN 'summary' ELSE 'summary_chunk' END AND i.source_id=s.id
 	   WHERE COALESCE(i.source_version,0)<s.content_version
 	   AND ((?4 IS NULL AND ?5 IS NULL) OR (s.event_from IS NOT NULL AND s.event_to IS NOT NULL AND (?4 IS NULL OR s.event_from>=?4) AND (?5 IS NULL OR s.event_to<?5))))
-	 OR EXISTS(SELECT 1 FROM vector_state WHERE document_id IS NULL),
+	 OR EXISTS(SELECT 1 FROM vector_state WHERE ready=0),
 	 EXISTS(SELECT 1 FROM scoped WHERE event_from IS NULL OR event_to IS NULL),
 	 EXISTS(SELECT 1 FROM scoped d WHERE (d.event_from < ?4 AND d.event_to >= ?4)
 	    OR (d.event_from < ?5 AND d.event_to >= ?5)),
-	 EXISTS(SELECT 1 FROM vector_state WHERE document_id IS NOT NULL),
+	 EXISTS(SELECT 1 FROM vector_state WHERE ready=1),
 	 (SELECT generation FROM p)`
 
 	sqlRecallVectorWithDimensions = `WITH scoped AS MATERIALIZED (

@@ -110,25 +110,26 @@ flowchart TB
      ```
    - 彻底消除 SQLite `MULTI-INDEX OR` 优化器误判，使前台 `sqlRecallVectorWithDimensions` 与 `sqlRecallCoverageWithVectors` 重新命中 `idx_recall_documents_session_time(session_key, event_from, id)`。
 2. **新增无 BLOB 轻量覆盖索引（`011_recall_perf_and_gc.sql`）**：
-   - `idx_recall_vectors_ready ON recall_vectors(model_key, document_id, content_version, dimensions) WHERE dimensions > 0 AND length(vector) = dimensions * 4`：仅包含元数据列，完全避开数 KB `vector BLOB` 溢出页；
-   - `idx_recall_documents_gen2 ON recall_documents(id, source_version) WHERE source_kind IN ('message_chunk', 'summary_chunk')`：按 `id` 顺序精确覆盖二代文档，跳过一代旧行并避免 `USE TEMP B-TREE FOR ORDER BY`。
+   - `idx_recall_vectors_ready ON recall_vectors(model_key, document_id, content_version, dimensions, (length(vector)))`：唯一表达式覆盖索引，仅存元数据列与 `length(vector)` 整数长度，完全避开数 KB `vector BLOB` 溢出页；
+   - `idx_recall_documents_gen2 ON recall_documents(id, source_version, source_kind) WHERE source_kind IN ('message_chunk', 'summary_chunk')`：按 `id` 顺序精确覆盖二代文档，跳过一代旧行并避免 `USE TEMP B-TREE FOR ORDER BY`；
+   - `idx_conversation_summary_version ON conversation_summary(id, content_version)`：按主键序覆盖脏摘要检查，避免扫描 `conversation_summary` 正文页。
 3. **重构核心召回 SQL（`internal/infra/sqlite/queries.go`）**：
-   - `sqlListPendingRecallChunkVectors` 与 `sqlActivateRecallChunks`：先通过 `idx_recall_documents_gen2` 左反连接 `idx_recall_vectors_ready` 物化缺失向量的 `document_id`，再仅对候选行关联 `recall_valid_documents` 校验有效性——**稳态 0 待建时关联子查询执行 0 次**；`expected(dimensions)` 改为以 `recall_vectors v` 驱动按 `v.document_id DESC LIMIT 1` 命中 `idx_recall_vectors_ready` 首行即停；
-   - `sqlRecallCoverageWithVectors`：对 `p` 与 `scoped` 显式声明 `AS MATERIALIZED`，消除 4 次视图重复展开与 `generation=2` 下的 `messages` 全表扫描（`SCAN m`）；
+   - `sqlListPendingRecallChunkVectors` 与 `sqlActivateRecallChunks`：先通过 `idx_recall_documents_gen2` 左反连接 `idx_recall_vectors_ready` 物化缺失向量的 `document_id`，再经 `missing m CROSS JOIN recall_valid_documents d ON d.id = m.id` 强制以物化候选集驱动主键点查——**稳态 0 待建时关联子查询执行 0 次**；`expected(dimensions)` 改为以 `recall_vectors v` 驱动 `CROSS JOIN recall_valid_documents d` 按 `v.document_id DESC LIMIT 1` 命中 `idx_recall_vectors_ready` 首行即停；
+   - `sqlRecallCoverageWithVectors`：对 `p` 与 `scoped` 显式声明 `AS MATERIALIZED` 并采用 `p CROSS JOIN recall_valid_documents d` 驱动，消除 4 次视图重复展开与 `generation=2` 下的 `messages` 全表扫描（`SCAN m`）；同时 `vector_state` 显式使用 `INDEXED BY idx_recall_vectors_ready` 实现纯覆盖索引零回表；
    - 优化 `sqlListDirtyRecallChunkSources` 的 `summary_chunk` 分支索引扫描开销。
 
 ### 4.2 旧代派生索引清理与 SQLite 物理体积缩减（`P11-001`）
 
 1. **迁移期存量清理（`011_recall_perf_and_gc.sql`）**：
-   - 仅在 `(SELECT active_generation FROM recall_index_state WHERE id = 1) = 2` 时执行一代派生数据删除（覆盖 `recall_fts`、`recall_document_messages`、`recall_vectors`、`recall_documents`、`recall_indexed_sources` 中 `source_kind IN ('message', 'summary')` 的记录，以及 `content_version <> source_version` 的过期向量）；
+   - 仅在 `(SELECT active_generation FROM recall_index_state WHERE id = 1) = 2` 时执行一代派生数据删除（覆盖 `recall_fts` 全表旧条目、`recall_document_messages`、`recall_vectors`、`recall_documents`、`recall_indexed_sources` 中 `source_kind IN ('message', 'summary')` 的记录），并清理孤儿 `recall_document_messages` 及 `content_version <> source_version` 的过期向量；
    - 当库处于 `active_generation = 1`（新建库或正在从一代平滑升级至二代）时自动跳过，100% 保障升级窗口期可用性与既有单测兼容。
 2. **运行时幂等瘦身接口 `PruneLegacyRecallIndex(ctx context.Context, keepModelKey string) (bool, error)`**：
    - 检查 `active_generation == 2` 后，在事务内幂等删除：
-     1) 残留一代派生数据（`source_kind IN ('message', 'summary')` 及 `recall_fts` 全部旧条目）；
+     1) 残留一代派生数据（`source_kind IN ('message', 'summary')`、`recall_fts` 全部旧条目与孤儿 `recall_document_messages`）；
      2) 孤立或版本过期的 `recall_vectors`；
-     3) 当 `keepModelKey != ""` 且当前 `keepModelKey` 下已无待建向量时，清理其他已废弃 `model_key` 的历史向量；
-   - 事务提交后执行 FTS5 紧缩（`INSERT INTO recall_fts(recall_fts) VALUES('optimize')`、`INSERT INTO recall_chunk_fts(recall_chunk_fts) VALUES('optimize')`）；
-   - 读取 `PRAGMA freelist_count`，若空闲页 `>= 256`（默认 4KB 页即 `>= 1 MiB` 可回收空间），在**事务外**执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，真正缩减磁盘上的 `plumebot.db` 与 `plumebot.db-wal` 体积。
+     3) 当 `keepModelKey != ""` 且当前 `keepModelKey` 下所有有效二代文档均已具备同维数有效向量（无待建向量）时，清理其他已废弃 `model_key` 的历史向量；
+   - 事务内清理命中时执行 FTS5 紧缩（`INSERT INTO recall_fts(recall_fts) VALUES('optimize')`、`INSERT INTO recall_chunk_fts(recall_chunk_fts) VALUES('optimize')`）；
+   - 事务提交后读取 `PRAGMA freelist_count`，若空闲页 `>= 256`（默认 4KB 页即 `>= 1 MiB` 可回收空间），在**事务外**执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，真正缩减磁盘上的 `plumebot.db` 与 `plumebot.db-wal` 体积；在线并发期若因锁繁忙导致 `VACUUM` 跳过，记录 `Warn` 日志降级放行（释放页已归入 `freelist` 复用，留待后续空闲或启动期 `Open()` 兜底紧缩）。
 
 ### 4.3 `RecallIndexer` 脏标记门控、事件唤醒与维数预热（`P11-002`）
 

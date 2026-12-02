@@ -137,6 +137,7 @@ func (s *Storage) PruneLegacyRecallIndex(ctx context.Context, keepModelKey strin
 		sqlPruneLegacyRecallVectors,
 		sqlPruneLegacyRecallDocuments,
 		sqlPruneLegacyRecallSources,
+		sqlPruneOrphanRecallSpans,
 		sqlPruneStaleRecallVectors,
 	} {
 		res, err := tx.ExecContext(ctx, stmt)
@@ -172,7 +173,14 @@ func (s *Storage) PruneLegacyRecallIndex(ctx context.Context, keepModelKey strin
 	}
 
 	compacted, err := s.compactIfNeeded(ctx)
-	return deleted > 0 || compacted, err
+	if err != nil {
+		if ctx.Err() != nil {
+			return deleted > 0, err
+		}
+		logger.From(ctx).Warn("SQLite 在线空间紧缩跳过，留待后续或重启回收", logger.Err(err))
+		return deleted > 0, nil
+	}
+	return deleted > 0 || compacted, nil
 }
 
 func (s *Storage) compactIfNeeded(ctx context.Context) (bool, error) {
@@ -189,7 +197,7 @@ func (s *Storage) compactIfNeeded(ctx context.Context) (bool, error) {
 	if _, err := s.db.ExecContext(ctx, sqlTruncateWAL); err != nil {
 		return false, err
 	}
-	logger.Info("SQLite 存储空间已紧缩回收", logger.I64("freelist_pages", freelist))
+	logger.From(ctx).Info("SQLite 存储空间已紧缩回收", logger.I64("freelist_pages", freelist))
 	return true, nil
 }
 
