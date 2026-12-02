@@ -27,6 +27,7 @@ PlumeBot 是基于 OneBot v11 协议的 QQ「赛博群友」，对接 NapCat，�
 | [qqbot-plan.md](qqbot-plan.md) | 多平台连接器扩展与 QQ 官方机器人接入计划书（`domain.Connector`、`agent_platform` 绑定、`800` 号段透明映射、轻量 WS + OpenAPI v2） |
 | [agent-llm-admin-plan.md](agent-llm-admin-plan.md) | 多智能体（Agent）管理、LLM 配置入库与一体化控制台计划书（平台全网页化、模型池与多 Agent 入库、同平台热重载、一键优雅重启、Angel White 前端升级） |
 | [stability-governance-plan.md](stability-governance-plan.md) | P6-003 稳定性收官与无界资源治理计划书（`B-004` 有界内存淘汰、`B-036` 群配置缓存与即时失效、`B-022` 图片磁盘缓存清理、双层稳定性压测） |
+| [perf-optimization-plan.md](perf-optimization-plan.md) | 第十一阶段后台索引、存储瘦身与通信链路性能优化计划书（召回 SQL 执行计划修复、旧代派生数据清理与 VACUUM 瘦身、后台轮询休眠、QQBot 预刷与网关缓存） |
 | [eino-notes.md](eino-notes.md) | eino v0.8.13 API 速查 |
 | [贡献指南](../CONTRIBUTING.zh-CN.md) | 参与贡献：报告 Bug、提交特性/修复、AI 辅助标准、提交信息规范、分层与测试要求 |
 
