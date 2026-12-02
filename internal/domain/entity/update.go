@@ -28,6 +28,7 @@ type VersionInfo struct {
 	Arch          string
 	UpdateEnabled bool
 	CanUpdate     bool
+	UseProxy      bool
 	DisableReason string
 }
 
@@ -64,6 +65,7 @@ type ReleaseCheckResult struct {
 	CurrentVersion string
 	LatestVersion  string
 	HasUpdate      bool
+	UseProxy       bool
 	CheckedAt      time.Time
 	Source         string
 	Items          []ReleaseSummary
@@ -72,6 +74,7 @@ type ReleaseCheckResult struct {
 type UpdateStatus struct {
 	Stage           UpdateStage
 	TargetTag       string
+	UseProxy        bool
 	DownloadedBytes int64
 	TotalBytes      int64
 	ProgressPercent int

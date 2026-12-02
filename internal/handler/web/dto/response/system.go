@@ -8,6 +8,7 @@ type SystemVersion struct {
 	Arch          string `json:"arch"`
 	UpdateEnabled bool   `json:"update_enabled"`
 	CanUpdate     bool   `json:"can_update"`
+	UseProxy      bool   `json:"use_proxy"`
 	DisableReason string `json:"disable_reason,omitempty"`
 }
 
@@ -25,6 +26,7 @@ type ReleaseList struct {
 	CurrentVersion string        `json:"current_version"`
 	LatestVersion  string        `json:"latest_version"`
 	HasUpdate      bool          `json:"has_update"`
+	UseProxy       bool          `json:"use_proxy"`
 	CheckedAt      string        `json:"checked_at"`
 	Source         string        `json:"source"`
 	Items          []ReleaseItem `json:"items"`
@@ -33,6 +35,7 @@ type ReleaseList struct {
 type UpdateStatus struct {
 	Stage           string `json:"stage"`
 	TargetTag       string `json:"target_tag"`
+	UseProxy        bool   `json:"use_proxy"`
 	DownloadedBytes int64  `json:"downloaded_bytes"`
 	TotalBytes      int64  `json:"total_bytes"`
 	ProgressPercent int    `json:"progress_percent"`

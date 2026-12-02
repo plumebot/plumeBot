@@ -35,37 +35,44 @@ const (
 
 // Config 配置自更新器的仓库、网络与解压限制参数。
 type Config struct {
-	Repo              string
-	ProxyURL          string
-	Mirrors           []string
-	ConfigPath        string
-	DataDir           string
-	WebDir            string
-	APIBaseURL        string
-	WebBaseURL        string
-	ExecutablePath    string
-	MaxBinaryBytes    int64
-	MaxWebTotalBytes  int64
-	MaxWebFiles       int
-	StreamIdleTimeout time.Duration
+	Repo               string
+	ProxyURL           string
+	BuiltinProxyPrefix string
+	Mirrors            []string
+	AllowPrerelease    bool
+	ConfigPath         string
+	DataDir            string
+	WebDir             string
+	APIBaseURL         string
+	WebBaseURL         string
+	ExecutablePath     string
+	MaxBinaryBytes     int64
+	MaxWebTotalBytes   int64
+	MaxWebFiles        int
+	StreamIdleTimeout  time.Duration
 }
 
 // Updater 执行自更新检查、下载、校验、预检与原子替换。
 type Updater struct {
-	cfg               Config
-	repo              string
-	apiBaseURL        string
-	webBaseURL        string
-	mirrors           []string
-	exePath           string
-	webDir            string
-	maxBinaryBytes    int64
-	maxWebTotalBytes  int64
-	maxWebFiles       int
-	streamIdleTimeout time.Duration
-	apiClient         *http.Client
-	dlClient          *http.Client
-	noRedirectClient  *http.Client
+	cfg                    Config
+	repo                   string
+	apiBaseURL             string
+	webBaseURL             string
+	builtinProxy           string
+	mirrors                []string
+	allowPrerelease        bool
+	exePath                string
+	webDir                 string
+	maxBinaryBytes         int64
+	maxWebTotalBytes       int64
+	maxWebFiles            int
+	streamIdleTimeout      time.Duration
+	apiClient              *http.Client
+	dlClient               *http.Client
+	noRedirectClient       *http.Client
+	directAPIClient        *http.Client
+	directDLClient         *http.Client
+	directNoRedirectClient *http.Client
 }
 
 // New 构造 Updater 并校验代理与目标路径配置。
@@ -99,6 +106,14 @@ func New(cfg Config) (*Updater, error) {
 	streamIdleTimeout := cfg.StreamIdleTimeout
 	if streamIdleTimeout <= 0 {
 		streamIdleTimeout = defaultStreamIdleTimeout
+	}
+
+	builtinProxy := strings.TrimSpace(cfg.BuiltinProxyPrefix)
+	if builtinProxy == "" {
+		builtinProxy = config.DefaultUpdateProxyPrefix
+	}
+	if !strings.HasSuffix(builtinProxy, "/") {
+		builtinProxy += "/"
 	}
 
 	var mirrors []string
@@ -137,15 +152,20 @@ func New(cfg Config) (*Updater, error) {
 		return nil, err
 	}
 
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
+	newTransport := func() *http.Transport {
+		return &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
+		}
 	}
+
+	directTransport := newTransport()
+	transport := newTransport()
 	if proxyRaw := strings.TrimSpace(cfg.ProxyURL); proxyRaw != "" {
 		proxyURL, err := url.Parse(proxyRaw)
 		if err != nil || proxyURL.Host == "" {
@@ -158,16 +178,20 @@ func New(cfg Config) (*Updater, error) {
 		default:
 			return nil, fmt.Errorf("不支持的更新代理协议 %q", proxyURL.Scheme)
 		}
+	} else {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
 
 	return &Updater{
-		cfg:              cfg,
-		repo:             repo,
-		apiBaseURL:       apiBase,
-		webBaseURL:       webBase,
-		mirrors:          mirrors,
-		exePath:          exePath,
-		webDir:           webDir,
+		cfg:               cfg,
+		repo:              repo,
+		apiBaseURL:        apiBase,
+		webBaseURL:        webBase,
+		builtinProxy:      builtinProxy,
+		mirrors:           mirrors,
+		allowPrerelease:   cfg.AllowPrerelease,
+		exePath:           exePath,
+		webDir:            webDir,
 		maxBinaryBytes:    maxBytes,
 		maxWebTotalBytes:  maxWebBytes,
 		maxWebFiles:       maxWebFiles,
@@ -181,6 +205,20 @@ func New(cfg Config) (*Updater, error) {
 		},
 		noRedirectClient: &http.Client{
 			Transport: transport,
+			Timeout:   apiRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		directAPIClient: &http.Client{
+			Transport: directTransport,
+			Timeout:   apiRequestTimeout,
+		},
+		directDLClient: &http.Client{
+			Transport: directTransport,
+		},
+		directNoRedirectClient: &http.Client{
+			Transport: directTransport,
 			Timeout:   apiRequestTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse

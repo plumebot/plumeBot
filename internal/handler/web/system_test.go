@@ -74,6 +74,8 @@ func TestSystemEndpoints(t *testing.T) {
 	pubAt := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 
 	var lastRefresh bool
+	var lastCheckProxy, lastCheckHasProxy bool
+	var lastStartProxy, lastStartHasProxy bool
 	var lastBy, lastTag string
 
 	upd := &fakeUpdateService{
@@ -85,13 +87,20 @@ func TestSystemEndpoints(t *testing.T) {
 			Arch:          "amd64",
 			UpdateEnabled: true,
 			CanUpdate:     true,
+			UseProxy:      true,
 		},
 		checkFn: func(ctx context.Context, refresh bool) (*entity.ReleaseCheckResult, error) {
 			lastRefresh = refresh
+			lastCheckProxy, lastCheckHasProxy = domain.UpdateProxyFrom(ctx)
+			useProxy := true
+			if lastCheckHasProxy {
+				useProxy = lastCheckProxy
+			}
 			return &entity.ReleaseCheckResult{
 				CurrentVersion: "v0.1.0",
 				LatestVersion:  "v0.2.0",
 				HasUpdate:      true,
+				UseProxy:       useProxy,
 				CheckedAt:      checkedAt,
 				Source:         entity.ReleaseSourceMirror,
 				Items: []entity.ReleaseSummary{
@@ -108,9 +117,15 @@ func TestSystemEndpoints(t *testing.T) {
 		},
 		startFn: func(ctx context.Context, by, targetTag string) (entity.UpdateStatus, error) {
 			lastBy, lastTag = by, targetTag
+			lastStartProxy, lastStartHasProxy = domain.UpdateProxyFrom(ctx)
+			useProxy := true
+			if lastStartHasProxy {
+				useProxy = lastStartProxy
+			}
 			return entity.UpdateStatus{
 				Stage:     entity.UpdateStageFetching,
 				TargetTag: targetTag,
+				UseProxy:  useProxy,
 				Message:   "正在获取目标版本信息…",
 				StartedAt: checkedAt,
 				UpdatedAt: checkedAt,
@@ -119,6 +134,7 @@ func TestSystemEndpoints(t *testing.T) {
 		status: entity.UpdateStatus{
 			Stage:           entity.UpdateStageDownloading,
 			TargetTag:       "v0.2.0",
+			UseProxy:        true,
 			DownloadedBytes: 512,
 			TotalBytes:      1024,
 			ProgressPercent: 50,
@@ -142,37 +158,40 @@ func TestSystemEndpoints(t *testing.T) {
 		t.Fatalf("GET /system/version 应 200, 实际 %d %v", status, env)
 	}
 	vData := env["data"].(map[string]any)
-	if vData["version"] != "v0.1.0" || vData["can_update"] != true || vData["os"] != "windows" {
+	if vData["version"] != "v0.1.0" || vData["can_update"] != true || vData["os"] != "windows" || vData["use_proxy"] != true {
 		t.Fatalf("版本信息不符: %v", vData)
 	}
 
-	// 2. GET /system/releases?refresh=true
-	status, env = doJSON(t, r, http.MethodGet, "/api/v1/system/releases?refresh=true", token, nil)
-	if status != http.StatusOK || !lastRefresh {
-		t.Fatalf("GET /system/releases 失败或未透传 refresh: status=%d refresh=%v env=%v", status, lastRefresh, env)
+	// 2. GET /system/releases?refresh=true&use_proxy=false
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/system/releases?refresh=true&use_proxy=false", token, nil)
+	if status != http.StatusOK || !lastRefresh || !lastCheckHasProxy || lastCheckProxy {
+		t.Fatalf("GET /system/releases 失败或未透传参数: status=%d refresh=%v proxy=(%v,%v) env=%v", status, lastRefresh, lastCheckProxy, lastCheckHasProxy, env)
 	}
 	rData := env["data"].(map[string]any)
-	if rData["has_update"] != true || rData["source"] != "mirror" || rData["latest_version"] != "v0.2.0" {
+	if rData["has_update"] != true || rData["source"] != "mirror" || rData["latest_version"] != "v0.2.0" || rData["use_proxy"] != false {
 		t.Fatalf("releases 数据不符: %v", rData)
 	}
 	if items := rData["items"].([]any); len(items) != 1 || items[0].(map[string]any)["asset_name"] != "plumebot_v0.2.0_windows_amd64.zip" {
 		t.Fatalf("releases items 不符: %v", items)
 	}
 
-	// 非法 refresh → 400/4001
+	// 非法 refresh / use_proxy → 400/4001
 	if status, env := doJSON(t, r, http.MethodGet, "/api/v1/system/releases?refresh=bad", token, nil); status != http.StatusBadRequest || env["code"] != float64(response.CodeBadRequest) {
 		t.Fatalf("非法 refresh 应 400/4001, 实际 %d %v", status, env)
 	}
+	if status, env := doJSON(t, r, http.MethodGet, "/api/v1/system/releases?use_proxy=bad", token, nil); status != http.StatusBadRequest || env["code"] != float64(response.CodeBadRequest) {
+		t.Fatalf("非法 use_proxy 应 400/4001, 实际 %d %v", status, env)
+	}
 
-	// 3. POST /system/update
-	status, env = doJSON(t, r, http.MethodPost, "/api/v1/system/update", token, map[string]string{"tag": "v0.2.0"})
+	// 3. POST /system/update（透传 use_proxy=false）
+	status, env = doJSON(t, r, http.MethodPost, "/api/v1/system/update", token, map[string]any{"tag": "v0.2.0", "use_proxy": false})
 	if status != http.StatusOK {
 		t.Fatalf("POST /system/update 应 200, 实际 %d %v", status, env)
 	}
-	if lastBy != "admin" || lastTag != "v0.2.0" {
-		t.Fatalf("审计操作者或目标 tag 不符: by=%q tag=%q", lastBy, lastTag)
+	if lastBy != "admin" || lastTag != "v0.2.0" || !lastStartHasProxy || lastStartProxy {
+		t.Fatalf("审计操作者、目标 tag 或 use_proxy 不符: by=%q tag=%q proxy=(%v,%v)", lastBy, lastTag, lastStartProxy, lastStartHasProxy)
 	}
-	if sData := env["data"].(map[string]any); sData["stage"] != "fetching" || sData["target_tag"] != "v0.2.0" {
+	if sData := env["data"].(map[string]any); sData["stage"] != "fetching" || sData["target_tag"] != "v0.2.0" || sData["use_proxy"] != false {
 		t.Fatalf("StartUpdate 返回状态不符: %v", sData)
 	}
 
@@ -181,7 +200,7 @@ func TestSystemEndpoints(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /system/update/status 应 200, 实际 %d %v", status, env)
 	}
-	if stData := env["data"].(map[string]any); stData["stage"] != "downloading" || stData["progress_percent"] != float64(50) {
+	if stData := env["data"].(map[string]any); stData["stage"] != "downloading" || stData["progress_percent"] != float64(50) || stData["use_proxy"] != true {
 		t.Fatalf("status 返回不符: %v", stData)
 	}
 

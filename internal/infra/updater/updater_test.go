@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/config"
 )
@@ -617,6 +618,255 @@ func TestFetchReleaseByTagMirrorFallback(t *testing.T) {
 	if _, _, err := u.FetchReleaseByTag(context.Background(), "v0.9.9"); !errors.Is(err, entity.ErrUpstreamUnavailable) {
 		t.Fatalf("tag_name 被篡改应拒绝并报 ErrUpstreamUnavailable，实际 %v", err)
 	}
+}
+
+func TestBuiltinProxyToggleRouting(t *testing.T) {
+	payload := buildTestZipBytes(t, "plumebot.exe", []byte("proxy-routing-payload"))
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	t.Run("开启代理优先命中内置加速前缀且失败自动回退直连", func(t *testing.T) {
+		var (
+			proxyFail  bool
+			proxyHits  int
+			directHits int
+			apiHits    int
+		)
+
+		var directWebURL string
+		directAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiHits++
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name": "v0.2.0",
+					"name":     "v0.2.0",
+					"body":     "direct api notes",
+					"assets": []map[string]any{
+						{
+							"name":                 "plumebot_v0.2.0_windows_amd64.zip",
+							"size":                 len(payload),
+							"browser_download_url": directWebURL + "/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip",
+						},
+					},
+				},
+			})
+		}))
+		defer directAPI.Close()
+
+		directWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			directHits++
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_ = json.NewEncoder(w).Encode(manifestDTO{
+					TagName: "v0.2.0",
+					Body:    "direct manifest",
+					Assets: []manifestAssetDTO{{
+						Name:               "plumebot_v0.2.0_windows_amd64.zip",
+						OS:                 "windows",
+						Arch:               "amd64",
+						Size:               int64(len(payload)),
+						SHA256:             hexSum,
+						BrowserDownloadURL: directWebURL + "/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip",
+					}},
+				})
+			case strings.HasSuffix(r.URL.Path, "/plumebot_v0.2.0_windows_amd64.zip"):
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer directWeb.Close()
+		directWebURL = directWeb.URL
+
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits++
+			if proxyFail {
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+				return
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+				w.Header().Set("Location", directWebURL+"/plumebot/plumeBot/releases/tag/v0.2.0")
+				w.WriteHeader(http.StatusFound)
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_ = json.NewEncoder(w).Encode(manifestDTO{
+					TagName: "v0.2.0",
+					Body:    "proxy manifest",
+					Assets: []manifestAssetDTO{{
+						Name:               "plumebot_v0.2.0_windows_amd64.zip",
+						OS:                 "windows",
+						Arch:               "amd64",
+						Size:               int64(len(payload)),
+						SHA256:             hexSum,
+						BrowserDownloadURL: directWebURL + "/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip",
+					}},
+				})
+			case strings.HasSuffix(r.URL.Path, "/plumebot_v0.2.0_windows_amd64.zip"):
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer proxySrv.Close()
+
+		u, err := New(Config{
+			APIBaseURL:         directAPI.URL,
+			WebBaseURL:         directWebURL,
+			BuiltinProxyPrefix: proxySrv.URL,
+			ExecutablePath:     filepath.Join(t.TempDir(), "bot.exe"),
+		})
+		if err != nil {
+			t.Fatalf("New 失败: %v", err)
+		}
+
+		proxyCtx := domain.WithUpdateProxy(context.Background(), true)
+
+		// 1. FetchReleases 优先走内置加速前缀，不请求直连 API。
+		rels, src, err := u.FetchReleases(proxyCtx)
+		if err != nil || src != entity.ReleaseSourceMirror || len(rels) != 1 {
+			t.Fatalf("开启代理 FetchReleases 应优先走镜像: src=%q len=%d err=%v", src, len(rels), err)
+		}
+		if apiHits != 0 || proxyHits == 0 {
+			t.Fatalf("开启代理 FetchReleases 不应先命中直连 API: apiHits=%d proxyHits=%d", apiHits, proxyHits)
+		}
+
+		// 2. FetchReleaseByTag 优先走内置加速前缀并标记为 mirror。
+		relByTag, tagSrc, err := u.FetchReleaseByTag(proxyCtx, "v0.2.0")
+		if err != nil || tagSrc != entity.ReleaseSourceMirror || relByTag.Tag != "v0.2.0" {
+			t.Fatalf("开启代理 FetchReleaseByTag 应命中镜像: src=%q rel=%+v err=%v", tagSrc, relByTag, err)
+		}
+		if directHits != 0 {
+			t.Fatalf("内置加速可用时 FetchReleaseByTag 不应命中直连: directHits=%d", directHits)
+		}
+
+		// 3. DownloadArchive 优先走内置加速前缀。
+		arcPath, gotSHA, err := u.DownloadArchive(proxyCtx, "v0.2.0", rels[0].Assets[0], nil)
+		if err != nil || gotSHA != hexSum {
+			t.Fatalf("开启代理下载失败: sha=%q err=%v", gotSHA, err)
+		}
+		_ = os.Remove(arcPath)
+		if directHits != 0 {
+			t.Fatalf("内置加速可用时 DownloadArchive 不应命中直连: directHits=%d", directHits)
+		}
+
+		// 4. 内置加速返回 502 时自动回退直连成功。
+		proxyFail = true
+		relsFB, srcFB, err := u.FetchReleases(proxyCtx)
+		if err != nil || srcFB != entity.ReleaseSourceGitHubAPI || len(relsFB) != 1 || apiHits != 1 {
+			t.Fatalf("加速失败后 FetchReleases 应回退直连 API: src=%q apiHits=%d err=%v", srcFB, apiHits, err)
+		}
+		relFB, tagSrcFB, err := u.FetchReleaseByTag(proxyCtx, "v0.2.0")
+		if err != nil || tagSrcFB != entity.ReleaseSourceGitHubAPI || relFB.Tag != "v0.2.0" {
+			t.Fatalf("加速失败后 FetchReleaseByTag 应回退直连: src=%q err=%v", tagSrcFB, err)
+		}
+		arcFB, _, err := u.DownloadArchive(proxyCtx, "v0.2.0", relByTag.Assets[0], nil)
+		if err != nil {
+			t.Fatalf("加速失败后 DownloadArchive 应回退直连: %v", err)
+		}
+		_ = os.Remove(arcFB)
+		if directHits < 2 {
+			t.Fatalf("加速失败后应命中直连回退: directHits=%d", directHits)
+		}
+	})
+
+	t.Run("关闭代理强制纯直连跳过内置前缀与配置代理镜像", func(t *testing.T) {
+		var (
+			mirrorHits    int
+			httpProxyHits int
+			apiHits       int
+			directHits    int
+		)
+
+		var directWebURL string
+		directAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiHits++
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name": "v0.2.0",
+					"name":     "v0.2.0",
+					"assets": []map[string]any{
+						{
+							"name":                 "plumebot_v0.2.0_windows_amd64.zip",
+							"size":                 len(payload),
+							"browser_download_url": directWebURL + "/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip",
+						},
+					},
+				},
+			})
+		}))
+		defer directAPI.Close()
+
+		directWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			directHits++
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifest.json"):
+				_ = json.NewEncoder(w).Encode(manifestDTO{
+					TagName: "v0.2.0",
+					Assets: []manifestAssetDTO{{
+						Name:               "plumebot_v0.2.0_windows_amd64.zip",
+						OS:                 "windows",
+						Arch:               "amd64",
+						Size:               int64(len(payload)),
+						SHA256:             hexSum,
+						BrowserDownloadURL: directWebURL + "/plumebot/plumeBot/releases/download/v0.2.0/plumebot_v0.2.0_windows_amd64.zip",
+					}},
+				})
+			case strings.HasSuffix(r.URL.Path, "/plumebot_v0.2.0_windows_amd64.zip"):
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer directWeb.Close()
+		directWebURL = directWeb.URL
+
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mirrorHits++
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		}))
+		defer mirrorSrv.Close()
+
+		httpProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpProxyHits++
+			http.Error(w, "should not use http proxy", http.StatusInternalServerError)
+		}))
+		defer httpProxySrv.Close()
+
+		u, err := New(Config{
+			APIBaseURL:         directAPI.URL,
+			WebBaseURL:         directWebURL,
+			ProxyURL:           httpProxySrv.URL,
+			BuiltinProxyPrefix: mirrorSrv.URL,
+			Mirrors:            []string{mirrorSrv.URL},
+			ExecutablePath:     filepath.Join(t.TempDir(), "bot.exe"),
+		})
+		if err != nil {
+			t.Fatalf("New 失败: %v", err)
+		}
+
+		directCtx := domain.WithUpdateProxy(context.Background(), false)
+
+		rels, src, err := u.FetchReleases(directCtx)
+		if err != nil || src != entity.ReleaseSourceGitHubAPI || len(rels) != 1 {
+			t.Fatalf("关闭代理 FetchReleases 应纯直连成功: src=%q err=%v", src, err)
+		}
+		relByTag, tagSrc, err := u.FetchReleaseByTag(directCtx, "v0.2.0")
+		if err != nil || tagSrc != entity.ReleaseSourceGitHubAPI {
+			t.Fatalf("关闭代理 FetchReleaseByTag 应纯直连成功: src=%q err=%v", tagSrc, err)
+		}
+		arcPath, _, err := u.DownloadArchive(directCtx, "v0.2.0", relByTag.Assets[0], nil)
+		if err != nil {
+			t.Fatalf("关闭代理 DownloadArchive 应纯直连成功: %v", err)
+		}
+		_ = os.Remove(arcPath)
+
+		if mirrorHits != 0 || httpProxyHits != 0 {
+			t.Fatalf("关闭代理时绝不应请求镜像或代理: mirrorHits=%d httpProxyHits=%d", mirrorHits, httpProxyHits)
+		}
+		if apiHits != 1 || directHits != 2 {
+			t.Fatalf("直连命中次数不符: apiHits=%d directHits=%d", apiHits, directHits)
+		}
+	})
 }
 
 func TestNewRejectsUnsafeWebDir(t *testing.T) {

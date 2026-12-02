@@ -53,18 +53,84 @@ type manifestAssetDTO struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
-// FetchReleases 优先请求 GitHub Releases API；失败且配置了 mirrors 时自动回退到镜像跳转 + manifest.json。
+type requestRoute struct {
+	apiClient        *http.Client
+	dlClient         *http.Client
+	noRedirectClient *http.Client
+	mirrors          []string
+	preferMirrors    bool
+}
+
+func (u *Updater) resolveRoute(ctx context.Context) requestRoute {
+	useProxy, hasFlag := domain.UpdateProxyFrom(ctx)
+	if hasFlag {
+		if !useProxy {
+			return requestRoute{
+				apiClient:        u.directAPIClient,
+				dlClient:         u.directDLClient,
+				noRedirectClient: u.directNoRedirectClient,
+			}
+		}
+		return requestRoute{
+			apiClient:        u.apiClient,
+			dlClient:         u.dlClient,
+			noRedirectClient: u.noRedirectClient,
+			mirrors:          u.mergedProxyMirrors(),
+			preferMirrors:    true,
+		}
+	}
+	return requestRoute{
+		apiClient:        u.apiClient,
+		dlClient:         u.dlClient,
+		noRedirectClient: u.noRedirectClient,
+		mirrors:          u.mirrors,
+		preferMirrors:    false,
+	}
+}
+
+func (u *Updater) mergedProxyMirrors() []string {
+	seen := make(map[string]struct{}, 1+len(u.mirrors))
+	out := make([]string, 0, 1+len(u.mirrors))
+	if u.builtinProxy != "" {
+		seen[u.builtinProxy] = struct{}{}
+		out = append(out, u.builtinProxy)
+	}
+	for _, m := range u.mirrors {
+		if _, ok := seen[m]; ok {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, m)
+	}
+	return out
+}
+
+// FetchReleases 按代理路由策略拉取版本列表：开启代理时优先走内置加速镜像并回退 GitHub API，关闭代理时强制纯直连。
 func (u *Updater) FetchReleases(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
-	releases, apiErr := u.fetchReleasesFromGitHubAPI(ctx)
+	route := u.resolveRoute(ctx)
+
+	if route.preferMirrors && len(route.mirrors) > 0 && !u.allowPrerelease {
+		mirrorReleases, mirrorErr := u.fetchReleasesFromMirrorsWith(ctx, route)
+		if mirrorErr == nil {
+			return mirrorReleases, entity.ReleaseSourceMirror, nil
+		}
+		releases, apiErr := u.fetchReleasesFromGitHubAPIWith(ctx, route)
+		if apiErr == nil {
+			return releases, entity.ReleaseSourceGitHubAPI, nil
+		}
+		return nil, "", fmt.Errorf("%w: 镜像加速(%v); GitHub API回退(%v)", entity.ErrUpstreamUnavailable, mirrorErr, apiErr)
+	}
+
+	releases, apiErr := u.fetchReleasesFromGitHubAPIWith(ctx, route)
 	if apiErr == nil {
 		return releases, entity.ReleaseSourceGitHubAPI, nil
 	}
 
-	if len(u.mirrors) == 0 {
+	if len(route.mirrors) == 0 {
 		return nil, "", fmt.Errorf("%w: %v", entity.ErrUpstreamUnavailable, apiErr)
 	}
 
-	mirrorReleases, mirrorErr := u.fetchReleasesFromMirrors(ctx)
+	mirrorReleases, mirrorErr := u.fetchReleasesFromMirrorsWith(ctx, route)
 	if mirrorErr == nil {
 		return mirrorReleases, entity.ReleaseSourceMirror, nil
 	}
@@ -72,7 +138,7 @@ func (u *Updater) FetchReleases(ctx context.Context) ([]entity.ReleaseInfo, stri
 	return nil, "", fmt.Errorf("%w: GitHub API(%v); 镜像回退(%v)", entity.ErrUpstreamUnavailable, apiErr, mirrorErr)
 }
 
-func (u *Updater) fetchReleasesFromGitHubAPI(ctx context.Context) ([]entity.ReleaseInfo, error) {
+func (u *Updater) fetchReleasesFromGitHubAPIWith(ctx context.Context, route requestRoute) ([]entity.ReleaseInfo, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=20", u.apiBaseURL, u.repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -81,7 +147,7 @@ func (u *Updater) fetchReleasesFromGitHubAPI(ctx context.Context) ([]entity.Rele
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "PlumeBot-Updater")
 
-	resp, err := u.apiClient.Do(req)
+	resp, err := route.apiClient.Do(req)
 	if err != nil {
 		return nil, sanitizeNetErr(err)
 	}
@@ -122,17 +188,17 @@ func (u *Updater) fetchReleasesFromGitHubAPI(ctx context.Context) ([]entity.Rele
 	return out, nil
 }
 
-func (u *Updater) fetchReleasesFromMirrors(ctx context.Context) ([]entity.ReleaseInfo, error) {
+func (u *Updater) fetchReleasesFromMirrorsWith(ctx context.Context, route requestRoute) ([]entity.ReleaseInfo, error) {
 	var lastErr error
-	for _, mirror := range u.mirrors {
-		tag, err := u.resolveLatestTagViaMirror(ctx, mirror)
+	for _, mirror := range route.mirrors {
+		tag, err := u.resolveLatestTagViaMirror(ctx, route, mirror)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		manifestRawURL := fmt.Sprintf("%s/%s/releases/download/%s/manifest.json",
 			u.webBaseURL, u.repo, url.PathEscape(tag))
-		body, err := u.getBytes(ctx, mirror+manifestRawURL, 2<<20)
+		body, err := u.getBytes(ctx, route, mirror+manifestRawURL, 2<<20)
 		if err != nil {
 			lastErr = err
 			continue
@@ -154,14 +220,15 @@ func (u *Updater) fetchReleasesFromMirrors(ctx context.Context) ([]entity.Releas
 	return nil, lastErr
 }
 
-// FetchReleaseByTag 按指定版本 tag 拉取单版本 manifest.json（直连优先，失败自动回退镜像）。
+// FetchReleaseByTag 按指定版本 tag 拉取单版本 manifest.json（按当前代理路由策略排序候选源）。
 func (u *Updater) FetchReleaseByTag(ctx context.Context, tag string) (*entity.ReleaseInfo, string, error) {
+	route := u.resolveRoute(ctx)
 	manifestRawURL := fmt.Sprintf("%s/%s/releases/download/%s/manifest.json",
 		u.webBaseURL, u.repo, url.PathEscape(tag))
-	candidates := u.buildCandidateURLs(manifestRawURL)
+	candidates := route.candidateURLs(manifestRawURL)
 	var lastErr error
-	for i, target := range candidates {
-		body, err := u.getBytes(ctx, target, 2<<20)
+	for _, target := range candidates {
+		body, err := u.getBytes(ctx, route, target, 2<<20)
 		if err != nil {
 			lastErr = err
 			continue
@@ -179,7 +246,7 @@ func (u *Updater) FetchReleaseByTag(ctx context.Context, tag string) (*entity.Re
 		}
 		rel := manifestToReleaseInfo(m, tag, u.webBaseURL, u.repo)
 		source := entity.ReleaseSourceGitHubAPI
-		if i > 0 {
+		if target != manifestRawURL {
 			source = entity.ReleaseSourceMirror
 		}
 		return &rel, source, nil
@@ -231,7 +298,7 @@ func manifestToReleaseInfo(m manifestDTO, fallbackTag, webBaseURL, repo string) 
 	return rel
 }
 
-func (u *Updater) resolveLatestTagViaMirror(ctx context.Context, mirror string) (string, error) {
+func (u *Updater) resolveLatestTagViaMirror(ctx context.Context, route requestRoute, mirror string) (string, error) {
 	latestURL := fmt.Sprintf("%s%s/%s/releases/latest", mirror, u.webBaseURL, u.repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
 	if err != nil {
@@ -239,7 +306,7 @@ func (u *Updater) resolveLatestTagViaMirror(ctx context.Context, mirror string) 
 	}
 	req.Header.Set("User-Agent", "PlumeBot-Updater")
 
-	resp, err := u.noRedirectClient.Do(req)
+	resp, err := route.noRedirectClient.Do(req)
 	if err != nil {
 		return "", sanitizeNetErr(err)
 	}
@@ -282,11 +349,12 @@ func extractTagFromReleaseLocation(loc string) string {
 
 // DownloadArchive 获取目标资产的期望 SHA256 并下载压缩包到可执行文件同目录临时文件。
 func (u *Updater) DownloadArchive(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error) {
+	route := u.resolveRoute(ctx)
 	expectedSHA := strings.ToLower(strings.TrimSpace(asset.SHA256))
 	if expectedSHA == "" {
 		checksumURL := fmt.Sprintf("%s/%s/releases/download/%s/checksums.txt",
 			u.webBaseURL, u.repo, url.PathEscape(tag))
-		rawChecksums, err := u.fetchBytesWithFallback(ctx, checksumURL, 1<<20)
+		rawChecksums, err := u.fetchBytesWithFallback(ctx, route, checksumURL, 1<<20)
 		if err != nil {
 			return "", "", fmt.Errorf("获取 checksums.txt 失败: %w", err)
 		}
@@ -303,18 +371,18 @@ func (u *Updater) DownloadArchive(ctx context.Context, tag string, asset entity.
 			u.webBaseURL, u.repo, url.PathEscape(tag), url.PathEscape(asset.Name))
 	}
 
-	archivePath, err := u.downloadFileWithFallback(ctx, dlURL, asset.Size, onProgress)
+	archivePath, err := u.downloadFileWithFallback(ctx, route, dlURL, asset.Size, onProgress)
 	if err != nil {
 		return "", "", err
 	}
 	return archivePath, expectedSHA, nil
 }
 
-func (u *Updater) fetchBytesWithFallback(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
-	candidates := u.buildCandidateURLs(rawURL)
+func (u *Updater) fetchBytesWithFallback(ctx context.Context, route requestRoute, rawURL string, limit int64) ([]byte, error) {
+	candidates := route.candidateURLs(rawURL)
 	var lastErr error
 	for _, target := range candidates {
-		b, err := u.getBytes(ctx, target, limit)
+		b, err := u.getBytes(ctx, route, target, limit)
 		if err == nil {
 			return b, nil
 		}
@@ -323,14 +391,14 @@ func (u *Updater) fetchBytesWithFallback(ctx context.Context, rawURL string, lim
 	return nil, lastErr
 }
 
-func (u *Updater) getBytes(ctx context.Context, targetURL string, limit int64) ([]byte, error) {
+func (u *Updater) getBytes(ctx context.Context, route requestRoute, targetURL string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "PlumeBot-Updater")
 
-	resp, err := u.apiClient.Do(req)
+	resp, err := route.apiClient.Do(req)
 	if err != nil {
 		return nil, sanitizeNetErr(err)
 	}
@@ -342,7 +410,7 @@ func (u *Updater) getBytes(ctx context.Context, targetURL string, limit int64) (
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
 
-func (u *Updater) downloadFileWithFallback(ctx context.Context, rawURL string, fallbackTotal int64, onProgress domain.DownloadProgressFunc) (string, error) {
+func (u *Updater) downloadFileWithFallback(ctx context.Context, route requestRoute, rawURL string, fallbackTotal int64, onProgress domain.DownloadProgressFunc) (string, error) {
 	dir := filepath.Dir(u.exePath)
 	tmpFile, err := os.CreateTemp(dir, ".plumebot-dl-*.tmp")
 	if err != nil {
@@ -351,10 +419,10 @@ func (u *Updater) downloadFileWithFallback(ctx context.Context, rawURL string, f
 	tmpPath := tmpFile.Name()
 	_ = tmpFile.Close()
 
-	candidates := u.buildCandidateURLs(rawURL)
+	candidates := route.candidateURLs(rawURL)
 	var lastErr error
 	for _, target := range candidates {
-		if err := u.downloadOnce(ctx, target, tmpPath, fallbackTotal, onProgress); err == nil {
+		if err := u.downloadOnce(ctx, route, target, tmpPath, fallbackTotal, onProgress); err == nil {
 			return tmpPath, nil
 		} else {
 			lastErr = err
@@ -368,7 +436,7 @@ func (u *Updater) downloadFileWithFallback(ctx context.Context, rawURL string, f
 	return "", fmt.Errorf("下载更新包失败: %w", lastErr)
 }
 
-func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, fallbackTotal int64, onProgress domain.DownloadProgressFunc) error {
+func (u *Updater) downloadOnce(ctx context.Context, route requestRoute, targetURL, dstPath string, fallbackTotal int64, onProgress domain.DownloadProgressFunc) error {
 	reqCtx, cancelReq := context.WithCancelCause(ctx)
 	defer cancelReq(nil)
 
@@ -378,7 +446,7 @@ func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, f
 	}
 	req.Header.Set("User-Agent", "PlumeBot-Updater")
 
-	resp, err := u.dlClient.Do(req)
+	resp, err := route.dlClient.Do(req)
 	if err != nil {
 		return sanitizeNetErr(err)
 	}
@@ -436,12 +504,24 @@ func (u *Updater) downloadOnce(ctx context.Context, targetURL, dstPath string, f
 	return f.Sync()
 }
 
-func (u *Updater) buildCandidateURLs(rawURL string) []string {
-	urls := make([]string, 0, 1+len(u.mirrors))
-	urls = append(urls, rawURL)
-	for _, m := range u.mirrors {
-		urls = append(urls, m+rawURL)
+func (r requestRoute) candidateURLs(rawURL string) []string {
+	urls := make([]string, 0, 1+len(r.mirrors))
+	appendMirrors := func() {
+		for _, m := range r.mirrors {
+			if strings.HasPrefix(rawURL, m) {
+				urls = append(urls, rawURL)
+				continue
+			}
+			urls = append(urls, m+rawURL)
+		}
 	}
+	if r.preferMirrors {
+		appendMirrors()
+		urls = append(urls, rawURL)
+		return urls
+	}
+	urls = append(urls, rawURL)
+	appendMirrors()
 	return urls
 }
 

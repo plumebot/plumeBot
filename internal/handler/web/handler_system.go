@@ -47,6 +47,7 @@ func (h *SystemHandler) version(c *gin.Context) {
 			Arch:          cur.Arch,
 			UpdateEnabled: false,
 			CanUpdate:     false,
+			UseProxy:      true,
 			DisableReason: "更新服务未注入",
 		})
 		return
@@ -60,6 +61,7 @@ func (h *SystemHandler) version(c *gin.Context) {
 		Arch:          vi.Arch,
 		UpdateEnabled: vi.UpdateEnabled,
 		CanUpdate:     vi.CanUpdate,
+		UseProxy:      vi.UseProxy,
 		DisableReason: vi.DisableReason,
 	})
 }
@@ -74,11 +76,20 @@ func (h *SystemHandler) releases(c *gin.Context) {
 		}
 		refresh = parsed
 	}
+	ctx := c.Request.Context()
+	if raw := strings.TrimSpace(c.Query("use_proxy")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			fail(c, http.StatusBadRequest, response.CodeBadRequest, "use_proxy 参数非法（仅支持 true/false）")
+			return
+		}
+		ctx = domain.WithUpdateProxy(ctx, parsed)
+	}
 	if h.svc == nil {
 		handleError(c, entity.ErrUpdateDisabled)
 		return
 	}
-	res, err := h.svc.CheckReleases(c.Request.Context(), refresh)
+	res, err := h.svc.CheckReleases(ctx, refresh)
 	if err != nil {
 		handleError(c, err)
 		return
@@ -99,6 +110,7 @@ func (h *SystemHandler) releases(c *gin.Context) {
 		CurrentVersion: res.CurrentVersion,
 		LatestVersion:  res.LatestVersion,
 		HasUpdate:      res.HasUpdate,
+		UseProxy:       res.UseProxy,
 		CheckedAt:      formatOptionalTime(res.CheckedAt),
 		Source:         res.Source,
 		Items:          items,
@@ -115,7 +127,11 @@ func (h *SystemHandler) startUpdate(c *gin.Context) {
 		handleError(c, entity.ErrUpdateDisabled)
 		return
 	}
-	st, err := h.svc.StartUpdate(c.Request.Context(), c.GetString(ctxKeyUsername), req.Tag)
+	ctx := c.Request.Context()
+	if req.UseProxy != nil {
+		ctx = domain.WithUpdateProxy(ctx, *req.UseProxy)
+	}
+	st, err := h.svc.StartUpdate(ctx, c.GetString(ctxKeyUsername), req.Tag)
 	if err != nil {
 		handleError(c, err)
 		return
@@ -164,6 +180,7 @@ func toUpdateStatusDTO(st entity.UpdateStatus) response.UpdateStatus {
 	return response.UpdateStatus{
 		Stage:           string(st.Stage),
 		TargetTag:       st.TargetTag,
+		UseProxy:        st.UseProxy,
 		DownloadedBytes: st.DownloadedBytes,
 		TotalBytes:      st.TotalBytes,
 		ProgressPercent: st.ProgressPercent,

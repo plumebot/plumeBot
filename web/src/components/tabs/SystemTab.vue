@@ -27,6 +27,19 @@
       <h2>检查与在线升级</h2>
       <div class="actions">
         <button id="sys-check-btn" @click="checkReleases(true)">检查新版本</button>
+        <button
+          id="sys-proxy-btn"
+          type="button"
+          class="gray proxy-toggle"
+          :class="{ 'is-on': useProxy }"
+          :disabled="proxyBtnDisabled"
+          :aria-pressed="String(useProxy)"
+          title="切换是否使用内置加速代理（https://gh-proxy.com/）进行版本检查与更新下载"
+          @click="toggleProxy"
+        >
+          <span class="proxy-dot" aria-hidden="true"></span>
+          <span>使用代理：{{ useProxy ? '开' : '关' }}</span>
+        </button>
         <span id="sys-check-meta" class="muted" style="margin-top:14px">{{ checkMeta }}</span>
       </div>
 
@@ -93,13 +106,20 @@ const versionInfo = ref(null)
 const releases = ref([])
 const selectedTag = ref('')
 const checked = ref(false)
-const checkMeta = ref('仅列出严格高于当前版本的同平台发布包（含主程序与前端资源）；可在 config.yaml 配置 update.mirrors / proxy_url 加速。')
+const useProxy = ref(true)
+const checkMeta = ref(defaultCheckMeta(true))
 const upStatus = ref(null)
 
 let timer = null
 let restarting = false
 let lastStage = 'idle'
 let targetTag = ''
+let proxyTouched = false
+
+function defaultCheckMeta(proxyOn) {
+  const mode = proxyOn ? '通道：内置加速代理已开启' : '通道：直连 GitHub'
+  return mode + ' ｜ 仅列出严格高于当前版本的同平台发布包（含主程序与前端资源）'
+}
 
 const selectedRelease = computed(() => releases.value.find(x => x.tag === selectedTag.value) || releases.value[0] || null)
 
@@ -134,6 +154,18 @@ const restartBtnDisabled = computed(() => {
   return !!st && st !== 'idle' && st !== 'failed'
 })
 
+const proxyBtnDisabled = computed(() => restartBtnDisabled.value)
+
+function toggleProxy() {
+  if (proxyBtnDisabled.value) return
+  useProxy.value = !useProxy.value
+  proxyTouched = true
+  if (!checked.value) {
+    checkMeta.value = defaultCheckMeta(useProxy.value)
+  }
+  flash(useProxy.value ? '已开启代理加速' : '已切换为直连模式', true)
+}
+
 function stopPoll() {
   if (timer) {
     clearTimeout(timer)
@@ -145,6 +177,12 @@ async function loadSystemVersion(quiet = false) {
   try {
     const d = await api('/system/version', { quiet: !!quiet })
     versionInfo.value = d
+    if (!proxyTouched && typeof d?.use_proxy === 'boolean') {
+      useProxy.value = d.use_proxy
+      if (!checked.value) {
+        checkMeta.value = defaultCheckMeta(useProxy.value)
+      }
+    }
     if (!quiet) flash('已刷新当前版本信息', true)
   } catch (e) {
     if (!quiet) flash(e.message)
@@ -153,12 +191,14 @@ async function loadSystemVersion(quiet = false) {
 
 async function checkReleases(refresh = true) {
   try {
-    const d = await api('/system/releases?refresh=' + (refresh ? 'true' : 'false'))
+    const query = `refresh=${refresh ? 'true' : 'false'}&use_proxy=${useProxy.value ? 'true' : 'false'}`
+    const d = await api('/system/releases?' + query)
     const items = d.items || []
     releases.value = items
     checked.value = true
     const src = d.source === 'mirror' ? '加速镜像' : 'GitHub API'
-    checkMeta.value = '来源：' + src + ' ｜ 检查于 ' + fmtLogTS(d.checked_at) + ' ｜ 可升级版本 ' + items.length + ' 个'
+    const mode = d.use_proxy ? '代理加速' : '直连'
+    checkMeta.value = `通道：${mode}（${src}） ｜ 检查于 ${fmtLogTS(d.checked_at)} ｜ 可升级版本 ${items.length} 个`
     if (!items.length) {
       selectedTag.value = ''
       flash('当前已是最新版本', true)
@@ -176,6 +216,9 @@ function applyStatusSnapshot(st) {
   if (st && st.stage !== 'idle') {
     lastStage = st.stage
     if (st.target_tag) targetTag = st.target_tag
+    if (!proxyTouched && typeof st.use_proxy === 'boolean') {
+      useProxy.value = st.use_proxy
+    }
   }
 }
 
@@ -186,7 +229,7 @@ async function startUpdate() {
   try {
     stopPoll()
     restarting = false
-    const st = await api('/system/update', { method: 'POST', body: { tag } })
+    const st = await api('/system/update', { method: 'POST', body: { tag, use_proxy: useProxy.value } })
     applyStatusSnapshot(st)
     flash('已启动更新任务：' + tag, true)
     timer = setTimeout(() => pollUpdateStatus(false), 1000)

@@ -464,3 +464,107 @@ func TestRequestRestartAndUpdateMutex(t *testing.T) {
 		}
 	})
 }
+
+func TestUseProxyDefaultCacheIsolationAndReuse(t *testing.T) {
+	var (
+		fetchCalls      int32
+		lastFetchProxy  bool
+		lastFetchHasFlg bool
+		dlProxyCh       = make(chan bool, 1)
+		restarted       = make(chan struct{}, 1)
+	)
+
+	prov := &fakeProvider{
+		fetchFn: func(ctx context.Context) ([]entity.ReleaseInfo, string, error) {
+			atomic.AddInt32(&fetchCalls, 1)
+			lastFetchProxy, lastFetchHasFlg = domain.UpdateProxyFrom(ctx)
+			src := entity.ReleaseSourceGitHubAPI
+			if lastFetchProxy {
+				src = entity.ReleaseSourceMirror
+			}
+			return []entity.ReleaseInfo{
+				{
+					Tag: "v0.2.0",
+					Assets: []entity.ReleaseAsset{
+						{Name: "plumebot_v0.2.0_linux_amd64.tar.gz", OS: "linux", Arch: "amd64", Size: 100},
+					},
+				},
+			}, src, nil
+		},
+		downloadFn: func(ctx context.Context, tag string, asset entity.ReleaseAsset, onProgress domain.DownloadProgressFunc) (string, string, error) {
+			v, ok := domain.UpdateProxyFrom(ctx)
+			if !ok {
+				t.Errorf("DownloadArchive 上下文未携带 useProxy")
+			}
+			dlProxyCh <- v
+			return "/tmp/pkg.tar.gz", "deadbeef", nil
+		},
+		verifyFn: func(archivePath, archiveName, expectedSHA256 string) (entity.StagedUpdate, error) {
+			return entity.StagedUpdate{BinaryPath: "/tmp/bot.new", WebDirPath: "/tmp/.web.new"}, nil
+		},
+	}
+
+	svc := NewService(Options{
+		Enabled:      true,
+		CurrentInfo:  version.BuildInfo{Version: "v0.1.1", OS: "linux", Arch: "amd64"},
+		CacheTTL:     5 * time.Minute,
+		RestartDelay: 5 * time.Millisecond,
+	}, prov, func() { restarted <- struct{}{} })
+
+	// 1. 默认开启代理。
+	if vi := svc.VersionInfo(); !vi.UseProxy {
+		t.Fatalf("默认 VersionInfo().UseProxy 应为 true, 实际 %+v", vi)
+	}
+
+	// 2. 不传 useProxy 时默认按 true 请求并缓存。
+	res1, err := svc.CheckReleases(context.Background(), false)
+	if err != nil {
+		t.Fatalf("CheckReleases(default) 失败: %v", err)
+	}
+	if !res1.UseProxy || !lastFetchHasFlg || !lastFetchProxy {
+		t.Fatalf("默认检查应透传 useProxy=true: res=%+v flag=(%v,%v)", res1, lastFetchProxy, lastFetchHasFlg)
+	}
+	if got := atomic.LoadInt32(&fetchCalls); got != 1 {
+		t.Fatalf("期望 fetchCalls=1, 实际 %d", got)
+	}
+
+	// 3. 切换为 useProxy=false 时应自动穿透缓存并同步当前状态。
+	res2, err := svc.CheckReleases(domain.WithUpdateProxy(context.Background(), false), false)
+	if err != nil {
+		t.Fatalf("CheckReleases(useProxy=false) 失败: %v", err)
+	}
+	if res2.UseProxy || lastFetchProxy {
+		t.Fatalf("切为直连后应透传 useProxy=false: res=%+v lastFetchProxy=%v", res2, lastFetchProxy)
+	}
+	if got := atomic.LoadInt32(&fetchCalls); got != 2 {
+		t.Fatalf("切换代理状态后应穿透旧通道缓存，期望 fetchCalls=2，实际 %d", got)
+	}
+	if vi := svc.VersionInfo(); vi.UseProxy {
+		t.Fatalf("切换为 false 后 VersionInfo().UseProxy 应同步为 false")
+	}
+
+	// 4. 立刻以同通道（useProxy=false）发起 StartUpdate，应直接复用有效缓存不再重复 FetchReleases。
+	st, err := svc.StartUpdate(domain.WithUpdateProxy(context.Background(), false), "mife", "v0.2.0")
+	if err != nil {
+		t.Fatalf("StartUpdate 失败: %v", err)
+	}
+	if st.UseProxy {
+		t.Fatalf("StartUpdate 返回状态 UseProxy 应为 false: %+v", st)
+	}
+	select {
+	case dlProxy := <-dlProxyCh:
+		if dlProxy {
+			t.Fatalf("DownloadArchive 收到的 useProxy 应为 false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("超时未收到 DownloadArchive 调用")
+	}
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("超时未触发重启，当前状态: %+v", svc.Status())
+	}
+	if got := atomic.LoadInt32(&fetchCalls); got != 2 {
+		t.Fatalf("StartUpdate 复用同通道有效缓存后不应重复 FetchReleases，期望 2，实际 %d", got)
+	}
+}

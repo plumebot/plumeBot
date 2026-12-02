@@ -103,8 +103,9 @@ const (
 	DefaultAdminTokenTTLSeconds = 86400 // 秒
 	DefaultAdminWebDir          = "web"
 
-	DefaultUpdateEnabled = true
-	DefaultUpdateRepo    = "plumebot/plumeBot"
+	DefaultUpdateEnabled     = true
+	DefaultUpdateRepo        = "plumebot/plumeBot"
+	DefaultUpdateProxyPrefix = "https://gh-proxy.com/"
 
 	UpdatePendingFile = ".update_pending"
 )

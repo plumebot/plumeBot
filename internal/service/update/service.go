@@ -26,6 +26,7 @@ const (
 type Options struct {
 	Enabled         bool
 	AllowPrerelease bool
+	DefaultUseProxy *bool
 	CurrentInfo     version.BuildInfo
 	CacheTTL        time.Duration
 	RestartDelay    time.Duration
@@ -45,8 +46,10 @@ type Service struct {
 
 	mu             sync.RWMutex
 	running        bool
+	useProxy       bool
 	status         entity.UpdateStatus
 	hasCache       bool
+	cachedUseProxy bool
 	cacheAt        time.Time
 	cachedSource   string
 	cachedReleases []entity.ReleaseInfo
@@ -77,6 +80,11 @@ func NewService(opts Options, provider domain.UpdateProvider, onRestart func()) 
 		updateTimeout = defaultUpdateTimeout
 	}
 
+	defaultUseProxy := true
+	if opts.DefaultUseProxy != nil {
+		defaultUseProxy = *opts.DefaultUseProxy
+	}
+
 	return &Service{
 		opts:          opts,
 		current:       cur,
@@ -86,8 +94,10 @@ func NewService(opts Options, provider domain.UpdateProvider, onRestart func()) 
 		restartDelay:  restartDelay,
 		updateTimeout: updateTimeout,
 		now:           time.Now,
+		useProxy:      defaultUseProxy,
 		status: entity.UpdateStatus{
-			Stage: entity.UpdateStageIdle,
+			Stage:    entity.UpdateStageIdle,
+			UseProxy: defaultUseProxy,
 		},
 	}
 }
@@ -101,6 +111,7 @@ func (s *Service) VersionInfo() entity.VersionInfo {
 		OS:            s.current.OS,
 		Arch:          s.current.Arch,
 		UpdateEnabled: s.opts.Enabled,
+		UseProxy:      s.currentUseProxy(),
 	}
 	switch {
 	case !s.opts.Enabled:
@@ -121,18 +132,21 @@ func (s *Service) CheckReleases(ctx context.Context, refresh bool) (*entity.Rele
 		return nil, fmt.Errorf("%w: 更新器未就绪", entity.ErrUpdateDisabled)
 	}
 
-	releases, source, checkedAt, ok := s.getCachedReleases(refresh)
+	useProxy := s.resolveUseProxy(ctx)
+	reqCtx := domain.WithUpdateProxy(ctx, useProxy)
+
+	releases, source, checkedAt, ok := s.getCachedReleases(refresh, useProxy)
 	if !ok {
 		var err error
-		releases, source, err = s.provider.FetchReleases(ctx)
+		releases, source, err = s.provider.FetchReleases(reqCtx)
 		if err != nil {
 			return nil, err
 		}
 		checkedAt = s.now()
-		s.setCachedReleases(releases, source, checkedAt)
+		s.setCachedReleases(releases, source, checkedAt, useProxy)
 	}
 
-	return s.buildReleaseResult(releases, source, checkedAt), nil
+	return s.buildReleaseResult(releases, source, checkedAt, useProxy), nil
 }
 
 // StartUpdate 校验目标版本与权限后启动异步更新状态机；并发更新时返回 ErrUpdateInProgress。
@@ -164,11 +178,13 @@ func (s *Service) StartUpdate(ctx context.Context, by, targetTag string) (entity
 		s.mu.Unlock()
 		return cur, entity.ErrUpdateInProgress
 	}
+	useProxy := s.resolveUseProxyLocked(ctx)
 	now := s.now()
 	s.running = true
 	s.status = entity.UpdateStatus{
 		Stage:     entity.UpdateStageFetching,
 		TargetTag: sv.Canonical(),
+		UseProxy:  useProxy,
 		Message:   "正在获取目标版本信息…",
 		StartedAt: now,
 		UpdatedAt: now,
@@ -180,9 +196,10 @@ func (s *Service) StartUpdate(ctx context.Context, by, targetTag string) (entity
 	log.Info("发起系统在线更新",
 		logger.S("by", by),
 		logger.S("from_version", s.current.Version),
-		logger.S("target_tag", snapshot.TargetTag))
+		logger.S("target_tag", snapshot.TargetTag),
+		logger.B("use_proxy", useProxy))
 
-	go s.runUpdate(log, snapshot.TargetTag)
+	go s.runUpdate(log, snapshot.TargetTag, useProxy)
 	return snapshot, nil
 }
 
@@ -225,8 +242,8 @@ func (s *Service) RequestRestart(ctx context.Context, by string) error {
 	return nil
 }
 
-func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), s.updateTimeout)
+func (s *Service) runUpdate(log *zap.Logger, targetTag string, useProxy bool) {
+	bgCtx, cancel := context.WithTimeout(domain.WithUpdateProxy(context.Background(), useProxy), s.updateTimeout)
 	defer cancel()
 
 	fail := func(msg string, err error) {
@@ -242,27 +259,35 @@ func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
 
 		log.Warn("系统在线更新失败",
 			logger.S("target_tag", targetTag),
+			logger.B("use_proxy", useProxy),
 			logger.S("reason", msg),
 			logger.Err(err))
 	}
 
-	releases, source, err := s.provider.FetchReleases(bgCtx)
 	var (
 		rel   entity.ReleaseInfo
 		asset entity.ReleaseAsset
 		ok    bool
+		err   error
 	)
-	if err == nil {
-		s.setCachedReleases(releases, source, s.now())
-		rel, asset, ok = s.findUpgradeTarget(releases, targetTag)
+	if cached, _, _, hit := s.getCachedReleases(false, useProxy); hit {
+		rel, asset, ok = s.findUpgradeTarget(cached, targetTag)
 	}
-	if err != nil || (!ok && source == entity.ReleaseSourceMirror) {
-		if singleRel, _, tagErr := s.provider.FetchReleaseByTag(bgCtx, targetTag); tagErr == nil && singleRel != nil {
-			rel, asset, ok = s.findUpgradeTarget([]entity.ReleaseInfo{*singleRel}, targetTag)
-			err = nil
-		} else if err != nil {
-			fail("获取版本清单失败", tagErr)
-			return
+	if !ok {
+		releases, source, fetchErr := s.provider.FetchReleases(bgCtx)
+		err = fetchErr
+		if err == nil {
+			s.setCachedReleases(releases, source, s.now(), useProxy)
+			rel, asset, ok = s.findUpgradeTarget(releases, targetTag)
+		}
+		if err != nil || (!ok && source == entity.ReleaseSourceMirror) {
+			if singleRel, _, tagErr := s.provider.FetchReleaseByTag(bgCtx, targetTag); tagErr == nil && singleRel != nil {
+				rel, asset, ok = s.findUpgradeTarget([]entity.ReleaseInfo{*singleRel}, targetTag)
+				err = nil
+			} else if err != nil {
+				fail("获取版本清单失败", tagErr)
+				return
+			}
 		}
 	}
 	if err != nil {
@@ -313,13 +338,33 @@ func (s *Service) runUpdate(log *zap.Logger, targetTag string) {
 	}
 }
 
-func (s *Service) getCachedReleases(refresh bool) ([]entity.ReleaseInfo, string, time.Time, bool) {
+func (s *Service) currentUseProxy() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.useProxy
+}
+
+func (s *Service) resolveUseProxy(ctx context.Context) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolveUseProxyLocked(ctx)
+}
+
+func (s *Service) resolveUseProxyLocked(ctx context.Context) bool {
+	if v, ok := domain.UpdateProxyFrom(ctx); ok {
+		s.useProxy = v
+		return v
+	}
+	return s.useProxy
+}
+
+func (s *Service) getCachedReleases(refresh, useProxy bool) ([]entity.ReleaseInfo, string, time.Time, bool) {
 	if refresh {
 		return nil, "", time.Time{}, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if !s.hasCache || s.now().Sub(s.cacheAt) >= s.cacheTTL {
+	if !s.hasCache || s.cachedUseProxy != useProxy || s.now().Sub(s.cacheAt) >= s.cacheTTL {
 		return nil, "", time.Time{}, false
 	}
 	cp := make([]entity.ReleaseInfo, len(s.cachedReleases))
@@ -327,7 +372,7 @@ func (s *Service) getCachedReleases(refresh bool) ([]entity.ReleaseInfo, string,
 	return cp, s.cachedSource, s.cacheAt, true
 }
 
-func (s *Service) setCachedReleases(releases []entity.ReleaseInfo, source string, at time.Time) {
+func (s *Service) setCachedReleases(releases []entity.ReleaseInfo, source string, at time.Time, useProxy bool) {
 	cp := make([]entity.ReleaseInfo, len(releases))
 	copy(cp, releases)
 
@@ -335,6 +380,7 @@ func (s *Service) setCachedReleases(releases []entity.ReleaseInfo, source string
 	s.cachedReleases = cp
 	s.cachedSource = source
 	s.cacheAt = at
+	s.cachedUseProxy = useProxy
 	s.hasCache = true
 	s.mu.Unlock()
 }
@@ -344,7 +390,7 @@ type rankedRelease struct {
 	summary entity.ReleaseSummary
 }
 
-func (s *Service) buildReleaseResult(releases []entity.ReleaseInfo, source string, checkedAt time.Time) *entity.ReleaseCheckResult {
+func (s *Service) buildReleaseResult(releases []entity.ReleaseInfo, source string, checkedAt time.Time, useProxy bool) *entity.ReleaseCheckResult {
 	isDev := version.IsDev(s.current.Version)
 	var ranked []rankedRelease
 
@@ -402,6 +448,7 @@ func (s *Service) buildReleaseResult(releases []entity.ReleaseInfo, source strin
 		CurrentVersion: s.current.Version,
 		LatestVersion:  latest,
 		HasUpdate:      !isDev && len(items) > 0,
+		UseProxy:       useProxy,
 		CheckedAt:      checkedAt,
 		Source:         source,
 		Items:          items,

@@ -28,3 +28,22 @@ type UpdateService interface {
 	Status() entity.UpdateStatus
 	RequestRestart(ctx context.Context, by string) error
 }
+
+type updateProxyCtxKey struct{}
+
+// WithUpdateProxy 将本次更新检查或下载的代理开关注入上下文。
+func WithUpdateProxy(ctx context.Context, useProxy bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, updateProxyCtxKey{}, useProxy)
+}
+
+// UpdateProxyFrom 从上下文读取更新代理开关；未注入时返回 (false, false)。
+func UpdateProxyFrom(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	v, ok := ctx.Value(updateProxyCtxKey{}).(bool)
+	return v, ok
+}

@@ -306,12 +306,13 @@ func run() (bool, string) {
 	}
 	restartCh := make(chan struct{}, 1)
 	updaterInfra, updaterErr := updater.New(updater.Config{
-		Repo:       cfg.Update.Repo,
-		ProxyURL:   cfg.Update.ProxyURL,
-		Mirrors:    cfg.Update.Mirrors,
-		ConfigPath: "config.yaml",
-		DataDir:    dataDir,
-		WebDir:     cfg.Admin.WebDir,
+		Repo:            cfg.Update.Repo,
+		ProxyURL:        cfg.Update.ProxyURL,
+		Mirrors:         cfg.Update.Mirrors,
+		AllowPrerelease: cfg.Update.AllowPrerelease,
+		ConfigPath:      "config.yaml",
+		DataDir:         dataDir,
+		WebDir:          cfg.Admin.WebDir,
 	})
 	if updaterErr != nil {
 		logger.Warn("初始化自动更新器失败，在线更新不可用", logger.Err(updaterErr))
