@@ -214,13 +214,29 @@ func TestOpenAPIClientUTF8ErrorTruncationAndMaxBytes(t *testing.T) {
 	}
 }
 
+type roundTripWithCloseIdle struct {
+	closeIdleCalled atomic.Bool
+}
+
+func (r *roundTripWithCloseIdle) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("{}")),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func (r *roundTripWithCloseIdle) CloseIdleConnections() {
+	r.closeIdleCalled.Store(true)
+}
+
 func TestDefaultHTTPTransportPooling(t *testing.T) {
 	ts, err := NewTokenSource("app-pool", "sec-pool")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ts.httpClient == nil || ts.httpClient.Timeout != defaultTokenHTTPTimeout {
-		t.Fatalf("unexpected TokenSource default httpClient: %+v", ts.httpClient)
+	if ts.httpClient == nil || ts.httpClient.Timeout != defaultTokenHTTPTimeout || !ts.ownsHTTPClient {
+		t.Fatalf("unexpected TokenSource default httpClient: %+v owns=%v", ts.httpClient, ts.ownsHTTPClient)
 	}
 	tsTr, ok := ts.httpClient.Transport.(*http.Transport)
 	if !ok || tsTr == nil {
@@ -238,8 +254,8 @@ func TestDefaultHTTPTransportPooling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if api.httpClient == nil || api.httpClient.Timeout != defaultOpenAPITimeout {
-		t.Fatalf("unexpected OpenAPIClient default httpClient: %+v", api.httpClient)
+	if api.httpClient == nil || api.httpClient.Timeout != defaultOpenAPITimeout || !api.ownsHTTPClient {
+		t.Fatalf("unexpected OpenAPIClient default httpClient: %+v owns=%v", api.httpClient, api.ownsHTTPClient)
 	}
 	apiTr, ok := api.httpClient.Transport.(*http.Transport)
 	if !ok || apiTr == nil {
@@ -251,5 +267,27 @@ func TestDefaultHTTPTransportPooling(t *testing.T) {
 	if apiTr.IdleConnTimeout != 5*time.Minute || apiTr.MaxIdleConnsPerHost != 4 || !apiTr.ForceAttemptHTTP2 {
 		t.Fatalf("unexpected OpenAPIClient transport pool settings: idle=%v maxPerHost=%d h2=%v",
 			apiTr.IdleConnTimeout, apiTr.MaxIdleConnsPerHost, apiTr.ForceAttemptHTTP2)
+	}
+	api.CloseIdleConnections()
+	ts.CloseIdleConnections()
+
+	// 外部注入的 HTTPClient 不归组件所有，CloseIdleConnections 不得越权关闭其连接池。
+	customRT := &roundTripWithCloseIdle{}
+	customClient := &http.Client{Transport: customRT}
+	extTS, err := NewTokenSource("app-ext", "sec-ext", TokenSourceOptions{HTTPClient: customClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extAPI, err := NewOpenAPIClient("app-ext", extTS, OpenAPIOptions{HTTPClient: customClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extTS.ownsHTTPClient || extAPI.ownsHTTPClient {
+		t.Fatalf("expected ownsHTTPClient=false for injected clients, got ts=%v api=%v", extTS.ownsHTTPClient, extAPI.ownsHTTPClient)
+	}
+	extAPI.CloseIdleConnections()
+	extTS.CloseIdleConnections()
+	if customRT.closeIdleCalled.Load() {
+		t.Fatal("CloseIdleConnections must not close externally injected HTTPClient transport")
 	}
 }

@@ -311,7 +311,10 @@ func (g *Gateway) Run(ctx context.Context) error {
 	resumeFastPath := false
 
 	for !g.shouldStop(loopCtx) {
-		gwURL, err := g.resolveGatewayURL(loopCtx, resumeFastPath)
+		fastResume := resumeFastPath
+		resumeFastPath = false
+
+		gwURL, err := g.resolveGatewayURL(loopCtx, fastResume)
 		if err != nil {
 			if g.shouldStop(loopCtx) {
 				break
@@ -343,7 +346,6 @@ func (g *Gateway) Run(ctx context.Context) error {
 		}
 		if err != nil {
 			g.clearGatewayURLCache()
-			resumeFastPath = false
 			if g.shouldStop(loopCtx) {
 				break
 			}

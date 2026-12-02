@@ -430,14 +430,36 @@ func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
 	})
 
 	t.Run("预刷新持续失败越过expiresAt后停止后台轮询并落回同步兜底", func(t *testing.T) {
-		var callCount atomic.Int32
-		var failAll atomic.Bool
+		var (
+			clockMu         sync.Mutex
+			curNow          = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			callCount       atomic.Int32
+			failAll         atomic.Bool
+			thirdAttemptSaw = make(chan struct{})
+			thirdOnce       sync.Once
+		)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			curNow = curNow.Add(d)
+			clockMu.Unlock()
+		}
+
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			n := callCount.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			if n == 1 {
-				_, _ = fmt.Fprint(w, `{"access_token":"fb-tok-1","expires_in":1}`)
+				_, _ = fmt.Fprint(w, `{"access_token":"fb-tok-1","expires_in":300}`)
 				return
+			}
+			if n == 3 {
+				// 第 2 次后台预刷新尝试瞬间将可控时钟推进至 expiresAt，触发越界停表护栏。
+				advance(240 * time.Second)
+				thirdOnce.Do(func() { close(thirdAttemptSaw) })
 			}
 			if failAll.Load() {
 				w.WriteHeader(http.StatusBadGateway)
@@ -451,9 +473,10 @@ func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
 		ts, err := NewTokenSource("app-fb", "sec-fb", TokenSourceOptions{
 			TokenURL:               srv.URL,
 			HTTPClient:             srv.Client(),
-			PreRefreshMinTTL:       500 * time.Millisecond,
-			PreRefreshLead:         960 * time.Millisecond,
-			PreRefreshRetryBackoff: 200 * time.Millisecond,
+			Now:                    nowFn,
+			PreRefreshMinTTL:       180 * time.Second,
+			PreRefreshLead:         299970 * time.Millisecond,
+			PreRefreshRetryBackoff: 30 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -476,16 +499,36 @@ func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
 			t.Fatalf("initial Token mismatch: tok=%q err=%v", tok1, err)
 		}
 
-		// expires_in=1 的 expiresAt 在 +500ms；预刷新在 +40ms 与 +240ms 失败两次后下一次退避 (+640ms) 越界应停止后台重试。
-		time.Sleep(560 * time.Millisecond)
-		callsAfterExpiry := callCount.Load()
-		if callsAfterExpiry < 2 || callsAfterExpiry > 3 {
-			t.Fatalf("expected bounded pre-refresh retries (2..3 total calls) before falling back, got %d", callsAfterExpiry)
+		select {
+		case <-thirdAttemptSaw:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for bounded pre-refresh attempts (calls=%d)", callCount.Load())
 		}
-		// 再静默等待一段，确认越过 expiresAt 后不再空转重试。
-		time.Sleep(150 * time.Millisecond)
-		if callCount.Load() != callsAfterExpiry {
-			t.Fatalf("expected background pre-refresh to stop after expiresAt, calls grew from %d to %d", callsAfterExpiry, callCount.Load())
+
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			ts.mu.Lock()
+			stopped := ts.preRefreshAt.IsZero() && ts.inflight == nil
+			ts.mu.Unlock()
+			if stopped {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		ts.mu.Lock()
+		stopped := ts.preRefreshAt.IsZero() && ts.inflight == nil
+		ts.mu.Unlock()
+		if !stopped {
+			t.Fatal("expected preRefreshAt cleared and no inflight request after crossing expiresAt")
+		}
+		if got := callCount.Load(); got != 3 {
+			t.Fatalf("expected exactly 3 calls (initial + 2 failed pre-refresh attempts), got %d", got)
+		}
+
+		// 再静默等待超过 2 个退避周期，确认越过 expiresAt 后不再空转重试。
+		time.Sleep(70 * time.Millisecond)
+		if got := callCount.Load(); got != 3 {
+			t.Fatalf("expected background pre-refresh to stop after expiresAt, calls grew from 3 to %d", got)
 		}
 
 		// 服务端恢复后，前台 Token(ctx) 触发同步兜底刷新成功。
@@ -494,8 +537,8 @@ func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
 		if err != nil || tokSync != "fb-tok-sync" {
 			t.Fatalf("expected sync fallback token fb-tok-sync, got tok=%q err=%v", tokSync, err)
 		}
-		if callCount.Load() != callsAfterExpiry+1 {
-			t.Fatalf("expected 1 sync fallback call, got total=%d (before=%d)", callCount.Load(), callsAfterExpiry)
+		if got := callCount.Load(); got != 4 {
+			t.Fatalf("expected 1 sync fallback call (total=4), got %d", got)
 		}
 	})
 
@@ -521,6 +564,46 @@ func TestTokenSourceAutoRefreshSilentRenewalAndFallback(t *testing.T) {
 		ts.mu.Unlock()
 		if !preAt.IsZero() {
 			t.Fatalf("expected zero preRefreshAt for ttl=180s <= 180s threshold, got %v", preAt)
+		}
+	})
+
+	t.Run("并发重复调用RunAutoRefresh安全短路", func(t *testing.T) {
+		ts, err := NewTokenSource("app-dup", "sec-dup")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			ts.RunAutoRefresh(bgCtx)
+		}()
+		t.Cleanup(func() {
+			bgCancel()
+			<-firstDone
+		})
+
+		deadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(deadline) {
+			ts.mu.Lock()
+			running := ts.autoRefreshing
+			ts.mu.Unlock()
+			if running {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		dupDone := make(chan struct{})
+		go func() {
+			defer close(dupDone)
+			ts.RunAutoRefresh(bgCtx)
+		}()
+		select {
+		case <-dupDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("duplicate RunAutoRefresh should return immediately")
 		}
 	})
 }

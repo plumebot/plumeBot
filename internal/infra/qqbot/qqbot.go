@@ -204,6 +204,8 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		gw := c.gateway
+		api := c.api
+		ts := c.tokenSource
 		idmap := c.idmap
 		c.mu.Unlock()
 
@@ -214,6 +216,12 @@ func (c *Client) Close() error {
 			}
 		}
 		c.runWG.Wait()
+		if api != nil {
+			api.CloseIdleConnections()
+		}
+		if ts != nil {
+			ts.CloseIdleConnections()
+		}
 		if idmap != nil {
 			if err := idmap.Close(); err != nil {
 				errs = append(errs, err)

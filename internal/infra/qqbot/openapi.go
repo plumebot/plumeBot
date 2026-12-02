@@ -57,10 +57,11 @@ type OpenAPIOptions struct {
 
 // OpenAPIClient 封装 QQ 开放平台 REST v2 请求与 401 自动刷新重试。
 type OpenAPIClient struct {
-	appID       string
-	baseURL     string
-	tokenSource *TokenSource
-	httpClient  *http.Client
+	appID          string
+	baseURL        string
+	tokenSource    *TokenSource
+	httpClient     *http.Client
+	ownsHTTPClient bool
 }
 
 func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOptions) (*OpenAPIClient, error) {
@@ -91,16 +92,26 @@ func NewOpenAPIClient(appID string, tokenSource *TokenSource, opts ...OpenAPIOpt
 	baseURL = strings.TrimRight(baseURL, "/")
 
 	httpClient := opt.HTTPClient
+	ownsHTTPClient := false
 	if httpClient == nil {
 		httpClient = newDefaultHTTPClient(defaultOpenAPITimeout)
+		ownsHTTPClient = true
 	}
 
 	return &OpenAPIClient{
-		appID:       appID,
-		baseURL:     baseURL,
-		tokenSource: tokenSource,
-		httpClient:  httpClient,
+		appID:          appID,
+		baseURL:        baseURL,
+		tokenSource:    tokenSource,
+		httpClient:     httpClient,
+		ownsHTTPClient: ownsHTTPClient,
 	}, nil
+}
+
+// CloseIdleConnections 关闭内部默认 HTTP 连接池中的空闲连接。
+func (c *OpenAPIClient) CloseIdleConnections() {
+	if c != nil && c.ownsHTTPClient && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func newDefaultHTTPClient(timeout time.Duration) *http.Client {

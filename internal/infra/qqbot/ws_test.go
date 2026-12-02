@@ -971,6 +971,7 @@ func TestGatewayHostsTokenAutoRefreshLifecycle(t *testing.T) {
 		connSeq    atomic.Int32
 		mu         sync.Mutex
 		tokensSeen []string
+		tsPtr      atomic.Pointer[TokenSource]
 	)
 	preRefreshed := make(chan struct{})
 	var preOnce sync.Once
@@ -1024,11 +1025,22 @@ func TestGatewayHostsTokenAutoRefreshLifecycle(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				return
 			}
-			// 给刷新协程极短时间写回内存缓存后再下发 op=7 Reconnect。
-			time.Sleep(25 * time.Millisecond)
+			// 确认预刷新协程已将新凭证写入内存缓存后再下发 op=7 Reconnect，消除定时竞态。
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if src := tsPtr.Load(); src != nil {
+					if cachedTok, err := src.Token(r.Context()); err == nil && cachedTok == "gw-ar-2" {
+						break
+					}
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
 			_ = conn.WriteJSON(map[string]any{"op": opReconnect})
-			time.Sleep(30 * time.Millisecond)
-			return
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
 		}
 
 		_ = conn.WriteJSON(map[string]any{"op": opDispatch, "s": 2, "t": "RESUMED", "d": map[string]any{}})
@@ -1052,7 +1064,7 @@ func TestGatewayHostsTokenAutoRefreshLifecycle(t *testing.T) {
 		n := tokenCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
-			_, _ = fmt.Fprint(w, `{"access_token":"gw-ar-1","expires_in":2}`)
+			_, _ = fmt.Fprint(w, `{"access_token":"gw-ar-1","expires_in":4}`)
 			return
 		}
 		preOnce.Do(func() { close(preRefreshed) })
@@ -1069,12 +1081,13 @@ func TestGatewayHostsTokenAutoRefreshLifecycle(t *testing.T) {
 		TokenURL:               apiSrv.URL + "/token",
 		HTTPClient:             apiSrv.Client(),
 		PreRefreshMinTTL:       1 * time.Second,
-		PreRefreshLead:         1950 * time.Millisecond,
+		PreRefreshLead:         3950 * time.Millisecond,
 		PreRefreshRetryBackoff: 20 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tsPtr.Store(ts)
 	apiClient, err := NewOpenAPIClient("app-ar", ts, OpenAPIOptions{
 		BaseURL:    apiSrv.URL,
 		HTTPClient: apiSrv.Client(),
@@ -1126,5 +1139,210 @@ func TestGatewayHostsTokenAutoRefreshLifecycle(t *testing.T) {
 	}
 	if tokenCalls.Load() != 2 {
 		t.Fatalf("expected exactly 2 token calls (initial + background pre-refresh), got %d", tokenCalls.Load())
+	}
+}
+
+func TestGatewayFastResumeResetsAfterTokenError(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	var (
+		clockMu    sync.Mutex
+		curNow     = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		gwCalls    atomic.Int32
+		tokenCalls atomic.Int32
+		ws1Conns   atomic.Int32
+		ws2Conns   atomic.Int32
+		gwPtr      atomic.Pointer[Gateway]
+		urlMu      sync.Mutex
+		nextGWURL  string
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+	setNextGWURL := func(u string) {
+		urlMu.Lock()
+		nextGWURL = u
+		urlMu.Unlock()
+	}
+
+	resumedOnWS2 := make(chan struct{})
+	var resumedOnce sync.Once
+
+	wsSrv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		ws2Conns.Add(1)
+		_ = conn.WriteJSON(map[string]any{"op": opHello, "d": map[string]any{"heartbeat_interval": 200}})
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var auth wsPayload
+		if json.Unmarshal(raw, &auth) != nil || auth.Op != opResume {
+			t.Errorf("wsSrv2 expected op=6 Resume after token backoff refetch, got op=%d", auth.Op)
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"op": opDispatch, "s": 2, "t": "RESUMED", "d": map[string]any{}})
+		resumedOnce.Do(func() { close(resumedOnWS2) })
+		for {
+			_, msgBytes, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var in wsPayload
+			if json.Unmarshal(msgBytes, &in) == nil && in.Op == opHeartbeat {
+				_ = conn.WriteJSON(map[string]any{"op": opHeartbeatACK})
+			}
+		}
+	}))
+	t.Cleanup(wsSrv2.Close)
+	wsURL2 := "ws" + strings.TrimPrefix(wsSrv2.URL, "http")
+
+	wsSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		if ws1Conns.Add(1) > 1 {
+			t.Errorf("wsSrv1 must not be dialed again after token failure resets resumeFastPath")
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"op": opHello, "d": map[string]any{"heartbeat_interval": 200}})
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var auth wsPayload
+		if json.Unmarshal(raw, &auth) != nil || auth.Op != opIdentify {
+			t.Errorf("wsSrv1 expected op=2 Identify, got op=%d", auth.Op)
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opDispatch,
+			"s":  1,
+			"t":  "READY",
+			"d": map[string]any{
+				"version":    1,
+				"session_id": "sess-fast-reset",
+				"user":       map[string]any{"id": "bot-fr", "bot": true},
+			},
+		})
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if g := gwPtr.Load(); g != nil && g.SessionID() == "sess-fast-reset" {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		// 推进 20 分钟使 gwURL 缓存超过 15m TTL 且首枚 token 过期，下发 op=7 触发快速重连路径。
+		advance(20 * time.Minute)
+		setNextGWURL(wsURL2)
+		_ = conn.WriteJSON(map[string]any{"op": opReconnect})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(wsSrv1.Close)
+	wsURL1 := "ws" + strings.TrimPrefix(wsSrv1.URL, "http")
+	setNextGWURL(wsURL1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		n := tokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_, _ = fmt.Fprint(w, `{"access_token":"fast-tok-1","expires_in":600}`)
+		case 2:
+			// 模拟 opReconnect 后快速重连阶段获取凭证失败进入退避。
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"code":500,"message":"transient token failure"}`)
+		default:
+			_, _ = fmt.Fprintf(w, `{"access_token":"fast-tok-%d","expires_in":7200}`, n)
+		}
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		gwCalls.Add(1)
+		urlMu.Lock()
+		u := nextGWURL
+		urlMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"url":%q}`, u)
+	})
+	apiSrv := httptest.NewServer(mux)
+	t.Cleanup(apiSrv.Close)
+
+	ts, err := NewTokenSource("app-fr", "sec-fr", TokenSourceOptions{
+		TokenURL:   apiSrv.URL + "/token",
+		HTTPClient: apiSrv.Client(),
+		Now:        nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiClient, err := NewOpenAPIClient("app-fr", ts, OpenAPIOptions{
+		BaseURL:    apiSrv.URL,
+		HTTPClient: apiSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw, err := NewGateway(apiClient, ts, nil, GatewayOptions{
+		InitialBackoff:     15 * time.Millisecond,
+		MaxBackoff:         50 * time.Millisecond,
+		ReconnectDelay:     10 * time.Millisecond,
+		GatewayURLCacheTTL: 15 * time.Minute,
+		Now:                nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwPtr.Store(gw)
+	t.Cleanup(func() { _ = gw.Close() })
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- gw.Run(runCtx)
+	}()
+
+	select {
+	case <-resumedOnWS2:
+	case <-time.After(3 * time.Second):
+		runCancel()
+		t.Fatalf("timed out waiting for wsSrv2 Resume (gwCalls=%d tokenCalls=%d ws1=%d ws2=%d)",
+			gwCalls.Load(), tokenCalls.Load(), ws1Conns.Load(), ws2Conns.Load())
+	}
+
+	runCancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Gateway.Run returned error: %v", err)
+	}
+
+	if got := gwCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 /gateway calls (initial + refetch after token backoff reset), got %d", got)
+	}
+	if got := tokenCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 /token calls (initial + failed fast-resume + recovered), got %d", got)
+	}
+	if ws1Conns.Load() != 1 || ws2Conns.Load() != 1 {
+		t.Fatalf("unexpected connection distribution: ws1=%d ws2=%d", ws1Conns.Load(), ws2Conns.Load())
 	}
 }

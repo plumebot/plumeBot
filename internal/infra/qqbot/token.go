@@ -50,6 +50,7 @@ type TokenSource struct {
 	clientSecret           string
 	tokenURL               string
 	httpClient             *http.Client
+	ownsHTTPClient         bool
 	nowFn                  func() time.Time
 	preRefreshLead         time.Duration
 	preRefreshMinTTL       time.Duration
@@ -57,12 +58,13 @@ type TokenSource struct {
 	preRefreshRetryMax     time.Duration
 	refreshNotifyCh        chan struct{}
 
-	mu           sync.Mutex
-	accessToken  string
-	expiresAt    time.Time
-	preRefreshAt time.Time
-	tokenGen     uint64
-	inflight     *tokenFlight
+	mu             sync.Mutex
+	accessToken    string
+	expiresAt      time.Time
+	preRefreshAt   time.Time
+	tokenGen       uint64
+	autoRefreshing bool
+	inflight       *tokenFlight
 }
 
 func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*TokenSource, error) {
@@ -84,8 +86,10 @@ func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*To
 		tokenURL = DefaultTokenURL
 	}
 	httpClient := opt.HTTPClient
+	ownsHTTPClient := false
 	if httpClient == nil {
 		httpClient = newDefaultHTTPClient(defaultTokenHTTPTimeout)
+		ownsHTTPClient = true
 	}
 	nowFn := opt.Now
 	if nowFn == nil {
@@ -113,6 +117,7 @@ func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*To
 		clientSecret:           clientSecret,
 		tokenURL:               tokenURL,
 		httpClient:             httpClient,
+		ownsHTTPClient:         ownsHTTPClient,
 		nowFn:                  nowFn,
 		preRefreshLead:         preRefreshLead,
 		preRefreshMinTTL:       preRefreshMinTTL,
@@ -124,6 +129,13 @@ func NewTokenSource(appID, clientSecret string, opts ...TokenSourceOptions) (*To
 
 func (t *TokenSource) AppID() string {
 	return t.appID
+}
+
+// CloseIdleConnections 关闭内部默认 HTTP 连接池中的空闲连接。
+func (t *TokenSource) CloseIdleConnections() {
+	if t != nil && t.ownsHTTPClient && t.httpClient != nil {
+		t.httpClient.CloseIdleConnections()
+	}
 }
 
 // Token 返回有效的 access_token，过期前自动单飞刷新。
@@ -162,22 +174,31 @@ func (t *TokenSource) Invalidate(failedToken string) {
 		return
 	}
 	t.mu.Lock()
-	changed := false
 	if t.accessToken == failedToken {
 		t.accessToken = ""
 		t.expiresAt = time.Time{}
 		t.preRefreshAt = time.Time{}
 		t.tokenGen++
-		changed = true
+		t.notifyRefreshScheduleLocked()
 	}
 	t.mu.Unlock()
-	if changed {
-		t.notifyRefreshSchedule()
-	}
 }
 
 // RunAutoRefresh 在后台静默预刷新即将过期的凭证，随 ctx 取消退出。
 func (t *TokenSource) RunAutoRefresh(ctx context.Context) {
+	t.mu.Lock()
+	if t.autoRefreshing {
+		t.mu.Unlock()
+		return
+	}
+	t.autoRefreshing = true
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.autoRefreshing = false
+		t.mu.Unlock()
+	}()
+
 	timer := time.NewTimer(time.Hour)
 	if !timer.Stop() {
 		select {
@@ -196,6 +217,10 @@ func (t *TokenSource) RunAutoRefresh(ctx context.Context) {
 		}
 
 		t.mu.Lock()
+		select {
+		case <-t.refreshNotifyCh:
+		default:
+		}
 		if t.accessToken == "" || t.preRefreshAt.IsZero() {
 			t.mu.Unlock()
 			select {
@@ -313,7 +338,7 @@ func (t *TokenSource) calcPreRefreshAt(now time.Time, ttl time.Duration, expires
 	return candidate
 }
 
-func (t *TokenSource) notifyRefreshSchedule() {
+func (t *TokenSource) notifyRefreshScheduleLocked() {
 	if t.refreshNotifyCh == nil {
 		return
 	}
@@ -343,7 +368,6 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 	tok, expiresIn, err := t.requestToken(reqCtx)
 
 	t.mu.Lock()
-	notify := false
 	if err == nil {
 		now := t.nowFn()
 		ttl := time.Duration(expiresIn) * time.Second
@@ -358,7 +382,7 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 		t.expiresAt = now.Add(effectiveTTL)
 		t.preRefreshAt = t.calcPreRefreshAt(now, ttl, t.expiresAt)
 		t.tokenGen++
-		notify = true
+		t.notifyRefreshScheduleLocked()
 		logger.Debug("QQBot access_token 刷新成功",
 			logger.S("app_id", t.appID),
 			logger.I64("expires_in", expiresIn))
@@ -372,9 +396,6 @@ func (t *TokenSource) refreshFlight(flight *tokenFlight) {
 	t.inflight = nil
 	close(flight.done)
 	t.mu.Unlock()
-	if notify {
-		t.notifyRefreshSchedule()
-	}
 }
 
 type tokenRequestPayload struct {
