@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"plumebot/internal/domain/entity"
+	"plumebot/pkg/logger"
 )
+
+const minVacuumFreelistPages = 256
 
 func (s *Storage) ListDirtyRecallChunkSources(ctx context.Context, limit int) ([]entity.RecallSource, error) {
 	rows, err := s.db.QueryContext(ctx, sqlListDirtyRecallChunkSources, max(1, min(limit, 256)))
@@ -73,9 +77,28 @@ func (s *Storage) LoadRecallChunkMessages(ctx context.Context, source entity.Rec
 	return out, rows.Err()
 }
 
-func (s *Storage) ActivateRecallChunks(ctx context.Context, modelKey string, dimensions int) (bool, error) {
+func (s *Storage) ActiveRecallGeneration(ctx context.Context) (int, error) {
 	var generation int
-	if err := s.db.QueryRowContext(ctx, sqlActiveRecallGeneration).Scan(&generation); err != nil || generation == entity.RecallIndexChunks {
+	err := s.db.QueryRowContext(ctx, sqlActiveRecallGeneration).Scan(&generation)
+	return generation, err
+}
+
+func (s *Storage) LatestRecallVectorDimensions(ctx context.Context, modelKey string) (int, error) {
+	modelKey = strings.TrimSpace(modelKey)
+	if modelKey == "" {
+		return 0, nil
+	}
+	var dims int
+	err := s.db.QueryRowContext(ctx, sqlLatestRecallChunkDimensions, modelKey).Scan(&dims)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return dims, err
+}
+
+func (s *Storage) ActivateRecallChunks(ctx context.Context, modelKey string, dimensions int) (bool, error) {
+	generation, err := s.ActiveRecallGeneration(ctx)
+	if err != nil || generation == entity.RecallIndexChunks {
 		return false, err
 	}
 	result, err := s.db.ExecContext(ctx, sqlActivateRecallChunks, modelKey, dimensions, dimensions)
@@ -84,6 +107,90 @@ func (s *Storage) ActivateRecallChunks(ctx context.Context, modelKey string, dim
 	}
 	n, err := result.RowsAffected()
 	return n == 1, err
+}
+
+// PruneLegacyRecallIndex 在二代分块索引已激活后清理废弃派生索引与历史模型向量，并按阈值回收物理磁盘空间。
+func (s *Storage) PruneLegacyRecallIndex(ctx context.Context, keepModelKey string) (bool, error) {
+	generation, err := s.ActiveRecallGeneration(ctx)
+	if err != nil || generation != entity.RecallIndexChunks {
+		return false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var currentGen int
+	if err := tx.QueryRowContext(ctx, sqlActiveRecallGeneration).Scan(&currentGen); err != nil {
+		return false, err
+	}
+	if currentGen != entity.RecallIndexChunks {
+		return false, nil
+	}
+
+	var deleted int64
+	for _, stmt := range [...]string{
+		sqlPruneLegacyRecallFTS,
+		sqlPruneLegacyRecallSpans,
+		sqlPruneLegacyRecallVectors,
+		sqlPruneLegacyRecallDocuments,
+		sqlPruneLegacyRecallSources,
+		sqlPruneStaleRecallVectors,
+	} {
+		res, err := tx.ExecContext(ctx, stmt)
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			deleted += n
+		}
+	}
+
+	if keepModelKey = strings.TrimSpace(keepModelKey); keepModelKey != "" {
+		res, err := tx.ExecContext(ctx, sqlPruneAbandonedModelVectors, keepModelKey)
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			deleted += n
+		}
+	}
+
+	if deleted > 0 {
+		if _, err := tx.ExecContext(ctx, sqlOptimizeRecallFTS); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, sqlOptimizeRecallChunkFTS); err != nil {
+			return false, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	compacted, err := s.compactIfNeeded(ctx)
+	return deleted > 0 || compacted, err
+}
+
+func (s *Storage) compactIfNeeded(ctx context.Context) (bool, error) {
+	var freelist int64
+	if err := s.db.QueryRowContext(ctx, sqlFreelistCount).Scan(&freelist); err != nil {
+		return false, err
+	}
+	if freelist < minVacuumFreelistPages {
+		return false, nil
+	}
+	if _, err := s.db.ExecContext(ctx, sqlVacuum); err != nil {
+		return false, err
+	}
+	if _, err := s.db.ExecContext(ctx, sqlTruncateWAL); err != nil {
+		return false, err
+	}
+	logger.Info("SQLite 存储空间已紧缩回收", logger.I64("freelist_pages", freelist))
+	return true, nil
 }
 
 // 同一写事务内认领版本并替换派生块，未改动的块沿用既有向量。

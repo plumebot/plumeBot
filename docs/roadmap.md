@@ -18,7 +18,7 @@
 | 第八阶段 | 自动更新与发布 | GitHub Actions 多平台发布 + 在线自更新重启 + 配置按需补全 | ✅（P8-001～P8-004 已完成） |
 | 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定与配置入库 + QQ 官方机器人 WebSocket 轻量接入 + 管理 API 与优雅重启 | ✅（P9-001～P9-005 已完成） |
 | 第十阶段 | 多 Agent 管理、LLM 配置入库与管理控制台 | LLM 模型池与多 Agent 入库 + 同平台热重载 + Angel White 一体化前端控制台 | ✅（P10-001～P10-003 已完成） |
-| 第十一阶段 | 后台索引、存储瘦身与通信链路性能优化 | 召回 SQL 计划重构与覆盖索引 + 旧代派生索引清理与 VACUUM 瘦身 + 后台轮询事件化休眠 + QQBot 预刷续期与网关缓存 | ⏳（P11-001～P11-003 待执行） |
+| 第十一阶段 | 后台索引、存储瘦身与通信链路性能优化 | 召回 SQL 计划重构与覆盖索引 + 旧代派生索引清理与 VACUUM 瘦身 + 后台轮询事件化休眠 + QQBot 预刷续期与网关缓存 | ⏳（P11-001 已完成，P11-002～P11-003 待执行） |
 
 ---
 
@@ -182,7 +182,7 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 
 | 任务编号 | 任务名 | 内容 | 优先级 | 涉及模块 | 启动条件 | 验收标准 | 状态 |
 |---|---------|------|:---:|------|------|------|:--:|
-| P11-001 | 召回 SQL 执行计划重构、无 BLOB 覆盖索引与旧代派生存储瘦身 | ① 新增 `011_recall_perf_and_gc.sql`：以 `CASE d.source_kind` 重建 `recall_valid_documents` 消除 `MULTI-INDEX OR`，新增无 BLOB 覆盖索引 `idx_recall_vectors_ready` 与 `idx_recall_documents_gen2`，对存量 `active_generation=2` 库即时清理一代派生数据；② 重构 `queries.go` 待建向量、切换与前台 `RecallCoverage` / `SearchRecallVectors` 查询计划；③ 新增 `ActiveRecallGeneration`、`LatestRecallVectorDimensions` 与 `PruneLegacyRecallIndex`（FTS5 `optimize` + 事务外 `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`） | P0 | domain + infra/sqlite | 第十阶段完成 | `EXPLAIN QUERY PLAN` 守卫单测命中 `idx_recall_documents_session_time` 与 `idx_recall_vectors_ready`（零 `MULTI-INDEX OR`）；二代清理后原始消息/摘要零损且 `.db` 文件字节数实测缩小；全量 `go build/vet/test -race ./...` 全绿 | ⏳ |
+| P11-001 | 召回 SQL 执行计划重构、无 BLOB 覆盖索引与旧代派生存储瘦身 | ① 新增 `011_recall_perf_and_gc.sql`：以 `CASE d.source_kind` 重建 `recall_valid_documents` 消除 `MULTI-INDEX OR`，新增无 BLOB 覆盖索引 `idx_recall_vectors_ready` 与 `idx_recall_documents_gen2`，对存量 `active_generation=2` 库即时清理一代派生数据；② 重构 `queries.go` 待建向量、切换与前台 `RecallCoverage` / `SearchRecallVectors` 查询计划；③ 新增 `ActiveRecallGeneration`、`LatestRecallVectorDimensions` 与 `PruneLegacyRecallIndex`（FTS5 `optimize` + 事务外 `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)`） | P0 | domain + infra/sqlite | 第十阶段完成 | `EXPLAIN QUERY PLAN` 守卫单测命中 `idx_recall_documents_session_time` 与 `idx_recall_vectors_ready`（零 `MULTI-INDEX OR`）；二代清理后原始消息/摘要零损且 `.db` 文件字节数实测缩小；全量 `go build/vet/test -race ./...` 全绿 | ✅ |
 | P11-002 | `RecallIndexer` 脏标记门控与事件唤醒 + `PluginScheduler` 空表零轮询 | ① 修复 `RecallIndexer` `activated` 状态机，引入 `vectorDirty` 门控、非阻塞 `Notify()` 唤醒、60s 空闲兜底、向量维数预热及二代切换宽限期后触发 `PruneLegacyRecallIndex`；② `cmd/bot` 接入消息写入与摘要归档事件唤醒；③ 新增 `NextPluginScheduleFireAt`（`ORDER BY fire_at ASC LIMIT 1`），改造 `PluginScheduler` 空表停表等待 `wakeCh` | P0 | domain + service/memory + service/event + infra/sqlite + infra/ai + cmd/bot | P11-001 完成 | 稳态空闲下 `ListPendingRecallChunkVectors`、`ActivateRecallChunks` 与 `plugin_schedules` 轮询均为 `0` 次；新消息写入与定时任务新增即时唤醒生效；全量 `go build/vet/test -race ./...` 全绿 | ⏳ |
 | P11-003 | QQBot 凭证后台预刷新、`/gateway` 缓存、连接池调优与台账收官 | ① `TokenSource` 新增随 `Gateway.Run` 生命周期绑定的 `ttl - 120s` 后台静默预刷新（保持 `ttl - 60s` 同步边界与既有虚拟时钟单测全绿）；② `Gateway` 缓存 `gwURL`（15m TTL，`opReconnect` 快速 `Resume` 直连，握手失败或 `!sessionHealthy` 立即失效）；③ `TokenSource`/`OpenAPIClient` 默认 HTTP `Transport` 长连接池保活调优；④ 同步 `CLAUDE.md` 与文档台账收官 | P1 | infra/qqbot + docs + CLAUDE.md | P11-002 完成 | 预刷新、`/gateway` 命中缓存与异常失效重拉单测全绿；全量 `go build/vet/test -race ./...` 与台账校验通过 | ⏳ |
 

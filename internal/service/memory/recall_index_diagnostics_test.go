@@ -56,6 +56,18 @@ func (*recallIndexStoreStub) ActivateRecallChunks(context.Context, string, int) 
 	return false, nil
 }
 
+func (*recallIndexStoreStub) ActiveRecallGeneration(context.Context) (int, error) {
+	return entity.RecallIndexLegacy, nil
+}
+
+func (*recallIndexStoreStub) LatestRecallVectorDimensions(context.Context, string) (int, error) {
+	return 0, nil
+}
+
+func (*recallIndexStoreStub) PruneLegacyRecallIndex(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (s *recallIndexStoreStub) SaveRecallVectors(_ context.Context, vectors []entity.RecallVector) error {
 	if s.saveErr != nil {
 		return s.saveErr

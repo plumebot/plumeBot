@@ -40,6 +40,9 @@ type RecallIndexStore interface {
 	ListPendingRecallChunkVectors(ctx context.Context, modelKey string, dimensions int, limit int) ([]entity.RecallDocument, error)
 	SaveRecallVectors(ctx context.Context, vectors []entity.RecallVector) error
 	ActivateRecallChunks(ctx context.Context, modelKey string, dimensions int) (bool, error)
+	ActiveRecallGeneration(ctx context.Context) (int, error)
+	LatestRecallVectorDimensions(ctx context.Context, modelKey string) (int, error)
+	PruneLegacyRecallIndex(ctx context.Context, keepModelKey string) (bool, error)
 }
 
 type recallCallObserverContextKey struct{}

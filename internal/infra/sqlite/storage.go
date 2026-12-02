@@ -49,6 +49,10 @@ func Open(dataDir string) (*Storage, error) {
 		return nil, fmt.Errorf("sqlite: 建表失败: %w", err)
 	}
 
+	if _, err := s.compactIfNeeded(context.Background()); err != nil {
+		logger.Warn("SQLite 启动空间回收失败，跳过紧缩", logger.Err(err))
+	}
+
 	logger.Info("SQLite 已打开", logger.S("path", dbPath), logger.S("journal_mode", "WAL"))
 	return s, nil
 }
