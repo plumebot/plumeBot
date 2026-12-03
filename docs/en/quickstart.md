@@ -62,7 +62,7 @@ go build -o bot.exe ./cmd/bot/
 
 The startup log prints each initialization step. Invite the bot to a group and **@ it to start chatting** — it also answers private messages.
 
-> A helper script `build.bat` cross-compiles for Windows and Linux (`go build -trimpath -ldflags "-s -w"`).
+> A helper script `build.bat` cross-compiles for Windows and Linux: it reads the root `VERSION` file, injects version metadata (`Version` / `Commit` / `BuildTime`) via `-ldflags`, and outputs versioned binaries under `builds/` (`bot_<version>.exe` / `bot-linux_<version>`) plus `builds/web`. Always update the `VERSION` file when bumping the version.
 
 ## Step 4: Admin console (optional)
 

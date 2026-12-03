@@ -203,7 +203,11 @@ go get github.com/example/new_dependency
 
 ## 发版
 
-暂未正式化。到目前为止的发布是手工构建（`build.bat` 产出 `bot.exe` / `bot-linux`）；为仓库打普通版本号 tag 即可（无需 `v` 前缀），并对照 [roadmap](docs/roadmap.md)。如需正式的发版机制，可开 issue 讨论。
+根目录 [`VERSION`](VERSION) 文件维护当前语义化版本号（带 `v` 前缀，如 `v0.1.2`）：
+
+- **本地构建**：运行 `build.bat` 会自动读取 `VERSION`，通过 `-ldflags` 注入 `Version` / `Commit` / `BuildTime`，并在 `builds/` 下输出带版本号的双平台可执行文件（`bot_<version>.exe`、`bot-linux_<version>`）及前端资源 `builds/web`；
+- **CI 自动发布**：向 `main` 分支提交历史上的节点推送 `v*` SemVer Tag 时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会自动完成测试门禁、4 平台交叉打包与 GitHub Release 发布；
+- **版本同步要求（重要）**：**每次更新版本号或打 `v*` Tag 发版前，必须先同步更新根目录 `VERSION` 文件并合入 `main` 分支**——CI 发布工作流会强校验 `VERSION` 内容与 Git Tag 完全一致，不一致将直接拒绝发布。
 
 ## License
 

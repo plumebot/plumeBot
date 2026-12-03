@@ -204,7 +204,11 @@ New config fields must be added in **two places** (obligation B-006): `pkg/confi
 
 ## Making a release
 
-Not yet formalized. Releases so far are built manually (`build.bat` produces `bot.exe` / `bot-linux`); tag the repo with a plain version (no `v` prefix required) and cross-check with [roadmap](docs/roadmap.md). Versioned release mechanics can be discussed in an issue if you need them.
+The root [`VERSION`](VERSION) file holds the current semantic version (with a leading `v`, e.g. `v0.1.2`):
+
+- **Local builds**: `build.bat` reads `VERSION`, injects `Version` / `Commit` / `BuildTime` via `-ldflags`, and writes versioned binaries under `builds/` (`bot_<version>.exe`, `bot-linux_<version>`) alongside `builds/web`;
+- **Automated CI releases**: pushing a `v*` SemVer tag pointing to a commit on `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to run tests, cross-compile 4-platform archives, and publish the GitHub Release;
+- **Version sync requirement (important)**: **whenever you bump the version or cut a `v*` release tag, you must update the root `VERSION` file and merge it into `main` first** — the CI workflow enforces that `VERSION` matches the Git tag and aborts the release on mismatch.
 
 ## License
 

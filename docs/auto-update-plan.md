@@ -57,12 +57,13 @@ PlumeBot 当前已是纯 Go、零 CGO（`CGO_ENABLED=0` + `modernc.org/sqlite`�
   - 在 Tag 推送事件中，`github.ref` 的值是 `refs/tags/vX.Y.Z` 而不是 `refs/heads/main`，若写 `if: github.ref == 'refs/heads/main'` 会导致所有 Tag 都被跳过。
 - **正确门控实现**：
   - `actions/checkout` 必须设置 `fetch-depth: 0`（获取完整提交历史）；
-  - 紧接执行分支祖先校验步骤：
+  - 紧接执行 SemVer 格式校验、`VERSION` 文件一致性校验与分支祖先校验步骤：
+    - 校验根目录 `VERSION` 文件存在且去除空白后与 `${TAG}` 完全一致，防止漏改 `VERSION` 直接打 Tag 发布；
     ```bash
     git fetch origin main:refs/remotes/origin/main
     git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main
     ```
-  - 只有当该 `v*` Tag 指向的 commit 确实位于 `origin/main` 分支历史中时，才继续执行测试、编译与 Release 发布；若误在其他开发分支打 Tag，流水线会在门控步骤立即失败中止，绝不构建或发布产物。
+  - 只有当该 `v*` Tag 符合 SemVer、与 `VERSION` 一致且指向的 commit 确实位于 `origin/main` 分支历史中时，才继续执行测试、编译与 Release 发布；任一门控不通过时流水线立即失败中止，绝不构建或发布产物。
 
 ### 3.2 测试门禁与编译参数
 

@@ -22,7 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify SemVer tag and main branch ancestry
+      - name: Verify SemVer tag, VERSION file, and main branch ancestry
         shell: bash
         run: |
           set -euo pipefail
@@ -32,12 +32,22 @@ jobs:
             exit 1
           fi
 
+          if [[ ! -f VERSION ]]; then
+            echo "::error::仓库根目录缺少 VERSION 文件。"
+            exit 1
+          fi
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${FILE_VERSION}" != "${TAG}" ]]; then
+            echo "::error::VERSION 文件版本 (${FILE_VERSION}) 与 Git Tag (${TAG}) 不一致，请先更新 VERSION 文件并提交至 main 分支后再打 Tag。"
+            exit 1
+          fi
+
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
             echo "::error::Tag ${TAG} (${GITHUB_SHA}) 不属于 origin/main 分支提交历史，已拒绝构建发布。"
             exit 1
           fi
-          echo "Verified tag ${TAG} is an ancestor of origin/main."
+          echo "Verified tag ${TAG} matches VERSION (${FILE_VERSION}) and is an ancestor of origin/main."
 
       - name: Setup Go
         uses: actions/setup-go@v5

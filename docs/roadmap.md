@@ -238,6 +238,7 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 | B-052 | 后置 | 旧私聊 bot 回复的会话归属未知 | P6-005 数据迁移边界 | 有外部可靠来源可补归属时 | 004 迁移不猜测旧私聊 `self:` 回复属于哪个用户，保留空 `session_key` 且不纳入召回；只有补到可信会话映射后才能安全回填，禁止按 bot `user_id` 扩大到所有私聊查询 |
 | B-053 | 后置 | embedding 同名模型权重替换不可自动识别 | P6-005 召回模型指纹边界 | 服务端静默替换模型版本时 | `model_key` 基于 `provider/base_url/model`，启动时会从 SQLite 预热该模型已有向量维数（`SeedDimensions`）并在运行时拒绝维数漂移；服务端在同名且同维数下替换权重无法从响应判断。无论更换同维数还是不同维数的 embedding 模型，均须使用新的配置 `model`（或 `base_url`）标识生成独立向量空间（仅原名重启不会覆盖混写旧空间）；只重建派生向量，不删除原始消息/摘要 |
 | B-057 | P6-005 | 真实 embedding 召回基线与阈值校准 | B-055/B-056 离线验收 | 使用者授权后，或使用本地模型和脱敏样例 | 离线测试已覆盖互斥、升级、Top 3 证据和无答案返回；尚无真实模型质量基线。对相同题集比较旧/新索引的证据命中、无答案误报和查询延迟，再按模型调整 `llm.recall_min_similarity`；不将模拟向量延迟视为线上结果。 |
+| B-058 | 持续 | 版本号与 VERSION 文件同步 | 构建与发版规范 | 更新版本号 / 打 Release Tag 时 | 根目录 `VERSION` 维护当前 `vX.Y.Z` 版本号：`build.bat` 读取该文件注入 `-ldflags`（`Version`/`Commit`/`BuildTime`）并命名构建产物（`builds/bot_<version>.exe`、`builds/bot-linux_<version>`），`.github/workflows/release.yml` 强校验 `VERSION` 与 Git Tag 一致；每次更新版本号或发版打 Tag 前必须同步更新 `VERSION` |
 
 ---
 

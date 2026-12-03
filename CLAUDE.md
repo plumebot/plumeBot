@@ -11,6 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Go 版本 | 1.26.4 (go.mod: `go 1.26.4`) |
 | 模块名 | `plumebot` |
 | 入口 | `cmd/bot/main.go` |
+| 版本文件 | `VERSION`（维护当前 `vX.Y.Z` 版本号；`build.bat` 读取注入 `-ldflags` 并命名产物，`release.yml` 强校验与 Git Tag 一致——**更新版本号时必须同步修改 `VERSION`**） |
 | 当前阶段 | 第一～十一阶段全部完结（第九阶段 `P9-001`～`P9-005`、第十阶段 `P10-001`～`P10-003`、第六阶段 `P6-003` 稳定性收官 `P6-003-1`～`P6-003-3`、第十一阶段 `P11-001`～`P11-003` 性能优化与存储瘦身均已完结，见 `docs/perf-optimization-plan.md`） |
 | 任务台账 | `docs/roadmap.md`（阶段任务表 + 「待办与遗留事项」B 台账，完成即删行） |
 
@@ -267,6 +268,8 @@ plumebot/
 │   ├── architecture.md             # 架构设计文档
 │   ├── roadmap.md                  # 任务台账（阶段表 + 遗留事项 B 台账）
 │   └── eino-notes.md               # eino v0.8.13 API 速查（P2-004 spike 产出，升级评估时对照）
+├── VERSION                         # 当前版本号（如 v0.1.2；build.bat 与 CI 发版门禁共用，更新版本号时必须同步修改）
+├── build.bat                       # 本地一键交叉构建脚本（读取 VERSION 注入 ldflags 并产出带版本号产物）
 ├── CLAUDE.md                       # 本文件
 ├── README.md
 ├── go.mod
@@ -446,6 +449,7 @@ domain 零依赖
 10. infra 包中 SQL DML 语句不得内嵌在方法体内，必须提取到 `queries.go` 作为包级 `const`；DDL 语句存放于 `migrations/*.sql` 通过 `//go:embed` 加载。
 11. 代码保持直接、易读，不引入不必要的抽象层。
 12. 配置空值兜底放在消费方（默认值集中下沉），pkg/config 不改写字段。
+13. 更新版本号或打 `v*` Release Tag 前，必须同步更新根目录 `VERSION` 文件（保持 `vX.Y.Z` 格式，CI 发布流水线强校验 `VERSION` 与 Git Tag 完全一致）。
 
 ## 8. AI 助手每次任务的执行流程
 

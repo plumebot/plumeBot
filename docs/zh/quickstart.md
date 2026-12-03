@@ -62,7 +62,7 @@ go build -o bot.exe ./cmd/bot/
 
 启动日志会打印各初始化步骤。把 bot 拉进群，**@ 它即可开始对话**；也可直接用 QQ 私聊它。
 
-> 提供了一键交叉编译脚本 `build.bat`（Windows / Linux 双平台，`go build -trimpath -ldflags "-s -w"`）。
+> 提供了一键交叉编译脚本 `build.bat`：自动读取根目录 `VERSION` 文件并通过 `-ldflags` 注入版本元数据（`Version` / `Commit` / `BuildTime`），在 `builds/` 下产出带版本号的双平台可执行文件（`bot_<version>.exe` / `bot-linux_<version>`）及前端静态目录 `builds/web`。更新版本号时请务必同步更新 `VERSION` 文件。
 
 ## 第 4 步：管理控制台（可选）
 
