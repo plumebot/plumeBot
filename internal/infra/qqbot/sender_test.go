@@ -51,7 +51,7 @@ func newTestOpenAPIClient(t *testing.T, handler http.Handler) (*OpenAPIClient, *
 	return api, idmap
 }
 
-func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
+func TestSenderPassiveGroupMsgIDSeqAndAtOmitted(t *testing.T) {
 	var mu sync.Mutex
 	var sent []sendMessageRequest
 
@@ -73,7 +73,7 @@ func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
 	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
 	u2Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U2")
 
-	sender := newEventSender(api, idmap, nil, convertedMessage{
+	sender := newEventSender(api, nil, convertedMessage{
 		Message: entity.Message{
 			MessageType: "group",
 			GroupID:     grpShort,
@@ -84,10 +84,10 @@ func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
 		AuthorOpenID: "OPEN_U1",
 	})
 
-	// 构建超过 30 个 @ 用户的载荷，并包含重复 u1Short 与非法 "all"。
+	// 群聊 msg_type=0 纯文本不拼接任何 <@openid>（含 At="sender" 与 SegmentKindAt）。
 	segs := []entity.Segment{
 		{Kind: entity.SegmentKindAt, Target: "all"},
-		{Kind: entity.SegmentKindAt, Target: u1Short}, // 与 Reply.At="sender" 重复，应去重
+		{Kind: entity.SegmentKindAt, Target: u1Short},
 		{Kind: entity.SegmentKindAt, Target: u2Short},
 		{Kind: entity.SegmentKindText, Text: " 集合啦"},
 	}
@@ -104,6 +104,21 @@ func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
 		Segments: segs,
 	}); err != nil {
 		t.Fatalf("first Send failed: %v", err)
+	}
+
+	// 指定其他成员的群聊消息级 At 也应忽略，不向正文拼接 <@openid>。
+	if err := sender.Send(context.Background(), entity.Reply{
+		At:       u2Short,
+		Segments: []entity.Segment{{Kind: entity.SegmentKindText, Text: "通知"}},
+	}); err != nil {
+		t.Fatalf("custom At Send failed: %v", err)
+	}
+
+	// 仅含 SegmentKindAt 的群聊回复无实质可发送内容，应报错拒绝发送。
+	if err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{{Kind: entity.SegmentKindAt, Target: u2Short}},
+	}); err == nil {
+		t.Fatal("expected error when group reply contains only SegmentKindAt")
 	}
 
 	// 并发再发两条，验证 msg_seq 原子递增绝不碰撞。
@@ -123,25 +138,25 @@ func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(sent) != 3 {
-		t.Fatalf("expected 3 sent requests, got %d", len(sent))
+	if len(sent) != 4 {
+		t.Fatalf("expected 4 sent requests, got %d", len(sent))
 	}
 	first := sent[0]
 	if first.MsgID != "IN_MSG_999" || first.MsgSeq != 1 {
 		t.Fatalf("unexpected msg_id/msg_seq on first reply: %+v", first)
 	}
-	if !strings.HasPrefix(first.Content, "<@OPEN_U1> <@OPEN_U2> 集合啦") {
-		t.Fatalf("unexpected restored at content: %q", first.Content)
+	if first.Content != " 集合啦" {
+		t.Fatalf("unexpected group reply content: %q", first.Content)
 	}
-	if strings.Count(first.Content, "<@OPEN_U1>") != 1 {
-		t.Fatalf("sender at should be deduplicated, content=%q", first.Content)
+	for _, forbidden := range []string{"<@", "OPEN_U1", "OPEN_U2", "EXTRA_OPEN_", "all"} {
+		if strings.Contains(first.Content, forbidden) {
+			t.Fatalf("group reply should not contain %q, content=%q", forbidden, first.Content)
+		}
 	}
-	if strings.Contains(first.Content, "all") {
-		t.Fatalf("all should be ignored, content=%q", first.Content)
-	}
-	// Reply.At="sender" 占 1 个，SegmentKindAt 上限 30 个 → 最多 31 个标签。
-	if cnt := strings.Count(first.Content, "<@"); cnt != 1+maxAtSegments {
-		t.Fatalf("expected %d total @ tags, got %d", 1+maxAtSegments, cnt)
+
+	second := sent[1]
+	if second.Content != "通知" || strings.Contains(second.Content, "<@") || strings.Contains(second.Content, "OPEN_U2") {
+		t.Fatalf("custom At group reply should omit <@openid>, got %q", second.Content)
 	}
 
 	seqs := map[int]bool{}
@@ -151,8 +166,8 @@ func TestSenderPassiveMsgIDSeqAtDedupAndCap(t *testing.T) {
 		}
 		seqs[r.MsgSeq] = true
 	}
-	if !seqs[1] || !seqs[2] || !seqs[3] {
-		t.Fatalf("expected atomic sequences {1,2,3}, got %+v", seqs)
+	if !seqs[1] || !seqs[2] || !seqs[3] || !seqs[4] {
+		t.Fatalf("expected atomic sequences {1,2,3,4}, got %+v", seqs)
 	}
 }
 
@@ -216,7 +231,7 @@ func TestSenderPrivateAtDegradeAndMediaUploadAndURLRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
+	sender := newEventSender(api, imgSrv.Client(), convertedMessage{
 		Message: entity.Message{
 			MessageType: "private",
 			UserID:      uShort,
@@ -226,16 +241,26 @@ func TestSenderPrivateAtDegradeAndMediaUploadAndURLRetry(t *testing.T) {
 	})
 
 	rawB64 := base64.StdEncoding.EncodeToString([]byte("b64-img-bytes"))
+	privateSegs := []entity.Segment{
+		{Kind: entity.SegmentKindText, Text: "看图："},
+		{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceURL, Value: imgSrv.URL + "/a.png"}},
+		{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourcePath, Value: localImg}},
+		{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceBase64, Value: "base64://" + rawB64}},
+		{Kind: entity.SegmentKindAt, Target: "80000000099"},
+		{Kind: entity.SegmentKindAt, Target: "80000000099"}, // 私聊去重
+		{Kind: entity.SegmentKindAt, Target: "not-a-uid"},   // 非法私聊 target 应忽略
+	}
+	for i := 0; i < 35; i++ {
+		privateSegs = append(privateSegs, entity.Segment{
+			Kind:   entity.SegmentKindAt,
+			Target: strconv.FormatInt(80000000100+int64(i), 10),
+		})
+	}
+	privateSegs = append(privateSegs, entity.Segment{Kind: entity.SegmentKindText, Text: " 访问 https://example.com/a.html <@C2C_OPEN_1>"})
+
 	err := sender.Send(context.Background(), entity.Reply{
-		At: "sender", // 私聊忽略消息级 At
-		Segments: []entity.Segment{
-			{Kind: entity.SegmentKindText, Text: "看图："},
-			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceURL, Value: imgSrv.URL + "/a.png"}},
-			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourcePath, Value: localImg}},
-			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceBase64, Value: "base64://" + rawB64}},
-			{Kind: entity.SegmentKindAt, Target: "80000000099"},
-			{Kind: entity.SegmentKindText, Text: " 访问 https://example.com/a.html <@C2C_OPEN_1>"},
-		},
+		At:       "sender", // 私聊忽略消息级 At
+		Segments: privateSegs,
 	})
 	if err != nil {
 		t.Fatalf("C2C Send failed: %v", err)
@@ -268,7 +293,9 @@ func TestSenderPrivateAtDegradeAndMediaUploadAndURLRetry(t *testing.T) {
 	if finalMsg.MsgSeq != 5 || finalMsg.MsgID != "IN_C2C_1" {
 		t.Fatalf("retry should increment msg_seq to 5, got %+v", finalMsg)
 	}
-	if !strings.Contains(finalMsg.Content, "@80000000099") ||
+	if strings.Count(finalMsg.Content, "@80000000099") != 1 ||
+		strings.Count(finalMsg.Content, "@80000000") != maxAtSegments ||
+		strings.Contains(finalMsg.Content, "not-a-uid") ||
 		!strings.Contains(finalMsg.Content, "https://example．com/a．html") ||
 		!strings.Contains(finalMsg.Content, "<@C2C_OPEN_1>") {
 		t.Fatalf("unexpected sanitized private content: %q", finalMsg.Content)
@@ -308,7 +335,7 @@ func TestSessionSenderProactiveAndGuardReject(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(got) != 1 || got[0].MsgID != "" || got[0].MsgSeq != 0 || got[0].Content != "<@USR_PROACTIVE> 早安" {
+	if len(got) != 1 || got[0].MsgID != "" || got[0].MsgSeq != 0 || got[0].Content != "早安" {
 		mu.Unlock()
 		t.Fatalf("unexpected proactive payload: %+v", got)
 	}
@@ -356,7 +383,7 @@ func TestSenderBareDomainSanitizeAndMentionPreserved(t *testing.T) {
 	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_BARE_1")
 	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
 
-	sender := newEventSender(api, idmap, nil, convertedMessage{
+	sender := newEventSender(api, nil, convertedMessage{
 		Message: entity.Message{
 			MessageType: "group",
 			GroupID:     grpShort,
@@ -389,7 +416,8 @@ func TestSenderBareDomainSanitizeAndMentionPreserved(t *testing.T) {
 	if !strings.Contains(retry.Content, "github．com/plumebot/sdk") ||
 		!strings.Contains(retry.Content, "WWW．Example．COM") ||
 		!strings.Contains(retry.Content, "3.14") ||
-		!strings.Contains(retry.Content, "<@OPEN_U1>") {
+		strings.Contains(retry.Content, "<@") ||
+		strings.Contains(retry.Content, "OPEN_U1") {
 		t.Fatalf("unexpected sanitized bare domain content: %q", retry.Content)
 	}
 	// 同时验证 <@openid.with.dot> 标签内含点号也不被误脱敏。
@@ -438,7 +466,7 @@ func TestSenderUppercaseImageURLAndNoFallbackOn403And429(t *testing.T) {
 
 	api, idmap := newTestOpenAPIClient(t, mux)
 	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "C2C_IMG_1")
-	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
+	sender := newEventSender(api, imgSrv.Client(), convertedMessage{
 		Message:      entity.Message{MessageType: "private", UserID: uShort},
 		RawMsgID:     "IN_IMG_1",
 		AuthorOpenID: "C2C_IMG_1",

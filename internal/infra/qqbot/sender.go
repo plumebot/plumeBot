@@ -39,7 +39,6 @@ type sendTarget struct {
 	targetOpenID string
 	groupShortID string
 	userShortID  string
-	senderOpenID string
 }
 
 type outboundItem struct {
@@ -74,14 +73,13 @@ type sendMessageRequest struct {
 
 type qqBotSender struct {
 	api        *OpenAPIClient
-	idmap      *IDMap
 	httpClient *http.Client
 	target     sendTarget
 	msgID      string
 	msgSeq     atomic.Int32
 }
 
-func newEventSender(api *OpenAPIClient, idmap *IDMap, httpClient *http.Client, conv convertedMessage) *qqBotSender {
+func newEventSender(api *OpenAPIClient, httpClient *http.Client, conv convertedMessage) *qqBotSender {
 	isGroup := conv.Message.MessageType == "group" && conv.GroupOpenID != ""
 	targetOpenID := conv.AuthorOpenID
 	if isGroup {
@@ -89,14 +87,12 @@ func newEventSender(api *OpenAPIClient, idmap *IDMap, httpClient *http.Client, c
 	}
 	return &qqBotSender{
 		api:        api,
-		idmap:      idmap,
 		httpClient: httpClient,
 		target: sendTarget{
 			isGroup:      isGroup,
 			targetOpenID: targetOpenID,
 			groupShortID: conv.Message.GroupID,
 			userShortID:  conv.Message.UserID,
-			senderOpenID: conv.AuthorOpenID,
 		},
 		msgID: conv.RawMsgID,
 	}
@@ -110,7 +106,7 @@ func (s *qqBotSender) Send(ctx context.Context, r entity.Reply) error {
 	if strings.TrimSpace(s.target.targetOpenID) == "" {
 		return errors.New("qqbot sender: 缺少目标会话 openid")
 	}
-	return sendQQBotReply(ctx, s.api, s.idmap, s.httpClient, s.target, r, s.msgID, &s.msgSeq)
+	return sendQQBotReply(ctx, s.api, s.httpClient, s.target, r, s.msgID, &s.msgSeq)
 }
 
 type qqSessionSender struct {
@@ -128,7 +124,7 @@ func (s *qqSessionSender) Send(ctx context.Context, r entity.Reply) error {
 	if err != nil {
 		return err
 	}
-	return sendQQBotReply(ctx, s.api, s.idmap, s.httpClient, target, r, "", nil)
+	return sendQQBotReply(ctx, s.api, s.httpClient, target, r, "", nil)
 }
 
 func resolveSessionTarget(ctx context.Context, idmap *IDMap, session entity.Session) (sendTarget, error) {
@@ -144,18 +140,11 @@ func resolveSessionTarget(ctx context.Context, idmap *IDMap, session entity.Sess
 				logger.S("user_id", userShort))
 			return sendTarget{}, fmt.Errorf("qqbot sender: 群 ID %q 无有效 QQBot 映射（可能来自其他平台），拒绝发送", groupShort)
 		}
-		var senderOpenID string
-		if userShort != "" {
-			if uk, uoid, uok := idmap.LookupOpenID(userShort); uok && uk == IDKindUser {
-				senderOpenID = uoid
-			}
-		}
 		return sendTarget{
 			isGroup:      true,
 			targetOpenID: groupOpenID,
 			groupShortID: groupShort,
 			userShortID:  userShort,
-			senderOpenID: senderOpenID,
 		}, nil
 	}
 
@@ -173,14 +162,12 @@ func resolveSessionTarget(ctx context.Context, idmap *IDMap, session entity.Sess
 		isGroup:      false,
 		targetOpenID: userOpenID,
 		userShortID:  userShort,
-		senderOpenID: userOpenID,
 	}, nil
 }
 
 func sendQQBotReply(
 	ctx context.Context,
 	api *OpenAPIClient,
-	idmap *IDMap,
 	httpClient *http.Client,
 	target sendTarget,
 	r entity.Reply,
@@ -191,7 +178,7 @@ func sendQQBotReply(
 		return errors.New("回复载荷缺少内容段（Segments 为空）")
 	}
 
-	items, err := buildOutboundItems(ctx, idmap, target, r)
+	items, err := buildOutboundItems(ctx, target, r, msgID != "")
 	if err != nil {
 		return err
 	}
@@ -226,38 +213,26 @@ func sendQQBotReply(
 	return nil
 }
 
-func buildOutboundItems(ctx context.Context, idmap *IDMap, target sendTarget, r entity.Reply) ([]outboundItem, error) {
+func buildOutboundItems(ctx context.Context, target sendTarget, r entity.Reply, isPassive bool) ([]outboundItem, error) {
 	l := logger.From(ctx)
 	var buf strings.Builder
 	var items []outboundItem
 
-	seenGroupAt := make(map[string]struct{})
 	seenPrivateAt := make(map[string]struct{})
 
+	// QQ 官方群聊纯文本（msg_type=0）不解析正文中的 <@openid> 标签，会原样展示给用户；
+	// 携带 msg_id 被动回复时平台已自动 @ 触发者，因此群聊下不再拼接任何 <@openid>。
 	if target.isGroup {
-		switch strings.TrimSpace(r.At) {
-		case "":
-		case "sender":
-			if target.senderOpenID != "" {
-				buf.WriteString("<@")
-				buf.WriteString(target.senderOpenID)
-				buf.WriteString("> ")
-				seenGroupAt[target.senderOpenID] = struct{}{}
-			}
-		default:
-			if idmap != nil {
-				if kind, openid, ok := idmap.LookupOpenID(r.At); ok && kind == IDKindUser && openid != "" {
-					buf.WriteString("<@")
-					buf.WriteString(openid)
-					buf.WriteString("> ")
-					seenGroupAt[openid] = struct{}{}
-				}
-			}
+		if atTarget := strings.TrimSpace(r.At); atTarget != "" && !(atTarget == "sender" && isPassive) {
+			l.Warn("QQBot 群聊纯文本不支持自定义 at，已忽略消息级 at",
+				logger.S("at", atTarget),
+				logger.B("passive", isPassive))
 		}
 	}
 
 	atSegCount := 0
 	droppedAt := 0
+	ignoredGroupAt := 0
 
 	for _, seg := range r.Segments {
 		switch seg.Kind {
@@ -281,49 +256,32 @@ func buildOutboundItems(ctx context.Context, idmap *IDMap, target sendTarget, r 
 				continue
 			}
 			if target.isGroup {
-				if idmap == nil {
-					l.Warn("QQBot 缺少 ID 映射表，忽略 at 段", logger.S("target", seg.Target))
-					continue
-				}
-				kind, openid, ok := idmap.LookupOpenID(rawTarget)
-				if !ok || kind != IDKindUser || openid == "" {
-					l.Warn("QQBot 未找到 at 目标用户映射，已忽略", logger.S("target", seg.Target))
-					continue
-				}
-				if _, dup := seenGroupAt[openid]; dup {
-					continue
-				}
-				if atSegCount >= maxAtSegments {
-					droppedAt++
-					continue
-				}
-				seenGroupAt[openid] = struct{}{}
-				atSegCount++
-				buf.WriteString("<@")
-				buf.WriteString(openid)
-				buf.WriteByte('>')
-			} else {
-				uid, err := strconv.ParseInt(rawTarget, 10, 64)
-				if err != nil || uid <= 0 {
-					l.Warn("QQBot 忽略非法私聊 at 目标", logger.S("target", seg.Target))
-					continue
-				}
-				normalized := strconv.FormatInt(uid, 10)
-				if _, dup := seenPrivateAt[normalized]; dup {
-					continue
-				}
-				if atSegCount >= maxAtSegments {
-					droppedAt++
-					continue
-				}
-				seenPrivateAt[normalized] = struct{}{}
-				atSegCount++
-				buf.WriteByte('@')
-				buf.WriteString(normalized)
+				ignoredGroupAt++
+				continue
 			}
+			uid, err := strconv.ParseInt(rawTarget, 10, 64)
+			if err != nil || uid <= 0 {
+				l.Warn("QQBot 忽略非法私聊 at 目标", logger.S("target", seg.Target))
+				continue
+			}
+			normalized := strconv.FormatInt(uid, 10)
+			if _, dup := seenPrivateAt[normalized]; dup {
+				continue
+			}
+			if atSegCount >= maxAtSegments {
+				droppedAt++
+				continue
+			}
+			seenPrivateAt[normalized] = struct{}{}
+			atSegCount++
+			buf.WriteByte('@')
+			buf.WriteString(normalized)
 		}
 	}
 
+	if ignoredGroupAt > 0 {
+		l.Warn("QQBot 群聊纯文本不支持 at 段，已忽略", logger.I("count", ignoredGroupAt))
+	}
 	if droppedAt > 0 {
 		l.Warn("QQBot 回复 at 段超出上限，已截断",
 			logger.I("limit", maxAtSegments),
