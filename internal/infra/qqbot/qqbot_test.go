@@ -235,7 +235,7 @@ func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
 		t.Fatal("timed out waiting for WS READY")
 	}
 
-	// 1. 下发群聊 @ 消息，验证全链路：800... 映射 + 昵称渲染 + 出站剥除前缀 + 还原 <@openid> + msg_id/msg_seq。
+	// 1. 下发群聊 @ 消息，验证全链路：800... 映射 + 昵称渲染 + 出站剥除前缀 + 不拼接 <@openid> + msg_id/msg_seq。
 	wsConnMu.Lock()
 	ws := serverWS
 	wsConnMu.Unlock()
@@ -263,7 +263,7 @@ func TestQQBotClientEndToEndMockLifecycle(t *testing.T) {
 		if out.MsgID != "IN_E2E_MSG_1" || out.MsgSeq != 1 {
 			t.Fatalf("unexpected passive reply header: %+v", out)
 		}
-		if out.Content != "<@USR_E2E_X> 你好小明" {
+		if out.Content != "你好小明" || strings.Contains(out.Content, "USR_E2E_X") {
 			t.Fatalf("unexpected outbound content: %q", out.Content)
 		}
 	case <-time.After(3 * time.Second):

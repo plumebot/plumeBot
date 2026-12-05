@@ -16,7 +16,7 @@ PlumeBot 当前通过 `internal/infra/onebot` 封装 ZeroBot v1.8.2，以 OneBot
 3. **内部 100% 零感知（数据库 / 业务编排 / Prompt / AI 工具不受影响）**：
    - 不在内部业务与存储中拼接 `qqbot:` 字符串前缀，也不拆分主业务数据库；
    - 通过 `infra/qqbot` 边界的 **11 位纯数字透明映射（`800` 号段）** 与昵称提取，使内部流转的群号、用户 ID、Prompt 说话人标识（`[80000000002(昵称)]: 内容`）与 AI Tool 入参格式保持完全统一；
-   - 腾讯官方协议所需的鉴权头、`msg_id`/`msg_seq` 被动回复参数、`<@openid>` 格式与两步富媒体上传**仅在 `infra/qqbot` 发送瞬间拼装**，`service/`、`infra/ai/tools/`、`plumebot-sdk` 与 `web/` 保持 **0 行业务代码改动**。
+   - 腾讯官方协议所需的鉴权头、`msg_id`/`msg_seq` 被动回复参数与两步富媒体上传**仅在 `infra/qqbot` 发送瞬间拼装**，`service/`、`infra/ai/tools/`、`plumebot-sdk` 与 `web/` 保持 **0 行业务代码改动**。
 4. **轻量自封装与可插拔易卸载**：
    - 不更换或全局重写 ZeroBot，将其“圈禁”在 `internal/infra/onebot` 内部；
    - 不引入 `tencent-connect/botgo` 等重型官方 SDK，复用标准库与 `go.mod` 既有的 `github.com/RomiChan/websocket` 轻量自封装 `internal/infra/qqbot/`；
@@ -38,7 +38,7 @@ PlumeBot 当前通过 `internal/infra/onebot` 封装 ZeroBot v1.8.2，以 OneBot
   - OpenAPI v2 轻量 REST 客户端（支持正式环境与沙箱环境切换）；
   - WebSocket Gateway 长连接状态机（`GET /gateway`、`op=10 Hello` 心跳、`op=2 Identify` 订阅 `1<<25`、`op=0 Dispatch` 异步非阻塞派发、`op=6 Resume` 断线重连、`op=7 Reconnect`、`op=9 Invalid Session` 退避重建、`ctx.Done()` Close 帧优雅退出）；
   - 入站单聊（`C2C_MESSAGE_CREATE`）与群聊（`GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE`）消息转换（提取群名片/昵称、`@` 解析、图片附件提取）及群/好友通知事件转换；
-  - 出站发送适配（仅在发送瞬间还原 `<@openid>`、绑定原事件 `msg_id` + 原子递增 `msg_seq` 被动回复、主动推送、两步法富媒体图片上传、`未备案外链拦截` 点号转义重试）；
+  - 出站发送适配（仅在发送瞬间绑定原事件 `msg_id` + 原子递增 `msg_seq` 被动回复、主动推送、群聊纯文本不拼接 `<@openid>`、两步法富媒体图片上传、`未备案外链拦截` 点号转义重试）；
   - 群管动作与群成员列表读取（支持开关与角色护栏、显式权限报错与 fail-closed 降级）。
 - **配置与运维工具**：`pkg/config` 扩展 `bot.platform` 与 `qqbot` 段（含环境变量覆盖、两阶段校验、更新后 AST 无损补全）；`cmd/bot/cli.go` 新增 `--bind-platform` 与 `--lookup-qqbot-id`。
 - **管理后端接口（`P9-005` 扩充收官）**：`008_platform_configs.sql`（`onebot` / `qqbot` 连接配置入库、首启无感 Seed 与环境变量叠加）+ `cmd/bot` 启动读取接线；`domain.Admin` / `service/admin` / `handler/web` 增加 `/api/v1/platforms/configs`（凭证脱敏读写与就绪态检测）与 `/api/v1/agent-platforms`（平台绑定与跨平台清理 `plugin_schedules`）；`domain.UpdateService` / `service/update` / `handler/web` 增加 `POST /api/v1/system/restart` 一键优雅重启端点。
@@ -287,7 +287,7 @@ sequenceDiagram
     Core->>Core: BuildMessages 渲染为 "[80000000002(小明)]: 今天吃什么"
     Core->>Core: AI 调 store_fact(user_id="80000000002", fact="喜欢猫") → 无任何前缀差异
     Core->>QB: Sender.Send(Reply{At:"sender", Segments:[Text("我也喜欢猫")]})
-    QB->>QB: 仅在发送瞬间查 idmap 还原 openid，拼装 <@7A3B...> + msg_id + msg_seq + Authorization 头
+    QB->>QB: 仅在发送瞬间绑定 msg_id + msg_seq + Authorization 头（平台被动回复自动 @ 触发者，不再拼接 <@7A3B...>）
     QB->>QQ: POST /v2/groups/9F3E.../messages
 ```
 
@@ -440,9 +440,10 @@ internal/infra/qqbot/
 1. **两种发送实例**：
    - **事件级被动回复（`qqBotSender`）**：每个入站消息闭包构造独立实例，持有入站 `group_openid`/`user_openid`、入站原始 `msg_id` 与原子递增计数器 `msgSeq atomic.Int32`（`1, 2, 3...`），**同时覆盖 Agent 回复、插件命令回复以及限流/敏感词固定文案回复**（均合规消耗被动回复额度，有效期 60 分钟，单消息最多 5 次、群管权限下 50 次）；
    - **会话级主动推送（`SessionContext` → `qqSessionSender`）**：用于 `PluginScheduler` 定时计划到期回调，无 `msg_id`，经 `idmap.LookupOpenID` 反查目标 `openid` 发送主动消息。**跨平台清理与防误发**：平台绑定切换时（`--bind-platform`、管理 API `PUT` 或升级首启切非 `onebot`）统一调用 `DeleteAllPluginSchedules` 清空未执行的残留计划，使 `onebot` 无需做任何数字号段猜测拦截（避免未来新号段/靓号被误拦）；同时 `qqbot` 侧 `LookupOpenID` 未命中仍拒绝发送并记 `Warn` 作纵深兜底。
-2. **`@` 段落还原**：
-   - 仅在群聊发送时生效；单聊忽略消息级 `At`、`SegmentKindAt` 降级为纯文本；
-   - 当 `Reply.At == "sender"` 时还原触发者 `member_openid`，具体 `user_id` 或 `SegmentKindAt` 经 `idmap.LookupOpenID` 查出对应 `member_openid`（同一群与 `Reply.At` 联合去重，单条上限 30 个），拼接官方协议格式 `<@member_openid> ` 至文本段落。
+2. **`@` 段落处理（防止群聊纯文本原样泄露 `<@openid>`）**：
+   - QQ 官方群聊纯文本接口（`msg_type=0`）不解析正文中的 `<@openid>` 标签，会将其原样展示给用户；携带 `msg_id` 被动回复时平台已自动 `@` 触发者；
+   - 因此群聊纯文本下不再向正文拼接 `<@openid>`：被动回复的 `Reply.At == "sender"` 静默交由平台侧处理，非被动或自定义 `Reply.At` 以及 `SegmentKindAt` 直接忽略并记录 `Warn` 日志（绝不泄露原始 `openid` 或内部 `800...` 短号）；
+   - 单聊继续忽略消息级 `Reply.At`，`SegmentKindAt` 降级为 `@<uid>` 纯文本（限制最多 30 个并去重）。
 3. **两步法富媒体图片发送**：
    - 遇 `SegmentKindImage` 时，先准备上传参数：
      - `ImageSourceURL`：传 `url`（若外链不可用可预留回退拉取）；

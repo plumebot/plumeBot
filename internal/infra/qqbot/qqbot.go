@@ -256,7 +256,7 @@ func (c *Client) handleDispatch(ctx context.Context, ev DispatchEvent) {
 				logger.I64("seq", ev.Seq))
 			return
 		}
-		sender := newEventSender(c.api, c.idmap, c.httpClient, conv)
+		sender := newEventSender(c.api, c.httpClient, conv)
 		sendCtx := domain.WithSender(ctx, sender)
 		sendCtx = domain.WithGroupManager(sendCtx, newEventGroupManager(c.api, c.idmap, c.store, conv))
 		if conv.Message.MessageType == "group" && conv.GroupOpenID != "" {
