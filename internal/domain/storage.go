@@ -38,8 +38,16 @@ type Storage interface {
 
 	UpsertGroupConfig(ctx context.Context, cfg entity.GroupConfig) error
 	GetGroupConfig(ctx context.Context, groupID string) (*entity.GroupConfig, error)
-	ListGroupConfigs(ctx context.Context) ([]entity.GroupConfig, error)
 	DeleteGroupConfig(ctx context.Context, groupID string) error
+
+	UpsertChatGroupMeta(ctx context.Context, groupID, name string, lastActiveAt int64) error
+	UpdateChatGroupRemark(ctx context.Context, groupID, remark string) (*entity.ChatGroupMeta, error)
+	UpsertChatMemberMeta(ctx context.Context, groupID, userID, displayName string, lastActiveAt int64) error
+	UpdateChatMemberRemark(ctx context.Context, groupID, userID, remark string) (*entity.ChatMemberMeta, error)
+	ListGroupSummaries(ctx context.Context) (*entity.GroupSummaryList, error)
+	ListFactMembers(ctx context.Context, groupID string) ([]entity.FactMemberSummary, error)
+	ListChatGroupMetas(ctx context.Context) (map[string]entity.ChatGroupMeta, error)
+	ListChatMemberMetas(ctx context.Context, groupID string) (map[string]entity.ChatMemberMeta, error)
 
 	ListPersonas(ctx context.Context) ([]entity.Persona, error)
 	UpsertPersona(ctx context.Context, persona entity.Persona) error

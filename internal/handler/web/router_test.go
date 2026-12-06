@@ -321,7 +321,7 @@ func TestChangePasswordHTTP(t *testing.T) {
 func TestResourceAuthRequired(t *testing.T) {
 	r, _ := newTestRouter(t)
 	for _, path := range []string{
-		"/api/v1/groups/configs", "/api/v1/personas", "/api/v1/groups/g1/profile",
+		"/api/v1/groups/summary", "/api/v1/member-facts/members", "/api/v1/personas", "/api/v1/groups/g1/profile",
 		"/api/v1/groups/g1/jargons", "/api/v1/member-facts", "/api/v1/sessions/g1/state",
 		"/api/v1/sessions", "/api/v1/sessions/g1/window",
 		"/api/v1/platforms/configs", "/api/v1/agent-platforms",
@@ -367,13 +367,20 @@ func TestGroupConfigEndpoints(t *testing.T) {
 		}
 	}
 
-	// 列表 + 单群读取。
-	status, env = doJSON(t, r, http.MethodGet, "/api/v1/groups/configs", token, nil)
+	// 旧列表端点已移除（404），改为统一走 /groups/summary + 单群读取。
+	req404 := httptest.NewRequest(http.MethodGet, "/api/v1/groups/configs", nil)
+	req404.Header.Set("Authorization", "Bearer "+token)
+	w404 := httptest.NewRecorder()
+	r.ServeHTTP(w404, req404)
+	if w404.Code != http.StatusNotFound {
+		t.Fatalf("已移除的 /groups/configs 应返回 404, 实际 %d", w404.Code)
+	}
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/groups/summary?scope=configured", token, nil)
 	if status != http.StatusOK {
-		t.Fatalf("列表应 200, 实际 %d", status)
+		t.Fatalf("群摘要列表应 200, 实际 %d", status)
 	}
 	if items := env["data"].(map[string]any)["items"].([]any); len(items) != 1 {
-		t.Fatalf("列表应含 1 项, 实际 %v", items)
+		t.Fatalf("群摘要应含 1 项, 实际 %v", items)
 	}
 	status, env = doJSON(t, r, http.MethodGet, "/api/v1/groups/g1/config", token, nil)
 	if d, _ := env["data"].(map[string]any); status != http.StatusOK || d["configured"] != true {
@@ -1002,5 +1009,119 @@ func TestHandleErrorConflictMessage(t *testing.T) {
 				t.Fatalf("响应不符: wantMsg=%q got=%v", tc.wantMsg, env)
 			}
 		})
+	}
+}
+
+func TestDirectoryEndpoints(t *testing.T) {
+	win := memory.NewWindow()
+	ctx := context.Background()
+	now := time.Now().Unix()
+	if _, err := win.AppendMessage(ctx, entity.Message{
+		MessageID: "m-dir-1", GroupID: "g1", UserID: "u1", SenderName: "热心群友",
+		MessageType: "group", Timestamp: now,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "早上好"}},
+	}); err != nil {
+		t.Fatalf("预置窗口消息失败: %v", err)
+	}
+
+	r, _ := newTestRouterWithWindow(t, win)
+	token := registerAndLogin(t, r)
+
+	// 写入群画像、黑话、成员事实（包括私聊事实）。
+	if status, _ := doJSON(t, r, http.MethodPut, "/api/v1/groups/g1/profile", token, map[string]any{
+		"culture": "深夜代码吐槽群", "topics": []string{"Go", "SQLite", "Vue", "多余话题"},
+		"active_hours": "22:00", "rules": []string{}, "atmosphere": []string{"轻松"},
+	}); status != http.StatusOK {
+		t.Fatalf("PUT 画像失败: %d", status)
+	}
+	if status, _ := doJSON(t, r, http.MethodPost, "/api/v1/groups/g1/jargons", token, map[string]any{"jargon": "炼丹"}); status != http.StatusOK {
+		t.Fatalf("POST 黑话失败: %d", status)
+	}
+	if status, _ := doJSON(t, r, http.MethodPost, "/api/v1/member-facts", token, map[string]any{
+		"group_id": "g1", "user_id": "u1", "fact": "擅长后端架构",
+	}); status != http.StatusOK {
+		t.Fatalf("POST 群成员事实失败: %d", status)
+	}
+	if status, _ := doJSON(t, r, http.MethodPost, "/api/v1/member-facts", token, map[string]any{
+		"group_id": "", "user_id": "u9", "fact": "私聊偏好极简回复",
+	}); status != http.StatusOK {
+		t.Fatalf("POST 私聊成员事实失败: %d", status)
+	}
+
+	// 设置群备注与成员备注。
+	status, env := doJSON(t, r, http.MethodPut, "/api/v1/groups/g1/remark", token, map[string]any{"remark": "主开发群"})
+	if status != http.StatusOK {
+		t.Fatalf("PUT 群备注失败: %d %v", status, env)
+	}
+	if d := env["data"].(map[string]any); d["remark"] != "主开发群" {
+		t.Fatalf("群备注返回不符: %v", d)
+	}
+	status, env = doJSON(t, r, http.MethodPut, "/api/v1/members/remark", token, map[string]any{
+		"group_id": "g1", "user_id": "u1", "remark": "阿羽哥",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PUT 成员备注失败: %d %v", status, env)
+	}
+	if d := env["data"].(map[string]any); d["remark"] != "阿羽哥" {
+		t.Fatalf("成员备注返回不符: %v", d)
+	}
+
+	// 备注超长 → 400。
+	if status, _ := doJSON(t, r, http.MethodPut, "/api/v1/groups/g1/remark", token, map[string]any{
+		"remark": strings.Repeat("长", 65),
+	}); status != http.StatusBadRequest {
+		t.Fatalf("超长备注应返回 400, 实际 %d", status)
+	}
+
+	// 查询群摘要。
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/groups/summary?q=%E4%B8%BB%E5%BC%80%E5%8F%91", token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /groups/summary 失败: %d %v", status, env)
+	}
+	data := env["data"].(map[string]any)
+	if data["total"] != float64(1) || data["private_fact_member_count"] != float64(1) || data["private_fact_count"] != float64(1) {
+		t.Fatalf("群摘要统计不符: %v", data)
+	}
+	g1 := data["items"].([]any)[0].(map[string]any)
+	if g1["group_id"] != "g1" || g1["remark"] != "主开发群" || g1["has_profile"] != true ||
+		g1["jargon_total"] != float64(1) || g1["fact_member_count"] != float64(1) || g1["fact_count"] != float64(1) {
+		t.Fatalf("g1 摘要字段不符: %v", g1)
+	}
+	if topics := g1["topics_preview"].([]any); len(topics) != 3 {
+		t.Fatalf("topics_preview 应截断为 3 项, 实际 %v", topics)
+	}
+
+	// 查询群成员摘要（内存窗口补全 display_name）。
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/member-facts/members?group_id=g1", token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /member-facts/members 失败: %d %v", status, env)
+	}
+	members := env["data"].(map[string]any)["items"].([]any)
+	if len(members) != 1 {
+		t.Fatalf("g1 成员应有 1 人, 实际 %v", members)
+	}
+	m0 := members[0].(map[string]any)
+	if m0["user_id"] != "u1" || m0["display_name"] != "热心群友" || m0["remark"] != "阿羽哥" || m0["fact_preview"] != "擅长后端架构" {
+		t.Fatalf("群成员摘要字段不符: %v", m0)
+	}
+
+	// 查询私聊成员摘要。
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/member-facts/members?group_id=", token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET 私聊成员摘要失败: %d %v", status, env)
+	}
+	privMembers := env["data"].(map[string]any)["items"].([]any)
+	if len(privMembers) != 1 || privMembers[0].(map[string]any)["user_id"] != "u9" {
+		t.Fatalf("私聊成员摘要不符: %v", privMembers)
+	}
+
+	// 活跃会话列表应透出群备注。
+	status, env = doJSON(t, r, http.MethodGet, "/api/v1/sessions", token, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /sessions 失败: %d %v", status, env)
+	}
+	sess := env["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	if sess["key"] != "g1" || sess["remark"] != "主开发群" {
+		t.Fatalf("/sessions 应携带 remark, 实际 %v", sess)
 	}
 }

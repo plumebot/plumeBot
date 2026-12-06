@@ -46,6 +46,12 @@ type builderStorage struct {
 }
 
 func (f *builderStorage) SaveMessage(_ context.Context, _ string, _ entity.Message) error { return nil }
+func (f *builderStorage) UpsertChatGroupMeta(_ context.Context, _, _ string, _ int64) error {
+	return nil
+}
+func (f *builderStorage) UpsertChatMemberMeta(_ context.Context, _, _, _ string, _ int64) error {
+	return nil
+}
 
 func (f *builderStorage) GetGroupProfile(_ context.Context, groupID string) (*entity.GroupProfile, error) {
 	if p, ok := f.groupProf[groupID]; ok {

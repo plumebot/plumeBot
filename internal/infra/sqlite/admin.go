@@ -12,26 +12,6 @@ import (
 	"plumebot/internal/domain/entity"
 )
 
-func (s *Storage) ListGroupConfigs(ctx context.Context) ([]entity.GroupConfig, error) {
-	rows, err := s.db.QueryContext(ctx, sqlListGroupConfigs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []entity.GroupConfig
-	for rows.Next() {
-		var c entity.GroupConfig
-		if err := rows.Scan(&c.GroupID, &c.Mode, &c.EnergyMax, &c.EnergyCost, &c.EnergyRecover,
-			&c.EnergyThreshold, &c.CooldownSeconds, &c.ConsecutiveLimit, &c.RestSeconds,
-			&c.QuietHoursStart, &c.QuietHoursEnd, &c.ShortMessageChars, &c.GroupMgmtEnabled); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
 func (s *Storage) DeleteGroupConfig(ctx context.Context, groupID string) error {
 	res, err := s.db.ExecContext(ctx, sqlDeleteGroupConfig, groupID)
 	if err != nil {

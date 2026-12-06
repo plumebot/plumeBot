@@ -22,7 +22,7 @@ import (
 )
 
 // TestConcurrentReadWriteNoBusy 并发读写不应出现 SQLITE_BUSY：
-// 混合模拟消息管线写（SaveMessage）与管理面读写（GetGroupConfig/UpsertGroupConfig/ListGroupConfigs）。
+// 混合模拟消息管线写（SaveMessage/UpsertChatGroupMeta/UpsertChatMemberMeta）与管理面读写（GetGroupConfig/UpsertGroupConfig/ListGroupSummaries）。
 func TestConcurrentReadWriteNoBusy(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "data"))
 	if err != nil {
@@ -68,12 +68,14 @@ func TestConcurrentReadWriteNoBusy(t *testing.T) {
 					Timestamp:   int64(j),
 					MessageType: "group",
 				}))
+				record(st.UpsertChatGroupMeta(ctx, fmt.Sprintf("g%d", n%3), "群名", int64(j)))
+				record(st.UpsertChatMemberMeta(ctx, fmt.Sprintf("g%d", n%3), "u1", "成员", int64(j)))
 				record(st.UpsertGroupConfig(ctx, entity.GroupConfig{GroupID: "g1", Mode: "auto"}))
 
 				if _, err := st.GetGroupConfig(ctx, "g1"); err != nil && !errors.Is(err, entity.ErrNotFound) {
 					record(err)
 				}
-				if _, err := st.ListGroupConfigs(ctx); err != nil {
+				if _, err := st.ListGroupSummaries(ctx); err != nil {
 					record(err)
 				}
 			}

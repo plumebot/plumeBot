@@ -15,6 +15,7 @@ const (
 	maxJargonPerGroup  = 500
 	maxFactLen         = 500
 	maxProfileItems    = 50
+	maxRemarkLen       = 64
 )
 
 const (
@@ -32,6 +33,13 @@ func validateAuthInput(username, password string) error {
 func validatePassword(password string) error {
 	if utf8.RuneCountInString(password) < minPasswordLen {
 		return entity.ValidationErrorf("密码至少 %d 位", minPasswordLen)
+	}
+	return nil
+}
+
+func validateRemark(remark string) error {
+	if utf8.RuneCountInString(strings.TrimSpace(remark)) > maxRemarkLen {
+		return entity.ValidationErrorf("备注名超过上限 %d 字符", maxRemarkLen)
 	}
 	return nil
 }

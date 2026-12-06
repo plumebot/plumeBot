@@ -74,6 +74,7 @@ type MemoryService struct {
 	memory                domain.Memory
 	store                 domain.Storage
 	profiles              *ProfileCache
+	directory             *directoryTracker
 	compressor            *Compressor
 	runtimeMu             sync.RWMutex
 	describer             domain.MediaDescriber
@@ -165,6 +166,7 @@ func NewMemoryServiceWithOptions(memory domain.Memory, store domain.Storage, sum
 		memory:                memory,
 		store:                 store,
 		profiles:              NewProfileCache(store, profOpts...),
+		directory:             newDirectoryTracker(cfg.nowFn),
 		describer:             describer,
 		prompt:                builder.Prompt,
 		agentName:             builder.AgentName,
@@ -197,6 +199,7 @@ func (s *MemoryService) persist(ctx context.Context, sessionID string, msg entit
 	}
 	s.notifyRecallSourceChanged()
 	s.profiles.TouchMessage(ctx, msg)
+	s.directory.TouchMessage(ctx, s.store, msg)
 	return full, nil
 }
 
@@ -263,6 +266,7 @@ func (s *MemoryService) PurgeExpired(ctx context.Context) {
 		p.PurgeExpired()
 	}
 	s.profiles.PurgeExpired()
+	s.directory.PurgeExpired()
 	s.compressor.summaries.PurgeExpired(ctx)
 }
 

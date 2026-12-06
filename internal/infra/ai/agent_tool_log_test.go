@@ -152,6 +152,12 @@ func (recallLogIntegrationStore) ListMemberFacts(context.Context, string, string
 func (recallLogIntegrationStore) ListSummaries(context.Context, string, int) ([]entity.Summary, error) {
 	return nil, nil
 }
+func (recallLogIntegrationStore) UpsertChatGroupMeta(context.Context, string, string, int64) error {
+	return nil
+}
+func (recallLogIntegrationStore) UpsertChatMemberMeta(context.Context, string, string, string, int64) error {
+	return nil
+}
 
 type recallLogIntegrationControl struct{}
 

@@ -21,25 +21,11 @@ func newGroupConfigHandler(svc domain.Admin) *GroupConfigHandler {
 	return &GroupConfigHandler{svc: svc}
 }
 
-// RegisterRoutes 注册群配置管理路由。
+// RegisterRoutes 注册单群配置管理路由。
 func (h *GroupConfigHandler) RegisterRoutes(g *gin.RouterGroup) {
-	g.GET("/groups/configs", h.list)
 	g.GET("/groups/:group_id/config", h.get)
 	g.PUT("/groups/:group_id/config", h.upsert)
 	g.DELETE("/groups/:group_id/config", h.delete)
-}
-
-func (h *GroupConfigHandler) list(c *gin.Context) {
-	items, err := h.svc.ListGroupConfigs(c.Request.Context())
-	if err != nil {
-		handleError(c, err)
-		return
-	}
-	out := make([]response.GroupConfig, 0, len(items))
-	for _, it := range items {
-		out = append(out, toGroupConfigDTO(it, true))
-	}
-	ok(c, response.Items[response.GroupConfig]{Items: out})
 }
 
 func toGroupConfigDTO(cfg entity.GroupConfig, configured bool) response.GroupConfig {

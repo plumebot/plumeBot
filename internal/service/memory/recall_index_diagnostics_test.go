@@ -435,6 +435,12 @@ func (*notifyTestStorage) ListMemberFacts(context.Context, string, string) ([]st
 func (*notifyTestStorage) ListConfirmedJargon(context.Context, string) ([]string, error) {
 	return nil, nil
 }
+func (*notifyTestStorage) UpsertChatGroupMeta(context.Context, string, string, int64) error {
+	return nil
+}
+func (*notifyTestStorage) UpsertChatMemberMeta(context.Context, string, string, string, int64) error {
+	return nil
+}
 
 func TestMemoryServiceNotifiesRecallOnPersistDescribeAndSummaryArchive(t *testing.T) {
 	var notifies atomic.Int32

@@ -10,10 +10,12 @@ type AuthResult struct {
 
 // SessionOverview 表示活跃会话的概览信息。
 type SessionOverview struct {
-	Key        string // 群号或 "private:"+用户ID
-	Count      int
-	LastTS     int64 // Unix 秒，空窗口为 0
-	LastRender string
+	Key         string // 群号或 "private:"+用户ID
+	DisplayName string
+	Remark      string
+	Count       int
+	LastTS      int64 // Unix 秒，空窗口为 0
+	LastRender  string
 }
 
 // SessionMessage 表示会话窗口内单条消息的展示视图。
