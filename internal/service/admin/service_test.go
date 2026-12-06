@@ -77,13 +77,13 @@ func TestUpsertGetDeleteListGroupConfig(t *testing.T) {
 		t.Fatalf("删除不存在应 ErrNotFound, 实际: %v", err)
 	}
 
-	// 列表只含已配置群。
+	// 群配置摘要包含已配置群。
 	if _, err := svc.UpsertGroupConfig(ctx, "admin", entity.GroupConfig{GroupID: "g2", Mode: "mention"}); err != nil {
 		t.Fatalf("UpsertGroupConfig 失败: %v", err)
 	}
-	items, err := svc.ListGroupConfigs(ctx)
-	if err != nil || len(items) != 1 || items[0].GroupID != "g2" || items[0].Mode != "mention" {
-		t.Fatalf("列表应含已配置群: %v %+v", err, items)
+	res, err := svc.ListGroupSummaries(ctx, "", "configured")
+	if err != nil || len(res.Items) != 1 || res.Items[0].GroupID != "g2" || res.Items[0].Mode != "mention" {
+		t.Fatalf("摘要应含已配置群: %v %+v", err, res)
 	}
 }
 

@@ -68,10 +68,6 @@ const (
 	 group_mgmt_enabled
 	 FROM group_config WHERE group_id = ?`
 
-	sqlListGroupConfigs = `SELECT group_id, mode, energy_max, energy_cost, energy_recover,
-	 energy_threshold, cooldown_seconds, consecutive_limit, rest_seconds, quiet_hours_start, quiet_hours_end, short_message_chars,
-	 group_mgmt_enabled FROM group_config ORDER BY group_id`
-
 	sqlDeleteGroupConfig = `DELETE FROM group_config WHERE group_id = ?`
 
 	sqlListPersonas = `SELECT id, agent, name, system_prompt FROM persona ORDER BY id`
@@ -474,4 +470,122 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlActivateAgentByName = `UPDATE agents SET is_active = 1, updated_at = ? WHERE name = ?`
 
 	sqlDeleteAgent = `DELETE FROM agents WHERE name = ?`
+
+	sqlUpsertChatGroupMeta = `INSERT INTO chat_groups (group_id, name, last_active_at, updated_at)
+	 VALUES (?1, ?2, ?3, ?4)
+	 ON CONFLICT(group_id) DO UPDATE SET
+	 name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE chat_groups.name END,
+	 last_active_at = CASE WHEN excluded.last_active_at > chat_groups.last_active_at THEN excluded.last_active_at ELSE chat_groups.last_active_at END,
+	 updated_at = excluded.updated_at`
+
+	sqlUpdateChatGroupRemark = `INSERT INTO chat_groups (group_id, remark, updated_at)
+	 VALUES (?1, ?2, ?3)
+	 ON CONFLICT(group_id) DO UPDATE SET
+	 remark = excluded.remark,
+	 updated_at = excluded.updated_at`
+
+	sqlGetChatGroupMeta = `SELECT group_id, name, remark, last_active_at, updated_at FROM chat_groups WHERE group_id = ?1`
+
+	sqlListChatGroupMetas = `SELECT group_id, name, remark, last_active_at, updated_at FROM chat_groups`
+
+	sqlUpsertChatMemberMeta = `INSERT INTO chat_members (group_id, user_id, display_name, last_active_at, updated_at)
+	 VALUES (?1, ?2, ?3, ?4, ?5)
+	 ON CONFLICT(group_id, user_id) DO UPDATE SET
+	 display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE chat_members.display_name END,
+	 last_active_at = CASE WHEN excluded.last_active_at > chat_members.last_active_at THEN excluded.last_active_at ELSE chat_members.last_active_at END,
+	 updated_at = excluded.updated_at`
+
+	sqlUpdateChatMemberRemark = `INSERT INTO chat_members (group_id, user_id, remark, updated_at)
+	 VALUES (?1, ?2, ?3, ?4)
+	 ON CONFLICT(group_id, user_id) DO UPDATE SET
+	 remark = excluded.remark,
+	 updated_at = excluded.updated_at`
+
+	sqlGetChatMemberMeta = `SELECT group_id, user_id, display_name, remark, last_active_at, updated_at FROM chat_members WHERE group_id = ?1 AND user_id = ?2`
+
+	sqlListChatMemberMetas = `SELECT group_id, user_id, display_name, remark, last_active_at, updated_at FROM chat_members WHERE group_id = ?1`
+
+	sqlListGroupSummaries = `WITH all_groups(group_id) AS (
+	 SELECT group_id FROM chat_groups WHERE trim(group_id) <> ''
+	 UNION
+	 SELECT group_id FROM group_config WHERE trim(group_id) <> ''
+	 UNION
+	 SELECT group_id FROM group_profile WHERE trim(group_id) <> ''
+	 UNION
+	 SELECT DISTINCT group_id FROM group_jargon WHERE trim(group_id) <> ''
+	 UNION
+	 SELECT DISTINCT group_id FROM member_facts WHERE trim(group_id) <> ''
+	 UNION
+	 SELECT group_id FROM bot_state WHERE trim(group_id) <> '' AND group_id NOT LIKE 'private:%'
+	),
+	jargon_agg AS (
+	 SELECT group_id,
+	        COUNT(*) AS total,
+	        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending
+	 FROM group_jargon
+	 GROUP BY group_id
+	),
+	fact_agg AS (
+	 SELECT group_id,
+	        COUNT(DISTINCT user_id) AS member_count,
+	        COUNT(*) AS fact_count
+	 FROM member_facts
+	 WHERE group_id <> ''
+	 GROUP BY group_id
+	)
+	SELECT g.group_id,
+	       COALESCE(cg.name, ''),
+	       COALESCE(cg.remark, ''),
+	       CASE WHEN gc.group_id IS NOT NULL THEN 1 ELSE 0 END AS configured,
+	       COALESCE(gc.mode, ''),
+	       COALESCE(gc.energy_max, 0),
+	       COALESCE(gc.group_mgmt_enabled, 1),
+	       CASE WHEN gp.group_id IS NOT NULL THEN 1 ELSE 0 END AS has_profile,
+	       COALESCE(gp.culture, ''),
+	       COALESCE(gp.topics, '[]'),
+	       COALESCE(ja.total, 0),
+	       COALESCE(ja.pending, 0),
+	       COALESCE(fa.member_count, 0),
+	       COALESCE(fa.fact_count, 0),
+	       CASE WHEN bs.group_id IS NOT NULL THEN 1 ELSE 0 END AS has_bot_state,
+	       COALESCE(cg.last_active_at, 0) AS last_active_at
+	FROM all_groups g
+	LEFT JOIN chat_groups cg ON cg.group_id = g.group_id
+	LEFT JOIN group_config gc ON gc.group_id = g.group_id
+	LEFT JOIN group_profile gp ON gp.group_id = g.group_id
+	LEFT JOIN jargon_agg ja ON ja.group_id = g.group_id
+	LEFT JOIN fact_agg fa ON fa.group_id = g.group_id
+	LEFT JOIN bot_state bs ON bs.group_id = g.group_id
+	ORDER BY last_active_at DESC, g.group_id ASC`
+
+	sqlPrivateFactSummary = `SELECT COUNT(DISTINCT user_id), COUNT(*) FROM member_facts WHERE group_id = ''`
+
+	sqlListPrivateStateSessions = `SELECT bs.group_id,
+	 substr(bs.group_id, 9) AS user_id,
+	 COALESCE(cm.display_name, ''),
+	 COALESCE(cm.remark, ''),
+	 COALESCE(cm.last_active_at, 0) AS last_active_at
+	FROM bot_state bs
+	LEFT JOIN chat_members cm ON cm.group_id = '' AND cm.user_id = substr(bs.group_id, 9)
+	WHERE bs.group_id LIKE 'private:%' AND length(trim(substr(bs.group_id, 9))) > 0
+	ORDER BY last_active_at DESC, bs.group_id ASC`
+
+	sqlListFactMembers = `WITH fact_agg AS (
+	 SELECT user_id,
+	        COUNT(*) AS fact_count,
+	        MIN(id) AS first_id
+	 FROM member_facts
+	 WHERE group_id = ?1
+	 GROUP BY user_id
+	)
+	SELECT fa.user_id,
+	       COALESCE(cm.display_name, ''),
+	       COALESCE(cm.remark, ''),
+	       fa.fact_count,
+	       COALESCE(mf.fact, ''),
+	       COALESCE(cm.last_active_at, 0) AS last_active_at
+	FROM fact_agg fa
+	LEFT JOIN member_facts mf ON mf.id = fa.first_id
+	LEFT JOIN chat_members cm ON cm.group_id = ?1 AND cm.user_id = fa.user_id
+	ORDER BY last_active_at DESC, fa.fact_count DESC, fa.user_id ASC`
 )

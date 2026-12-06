@@ -39,8 +39,8 @@ func TestMigrateAdminUser(t *testing.T) {
 	}
 }
 
-// TestListDeleteGroupConfig 覆盖管理面 group_config 列表与删除（删除恢复全局兜底）。
-func TestListDeleteGroupConfig(t *testing.T) {
+// TestDeleteGroupConfig 覆盖管理面 group_config 查询与删除（删除恢复全局兜底）。
+func TestDeleteGroupConfig(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
@@ -48,28 +48,12 @@ func TestListDeleteGroupConfig(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 
-	// 空列表。
-	got, err := s.ListGroupConfigs(ctx)
-	if err != nil {
-		t.Fatalf("ListGroupConfigs 失败: %v", err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("空库应返回空列表, 实际: %+v", got)
-	}
-
-	// upsert 两群 → 按 group_id 排序返回。
-	if err := s.UpsertGroupConfig(ctx, entity.GroupConfig{GroupID: "g2", Mode: "auto"}); err != nil {
-		t.Fatalf("UpsertGroupConfig 失败: %v", err)
-	}
 	if err := s.UpsertGroupConfig(ctx, entity.GroupConfig{GroupID: "g1", Mode: "mention", EnergyMax: 100}); err != nil {
 		t.Fatalf("UpsertGroupConfig 失败: %v", err)
 	}
-	got, err = s.ListGroupConfigs(ctx)
-	if err != nil {
-		t.Fatalf("ListGroupConfigs 失败: %v", err)
-	}
-	if len(got) != 2 || got[0].GroupID != "g1" || got[0].Mode != "mention" || got[0].EnergyMax != 100 || got[1].GroupID != "g2" {
-		t.Fatalf("应按 group_id 排序返回两群配置, 实际: %+v", got)
+	got, err := s.GetGroupConfig(ctx, "g1")
+	if err != nil || got.Mode != "mention" || got.EnergyMax != 100 {
+		t.Fatalf("GetGroupConfig 失败: %v %+v", err, got)
 	}
 
 	// 删除存在 → 单群配置查不到了。

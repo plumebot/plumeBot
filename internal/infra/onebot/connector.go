@@ -67,12 +67,13 @@ func (c *Connector) BindHandlers(msg *handler.MessageHandler, notice *handler.No
 		botID = c.client.botID
 	}
 	c.client = &Client{
-		cfg:    c.cfg,
-		cache:  c.cache,
-		msg:    msg,
-		notice: notice,
-		store:  c.store,
-		botID:  botID,
+		cfg:       c.cfg,
+		cache:     c.cache,
+		msg:       msg,
+		notice:    notice,
+		store:     c.store,
+		botID:     botID,
+		groupInfo: newGroupInfoSyncer(),
 	}
 	c.bound = true
 	if c.runFn == nil {

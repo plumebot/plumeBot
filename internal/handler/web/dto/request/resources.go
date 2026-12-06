@@ -22,3 +22,13 @@ type MemberFact struct {
 	UserID  string `json:"user_id"`
 	Fact    string `json:"fact"`
 }
+
+type GroupRemark struct {
+	Remark string `json:"remark"`
+}
+
+type MemberRemark struct {
+	GroupID string `json:"group_id"`
+	UserID  string `json:"user_id"`
+	Remark  string `json:"remark"`
+}

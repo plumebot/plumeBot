@@ -13,10 +13,14 @@ type Admin interface {
 	ChangePassword(ctx context.Context, username, oldPwd, newPwd string) error
 	AuthStatus(ctx context.Context) (bool, error)
 
-	ListGroupConfigs(ctx context.Context) ([]entity.GroupConfig, error)
 	GetGroupConfig(ctx context.Context, groupID string) (*entity.GroupConfig, error)
 	UpsertGroupConfig(ctx context.Context, by string, cfg entity.GroupConfig) (*entity.GroupConfig, error)
 	DeleteGroupConfig(ctx context.Context, by, groupID string) error
+
+	ListGroupSummaries(ctx context.Context, query, scope string) (*entity.GroupSummaryList, error)
+	ListFactMembers(ctx context.Context, groupID, query string) ([]entity.FactMemberSummary, error)
+	UpdateGroupRemark(ctx context.Context, by, groupID, remark string) (*entity.ChatGroupMeta, error)
+	UpdateMemberRemark(ctx context.Context, by, groupID, userID, remark string) (*entity.ChatMemberMeta, error)
 
 	ListPersonas(ctx context.Context) ([]entity.Persona, error)
 	GetPersonaByAgent(ctx context.Context, agent string) (*entity.Persona, error)

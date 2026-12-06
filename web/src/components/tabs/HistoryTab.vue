@@ -2,71 +2,121 @@
   <section id="tab-history">
     <div class="card">
       <h2>对话窗口（只读）</h2>
-      <div class="row">
-        <div>
-          <label>活跃会话</label>
-          <select v-model="selectedSession" @change="onPickSession">
-            <option value="">{{ sessions.length ? '— 选择活跃会话 —' : '— 无活跃会话（bot 重启后窗口为空）—' }}</option>
-            <option v-for="o in sessions" :key="o.key" :value="o.key">
-              {{ o.key }}（{{ o.count }} 条{{ o.last_render ? ' · ' + o.last_render.slice(0, 20) : '' }}）
-            </option>
-          </select>
-        </div>
-        <div>
-          <label>或手动输入会话键（群号 / private:QQ）</label>
-          <input v-model="sessionKey" placeholder="如 123456789 或 private:10001" @keydown.enter="loadWindow">
-        </div>
-      </div>
-
-      <div class="actions">
-        <button @click="loadWindow">查看</button>
-        <button class="gray" @click="loadSessions(false)">刷新会话列表</button>
-      </div>
-
-      <div class="hint">
-        读取的是 bot 内存中的上下文窗口（每会话 ≤100 条，群聊=群号、私聊=private:QQ）；
-        首屏显示最新的一页，可点「加载更早」往前翻；bot 重启后窗口清空即为空态。
-        窗口上方为「更早的对话纪要」——该会话已压缩进摘要的旧对话（内存摘要链，随窗口一同刷新）。
-      </div>
-
-      <div v-if="summaries.length" id="hist-sum" class="sum-wrap">
-        <div class="sum-head">更早的对话纪要（已压缩进摘要 · {{ summaries.length }} 条）</div>
-        <div class="sum-list">
-          <div v-for="(s, idx) in summaries" :key="idx" class="sum-card">
-            <div class="sum-meta">摘要 · {{ fmtHistTS(s.created_at) }}</div>
-            <div class="sum-text">{{ s.text }}</div>
-            <div v-if="(s.keywords && s.keywords.length) || (s.decisions && s.decisions.length)" class="sum-chips">
-              <span v-for="(k, ki) in (s.keywords || [])" :key="'k' + ki" class="chipk">{{ k }}</span>
-              <span v-for="(d, di) in (s.decisions || [])" :key="'d' + di" class="chipd">{{ d }}</span>
+      <div class="dir-shell">
+        <aside class="dir-pane">
+          <div class="dir-head">
+            <div class="dir-search">
+              <svg class="ico"><use href="#i-search"/></svg>
+              <input v-model="query" placeholder="搜会话键 / 群名 / 昵称 / 备注…">
+            </div>
+            <div class="dir-filters">
+              <span
+                v-for="sc in SCOPES"
+                :key="sc.id"
+                class="dir-chip gold"
+                :class="{ on: scope === sc.id }"
+                @click="scope = sc.id"
+              >{{ sc.label }}</span>
             </div>
           </div>
-        </div>
-      </div>
 
-      <div v-if="loaded" id="hist-list" ref="listRef" class="chat">
-        <div v-if="!items.length" class="hist-empty">
-          该会话暂无活跃窗口{{ summaries.length ? '（更早的对话见上方纪要）' : '——bot 重启后内存窗口与摘要链均为空' }}。
-        </div>
-        <div v-for="(m, idx) in visibleItems" :key="idx" class="chat-row" :class="m.is_self ? 'me' : 'other'">
-          <div class="avatar">
-            <img v-if="m.is_self" src="/static/seraph-avatar.webp" alt="">
-            <template v-else>{{ (m.sender || '?').charAt(0) }}</template>
-          </div>
-          <div class="bubble-wrap">
-            <div class="who">{{ m.sender }}<span class="ts">{{ fmtHistTS(m.send_at) }}</span></div>
-            <div class="bubble">
-              <template v-for="(seg, si) in splitMediaTokens(m.render)" :key="si">
-                <span v-if="seg.media" class="med">{{ seg.text }}</span>
-                <template v-else>{{ seg.text }}</template>
-              </template>
+          <div class="dir-list">
+            <div v-if="!filteredItems.length" class="dir-empty">
+              暂无匹配会话，可在下方手动输入会话键
             </div>
+            <button
+              v-for="it in filteredItems"
+              :key="it.key"
+              type="button"
+              class="dir-item"
+              :class="{ active: sessionKey === it.key }"
+              @click="selectSession(it.key)"
+            >
+              <div class="dir-item-top">
+                <span class="dir-name">{{ it.label }}</span>
+                <span class="ag-badge" :class="it.active ? 'is-ok' : 'is-muted'">
+                  {{ it.active ? `${it.count} 条` : '历史群' }}
+                </span>
+              </div>
+              <div class="dir-sub">{{ it.sub }}</div>
+            </button>
           </div>
-        </div>
-      </div>
 
-      <div class="hist-more-bar">
-        <button v-if="items.length && shown < items.length" class="gray" @click="loadOlder">加载更早</button>
-        <span v-if="items.length" class="muted">{{ shown >= items.length ? '共 ' + items.length + ' 条' : '已显示 ' + shown + ' / ' + items.length + ' 条' }}</span>
+          <div class="dir-manual">
+            <input v-model="manualKey" placeholder="群号或 private:QQ…" @keydown.enter.prevent="jumpManual">
+            <button class="gray" type="button" @click="jumpManual">查看</button>
+          </div>
+        </aside>
+
+        <div class="work-pane">
+          <div v-if="!sessionKey" class="work-empty">
+            请从左侧选择活跃会话或历史群聊，查看上下文窗口与压缩摘要纪要。
+          </div>
+          <template v-else>
+            <div class="work-head">
+              <div class="work-title">
+                <h3>
+                  <span>{{ currentEntry?.label || sessionKey }}</span>
+                  <code>{{ sessionKey }}</code>
+                  <span v-if="currentEntry?.active" class="ag-badge is-ok">活跃窗口 {{ currentEntry.count }} 条</span>
+                </h3>
+                <p>
+                  内存窗口每会话 ≤100 条；首屏显示最新一页，可点「加载更早」往前翻；重启后窗口为空时仍可查看下方摘要热链。
+                </p>
+              </div>
+              <div class="work-ops">
+                <RemarkEditor
+                  v-if="remarkTarget"
+                  :model-value="currentEntry?.remark || ''"
+                  :saving="savingRemark"
+                  :placeholder="remarkTarget.isPrivate ? '为该私聊用户设置备注' : '为该群设置备注'"
+                  @save="onSaveRemark"
+                />
+                <button class="gray mini-btn" type="button" @click="refreshAll">刷新</button>
+              </div>
+            </div>
+
+            <div v-if="summaries.length" id="hist-sum" class="sum-wrap" style="margin-top:0">
+              <div class="sum-head">更早的对话纪要（已压缩进摘要 · {{ summaries.length }} 条）</div>
+              <div class="sum-list is-scroll">
+                <div v-for="(s, idx) in summaries" :key="idx" class="sum-card">
+                  <div class="sum-meta">摘要 · {{ fmtHistTS(s.created_at) }}</div>
+                  <div class="sum-text">{{ s.text }}</div>
+                  <div v-if="(s.keywords && s.keywords.length) || (s.decisions && s.decisions.length)" class="sum-chips">
+                    <span v-for="(k, ki) in (s.keywords || [])" :key="'k' + ki" class="chipk">{{ k }}</span>
+                    <span v-for="(d, di) in (s.decisions || [])" :key="'d' + di" class="chipd">{{ d }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="loaded" id="hist-list" ref="listRef" class="chat">
+              <div v-if="!items.length" class="hist-empty">
+                该会话暂无活跃窗口{{ summaries.length ? '（更早的对话见上方纪要）' : '——bot 重启后内存窗口与摘要链均为空' }}。
+              </div>
+              <div v-for="(m, idx) in visibleItems" :key="idx" class="chat-row" :class="m.is_self ? 'me' : 'other'">
+                <div class="avatar">
+                  <img v-if="m.is_self" src="/static/seraph-avatar.webp" alt="">
+                  <template v-else>{{ (m.sender || '?').charAt(0) }}</template>
+                </div>
+                <div class="bubble-wrap">
+                  <div class="who">{{ m.sender }}<span class="ts">{{ fmtHistTS(m.send_at) }}</span></div>
+                  <div class="bubble">
+                    <template v-for="(seg, si) in splitMediaTokens(m.render)" :key="si">
+                      <span v-if="seg.media" class="med">{{ seg.text }}</span>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="hist-more-bar">
+              <button v-if="items.length && shown < items.length" class="gray" @click="loadOlder">加载更早</button>
+              <span v-if="items.length" class="muted">{{ shown >= items.length ? '共 ' + items.length + ' 条' : '已显示 ' + shown + ' / ' + items.length + ' 条' }}</span>
+            </div>
+          </template>
+        </div>
       </div>
     </div>
   </section>
@@ -74,13 +124,32 @@
 
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
+import RemarkEditor from '../RemarkEditor.vue'
 import { api, flash, fmtHistTS } from '../../composables/useApi.js'
+import {
+  fetchGroupSummaries,
+  groupHasAlias,
+  groupPrimaryLabel,
+  matchText,
+  saveGroupRemark,
+  saveMemberRemark,
+  sessionPrimaryLabel,
+} from '../../composables/useDirectory.js'
 
 const HIST_PAGE = 20
+const SCOPES = [
+  { id: 'all', label: '全部会话' },
+  { id: 'active', label: '仅活跃窗口' },
+]
 
 const sessions = ref([])
-const selectedSession = ref('')
+const groups = ref([])
+const query = ref('')
+const scope = ref('all')
+const manualKey = ref('')
 const sessionKey = ref('')
+const savingRemark = ref(false)
+
 const summaries = ref([])
 const items = ref([])
 const shown = ref(0)
@@ -90,6 +159,55 @@ const listRef = ref(null)
 const visibleItems = computed(() => {
   if (!items.value.length || !shown.value) return []
   return items.value.slice(-shown.value)
+})
+
+const mergedItems = computed(() => {
+  const list = []
+  const seen = new Set()
+  for (const s of sessions.value) {
+    seen.add(s.key)
+    const label = sessionPrimaryLabel(s)
+    const hasAlias = !!(s.remark || s.display_name)
+    list.push({
+      key: s.key,
+      active: true,
+      count: s.count || 0,
+      remark: s.remark || '',
+      label,
+      sub: (hasAlias ? s.key + ' · ' : '') + (s.last_render || '活跃会话'),
+    })
+  }
+  for (const g of groups.value) {
+    if (seen.has(g.group_id)) continue
+    list.push({
+      key: g.group_id,
+      active: false,
+      count: 0,
+      remark: g.remark || '',
+      label: groupPrimaryLabel(g),
+      sub: (groupHasAlias(g) ? g.group_id + ' · ' : '') + (g.profile_preview || '已知群聊（可查归档纪要）'),
+    })
+  }
+  return list
+})
+
+const filteredItems = computed(() => {
+  return mergedItems.value.filter((it) => {
+    if (scope.value === 'active' && !it.active) return false
+    return matchText([it.key, it.label, it.sub, it.remark].join(' '), query.value)
+  })
+})
+
+const currentEntry = computed(() => mergedItems.value.find(it => it.key === sessionKey.value) || null)
+
+const remarkTarget = computed(() => {
+  const k = sessionKey.value.trim()
+  if (!k) return null
+  if (k.startsWith('private:')) {
+    const uid = k.slice('private:'.length).trim()
+    return uid ? { isPrivate: true, userId: uid } : null
+  }
+  return { isPrivate: false, groupId: k }
 })
 
 function splitMediaTokens(raw) {
@@ -113,8 +231,15 @@ function splitMediaTokens(raw) {
 
 async function loadSessions(quiet = false) {
   try {
-    const d = await api('/sessions')
-    sessions.value = d.items || []
+    const [sessRes, dirRes] = await Promise.all([
+      api('/sessions', { quiet }),
+      fetchGroupSummaries({ quiet: true }),
+    ])
+    sessions.value = sessRes.items || []
+    groups.value = dirRes.items || []
+    if (!sessionKey.value && mergedItems.value.length) {
+      await selectSession(mergedItems.value[0].key, true)
+    }
     if (!quiet) {
       flash('已刷新会话列表：' + sessions.value.length + ' 个活跃会话', true)
     }
@@ -123,17 +248,23 @@ async function loadSessions(quiet = false) {
   }
 }
 
-function onPickSession() {
-  if (!selectedSession.value) return
-  sessionKey.value = selectedSession.value
-  loadWindow()
+async function selectSession(key, quiet = true) {
+  sessionKey.value = key
+  await loadWindow(quiet)
 }
 
-async function loadWindow() {
-  const key = sessionKey.value.trim() || selectedSession.value
+function jumpManual() {
+  const k = manualKey.value.trim()
+  if (!k) return flash('请填写会话键（群号或 private:QQ）')
+  manualKey.value = ''
+  selectSession(k, false)
+}
+
+async function loadWindow(quiet = false) {
+  const key = sessionKey.value.trim()
   if (!key) return flash('请选择或输入会话键')
   try {
-    const d = await api('/sessions/' + encodeURIComponent(key) + '/window')
+    const d = await api('/sessions/' + encodeURIComponent(key) + '/window', { quiet })
     const nextItems = d.items || []
     const nextSums = d.summaries || []
     summaries.value = nextSums
@@ -144,9 +275,18 @@ async function loadWindow() {
     if (listRef.value) {
       listRef.value.scrollTop = listRef.value.scrollHeight
     }
-    flash('已加载 ' + key + '：摘要 ' + nextSums.length + ' 条 · 窗口 ' + nextItems.length + ' 条', true)
+    if (!quiet) {
+      flash('已加载 ' + key + '：摘要 ' + nextSums.length + ' 条 · 窗口 ' + nextItems.length + ' 条', true)
+    }
   } catch (e) {
     flash(e.message)
+  }
+}
+
+async function refreshAll() {
+  await loadSessions(false)
+  if (sessionKey.value) {
+    await loadWindow(true)
   }
 }
 
@@ -164,6 +304,26 @@ async function loadOlder() {
   }
   if (nextShown >= items.value.length) {
     flash('已显示全部 ' + items.value.length + ' 条', true)
+  }
+}
+
+async function onSaveRemark(nextRemark, done) {
+  const target = remarkTarget.value
+  if (!target) return
+  savingRemark.value = true
+  try {
+    if (target.isPrivate) {
+      await saveMemberRemark('', target.userId, nextRemark)
+    } else {
+      await saveGroupRemark(target.groupId, nextRemark)
+    }
+    flash(nextRemark ? '备注已保存' : '备注已清空', true)
+    await loadSessions(true)
+    done?.()
+  } catch (e) {
+    flash(e.message)
+  } finally {
+    savingRemark.value = false
   }
 }
 

@@ -20,12 +20,13 @@ import (
 
 // Client 封装 OneBot v11 正向 WebSocket 连接与事件分发。
 type Client struct {
-	cfg    config.OnebotConfig
-	cache  *imagecache.Cache
-	msg    *handler.MessageHandler
-	notice *handler.NoticeHandler
-	store  domain.Storage
-	botID  int64
+	cfg       config.OnebotConfig
+	cache     *imagecache.Cache
+	msg       *handler.MessageHandler
+	notice    *handler.NoticeHandler
+	store     domain.Storage
+	botID     int64
+	groupInfo *groupInfoSyncer
 }
 
 func New(cfg config.OnebotConfig, logLevel string, msg *handler.MessageHandler, notice *handler.NoticeHandler, cache *imagecache.Cache, store domain.Storage, botID string) *Client {
@@ -34,7 +35,7 @@ func New(cfg config.OnebotConfig, logLevel string, msg *handler.MessageHandler, 
 	}
 	log.SetLevel(parseLogLevel(logLevel))
 	selfID, _ := strconv.ParseInt(botID, 10, 64)
-	return &Client{cfg: cfg, cache: cache, msg: msg, notice: notice, store: store, botID: selfID}
+	return &Client{cfg: cfg, cache: cache, msg: msg, notice: notice, store: store, botID: selfID, groupInfo: newGroupInfoSyncer()}
 }
 
 // Run 注册事件处理器并阻塞运行 WebSocket 客户端。
@@ -68,6 +69,9 @@ func (c *Client) registerMatchers() {
 			sendCtx = domain.WithGroupMemberReader(sendCtx, memberReader)
 		}
 		sendCtx = logger.Context(sendCtx, logger.S("trace_id", msgTraceID(msg)))
+		if msg.GroupID != "" && ctx.Event.GroupID > 0 && c.groupInfo != nil {
+			c.groupInfo.syncAsync(ctx, ctx.Event.GroupID, msg.Timestamp, c.store)
+		}
 		if err := c.msg.Handle(sendCtx, msg); err != nil {
 			if reply := decideReply(err); reply != "" {
 				ctx.Send(reply)

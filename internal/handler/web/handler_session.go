@@ -27,7 +27,8 @@ func (h *SessionHandler) list(c *gin.Context) {
 	items := make([]response.SessionOverview, 0, len(ovs))
 	for _, o := range ovs {
 		items = append(items, response.SessionOverview{
-			Key: o.Key, Count: o.Count, LastTS: o.LastTS, LastRender: o.LastRender,
+			Key: o.Key, DisplayName: o.DisplayName, Remark: o.Remark,
+			Count: o.Count, LastTS: o.LastTS, LastRender: o.LastRender,
 		})
 	}
 	ok(c, response.Items[response.SessionOverview]{Items: items})

@@ -1,10 +1,12 @@
 package response
 
 type SessionOverview struct {
-	Key        string `json:"key"`
-	Count      int    `json:"count"`
-	LastTS     int64  `json:"last_ts"`
-	LastRender string `json:"last_render"`
+	Key         string `json:"key"`
+	DisplayName string `json:"display_name"`
+	Remark      string `json:"remark"`
+	Count       int    `json:"count"`
+	LastTS      int64  `json:"last_ts"`
+	LastRender  string `json:"last_render"`
 }
 
 type SessionMessage struct {

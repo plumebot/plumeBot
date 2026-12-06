@@ -48,6 +48,14 @@ func (t *tailStore) ListSummaries(_ context.Context, _ string, _ int) ([]entity.
 	return nil, nil
 }
 
+func (t *tailStore) UpsertChatGroupMeta(_ context.Context, _, _ string, _ int64) error {
+	return nil
+}
+
+func (t *tailStore) UpsertChatMemberMeta(_ context.Context, _, _, _ string, _ int64) error {
+	return nil
+}
+
 // fakeControl 嵌入 domain.Control，记录 ShouldReply/OnReplied 调用次数并可注入 decision/error。
 type fakeControl struct {
 	domain.Control

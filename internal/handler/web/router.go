@@ -58,6 +58,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 	newAuthHandler(svc).RegisterRoutes(api, mgr)
 
 	authed := api.Group("", verifyAuth(mgr))
+	newDirectoryHandler(svc).RegisterRoutes(authed)
 	newGroupConfigHandler(svc).RegisterRoutes(authed)
 	newPersonaHandler(svc).RegisterRoutes(authed)
 	newGroupProfileHandler(svc).RegisterRoutes(authed)

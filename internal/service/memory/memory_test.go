@@ -34,6 +34,8 @@ type fakeStorage struct {
 	groupGets int // 群画像查询次数
 
 	archived   []entity.Summary // SaveSummary 落库的归档摘要
+	groupMeta  []string
+	memberMeta []string
 	saveErr    error
 	listErr    error
 	respectCtx bool
@@ -46,6 +48,20 @@ func (f *fakeStorage) SaveMessage(_ context.Context, _ string, msg entity.Messag
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.saved = append(f.saved, msg)
+	return nil
+}
+
+func (f *fakeStorage) UpsertChatGroupMeta(_ context.Context, groupID, name string, _ int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.groupMeta = append(f.groupMeta, groupID+":"+name)
+	return nil
+}
+
+func (f *fakeStorage) UpsertChatMemberMeta(_ context.Context, groupID, userID, displayName string, _ int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.memberMeta = append(f.memberMeta, groupID+"|"+userID+":"+displayName)
 	return nil
 }
 
@@ -414,5 +430,63 @@ func TestMemoryServiceCloseCancelsHungSummarizerOnDrainTimeout(t *testing.T) {
 	win, _ := svc.GetWindow(context.Background(), "g-hung")
 	if len(win) != WindowCap {
 		t.Fatalf("取消压缩后不应裁剪窗口消息, 实际=%d", len(win))
+	}
+}
+
+func TestPersistMessageTracksDirectoryMetaWithThrottle(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	store := &fakeStorage{}
+	svc := NewMemoryServiceWithOptions(
+		NewWindow(),
+		store,
+		nil,
+		BuilderConfig{},
+		nil,
+		WithServiceClock(func() time.Time { return now }),
+	)
+	ctx := context.Background()
+
+	// 首条群消息 → 写群与成员元数据。
+	if _, err := svc.PersistMessage(ctx, entity.Message{
+		MessageID: "m1", GroupID: "g1", UserID: "u1", SenderName: "小明",
+		MessageType: "group", Timestamp: 100,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "hi"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 同群同用户同昵称在节流窗口内再次发言 → 不重复落库。
+	if _, err := svc.PersistMessage(ctx, entity.Message{
+		MessageID: "m2", GroupID: "g1", UserID: "u1", SenderName: "小明",
+		MessageType: "group", Timestamp: 110,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "hi2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.groupMeta) != 1 || len(store.memberMeta) != 1 {
+		t.Fatalf("节流窗口内不应重复落库: group=%v member=%v", store.groupMeta, store.memberMeta)
+	}
+
+	// 成员改名 → 立即刷新成员元数据。
+	if _, err := svc.PersistMessage(ctx, entity.Message{
+		MessageID: "m3", GroupID: "g1", UserID: "u1", SenderName: "大明",
+		MessageType: "group", Timestamp: 120,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "改名了"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.memberMeta) != 2 || store.memberMeta[1] != "g1|u1:大明" {
+		t.Fatalf("昵称变更应立即同步: %v", store.memberMeta)
+	}
+
+	// bot 自身 self: 回复不计入用户目录。
+	if _, err := svc.PersistMessageToSession(ctx, "g1", entity.Message{
+		MessageID: "self:1", GroupID: "g1", UserID: "bot", SenderName: "PlumeBot",
+		MessageType: "group", Timestamp: 130,
+		Parts: []entity.ContentPart{{Type: entity.PartTypeText, Text: "reply"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.memberMeta) != 2 {
+		t.Fatalf("self 回复不应写入成员目录: %v", store.memberMeta)
 	}
 }

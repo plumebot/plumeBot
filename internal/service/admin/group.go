@@ -6,10 +6,6 @@ import (
 	"plumebot/internal/domain/entity"
 )
 
-func (s *Service) ListGroupConfigs(ctx context.Context) ([]entity.GroupConfig, error) {
-	return s.store.ListGroupConfigs(ctx)
-}
-
 func (s *Service) GetGroupConfig(ctx context.Context, groupID string) (*entity.GroupConfig, error) {
 	return s.store.GetGroupConfig(ctx, groupID)
 }

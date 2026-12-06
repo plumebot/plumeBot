@@ -8,9 +8,23 @@ import (
 	"plumebot/pkg/logger"
 )
 
-// ListSessions 返回当前活跃会话的窗口概览。
+// ListSessions 返回当前活跃会话的窗口概览，并从目录表补齐群名/昵称与备注。
 func (s *Service) ListSessions(ctx context.Context) []entity.SessionOverview {
 	keys := s.win.ListSessions()
+	var (
+		groupMetas map[string]entity.ChatGroupMeta
+		privMetas  map[string]entity.ChatMemberMeta
+	)
+	if s.store != nil {
+		var err error
+		if groupMetas, err = s.store.ListChatGroupMetas(ctx); err != nil {
+			logger.From(ctx).Warn("读取群目录元信息失败", logger.Err(err))
+		}
+		if privMetas, err = s.store.ListChatMemberMetas(ctx, ""); err != nil {
+			logger.From(ctx).Warn("读取私聊成员元信息失败", logger.Err(err))
+		}
+	}
+
 	out := make([]entity.SessionOverview, 0, len(keys))
 	for _, key := range keys {
 		msgs, err := s.win.GetWindow(ctx, key)
@@ -22,6 +36,19 @@ func (s *Service) ListSessions(ctx context.Context) []entity.SessionOverview {
 		if n := len(msgs); n > 0 {
 			ov.LastTS = msgs[n-1].Timestamp
 			ov.LastRender = msgs[n-1].ForLLM()
+		}
+		if strings.HasPrefix(key, "private:") {
+			uid := strings.TrimPrefix(key, "private:")
+			if m, ok := privMetas[uid]; ok {
+				ov.DisplayName = m.DisplayName
+				ov.Remark = m.Remark
+			}
+			if ov.DisplayName == "" {
+				ov.DisplayName = latestWindowSenderName(msgs, uid)
+			}
+		} else if gm, ok := groupMetas[key]; ok {
+			ov.DisplayName = gm.Name
+			ov.Remark = gm.Remark
 		}
 		out = append(out, ov)
 	}
