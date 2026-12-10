@@ -10,7 +10,7 @@
         <div class="muted agent-runtime-meta">
           当前生效：<b>{{ activeAgent || '—' }}</b>
           <span class="crumb-sep">｜</span>
-          实际运行平台：<b>{{ platformLabel(runtimePlatform) }}</b>
+          实际运行配置：<b>{{ runtimePlatformConfig || '—' }}</b>（{{ platformLabel(runtimePlatform) }}）
         </div>
       </div>
 
@@ -36,9 +36,9 @@
             <div class="ag-badges">
               <span v-if="it.is_active" class="ag-badge is-active">当前生效</span>
               <span v-if="it.restart_pending" class="ag-badge is-warn">
-                待重启切至 {{ platformLabel(it.platform) }}
+                待重启切至 {{ it.platform_config || platformLabel(it.platform) }}
               </span>
-              <span class="ag-badge is-plat">{{ platformLabel(it.platform) }}</span>
+              <span class="ag-badge is-plat">{{ it.platform_config || it.platform }} · {{ platformLabel(it.platform) }}</span>
             </div>
           </div>
 
@@ -221,43 +221,62 @@
       </div>
 
       <div class="ag-sec">
-        <div class="ag-sec-title"><span>④ 连接平台绑定</span><em>CONIUNCTIO</em></div>
-        <div class="plat-pick-grid">
-          <label
-            v-for="p in platformOptions"
-            :key="p.key"
-            class="plat-card"
-            :class="{ on: form.platform === p.key }"
-          >
-            <input
-              v-model="form.platform"
-              type="radio"
-              name="agent-platform"
-              :value="p.key"
+        <div class="ag-sec-title"><span>④ 连接配置绑定</span><em>CONIUNCTIO</em></div>
+        <div v-if="!groupedPlatformConfigs.length" class="hint">
+          暂无可用的平台连接配置，请先前往
+          <button type="button" class="inline-link" @click="$emit('navigate', 'nexus')">模型与平台</button>
+          新增连接配置。
+        </div>
+        <div v-for="grp in groupedPlatformConfigs" :key="grp.platform" class="plat-group">
+          <div class="plat-group-title">{{ grp.title }}</div>
+          <div class="plat-pick-grid">
+            <label
+              v-for="cfg in grp.items"
+              :key="cfg.name"
+              class="plat-card"
+              :class="{ on: form.platform_config === cfg.name }"
             >
-            <div class="plat-card-body">
-              <div class="plat-card-head">
-                <strong>{{ p.title }}</strong>
-                <span class="ag-badge" :class="p.ready ? 'is-ok' : 'is-warn'">
-                  {{ p.ready ? '凭证就绪' : '待配置' }}
-                </span>
+              <input
+                v-model="form.platform_config"
+                type="radio"
+                name="agent-platform-config"
+                :value="cfg.name"
+                @change="form.platform = cfg.platform"
+              >
+              <div class="plat-card-body">
+                <div class="plat-card-head">
+                  <strong>{{ cfg.display_name || cfg.name }} <code>{{ cfg.name }}</code></strong>
+                  <div class="ag-badges">
+                    <span v-if="cfg.is_running" class="ag-badge is-active">运行中</span>
+                    <span class="ag-badge" :class="cfg.ready ? 'is-ok' : 'is-warn'">
+                      {{ cfg.ready ? '凭证就绪' : '待配置' }}
+                    </span>
+                  </div>
+                </div>
+                <p>
+                  <template v-if="cfg.platform === 'qqbot'">
+                    AppID: {{ cfg.qqbot?.app_id || '未配置' }} · {{ cfg.qqbot?.sandbox ? '沙箱' : '正式' }}
+                  </template>
+                  <template v-else>
+                    QQ: {{ cfg.onebot?.self_id || '未填' }} · {{ cfg.onebot?.ws_url || '默认 WS' }}
+                  </template>
+                </p>
+                <small v-if="!cfg.ready && cfg.missing_fields?.length" class="muted">
+                  缺少：{{ cfg.missing_fields.join('、') }}
+                </small>
               </div>
-              <p>{{ p.desc }}</p>
-              <small v-if="!p.ready && p.missingFields.length" class="muted">
-                缺少：{{ p.missingFields.join('、') }}
-              </small>
-            </div>
-          </label>
+            </label>
+          </div>
         </div>
 
         <div v-if="selectedPlatform && !selectedPlatform.ready" class="hint">
-          所选平台「{{ selectedPlatform.label }}」连接凭证尚未就绪（缺少：{{ selectedPlatform.missingFields.join('、') || '连接参数' }}），请前往
+          所选配置「{{ selectedPlatform.display_name || selectedPlatform.name }}」连接凭证尚未就绪（缺少：{{ selectedPlatform.missing_fields?.join('、') || '连接参数' }}），请前往
           <button type="button" class="inline-link" @click="$emit('navigate', 'nexus')">模型与平台</button>
-          完成配置。
+          完成配置或扫码绑定。
         </div>
 
         <div v-if="willCrossPlatformOnSave" class="hint">
-          当前正在编辑生效中的智能体，且目标平台与正在运行的「{{ platformLabel(runtimePlatform) }}」不同：保存时将自动清理未执行的定时计划，并需优雅重启后切换连接器生效。
+          当前正在编辑生效中的智能体，且目标配置「{{ form.platform_config }}」与正在运行的「{{ runtimePlatformConfig || platformLabel(runtimePlatform) }}」不同：保存时将自动清理未执行的定时计划，并需优雅重启后切换连接器生效。
         </div>
       </div>
 
@@ -290,6 +309,7 @@ defineEmits(['navigate'])
 const agents = ref([])
 const activeAgent = ref('')
 const runtimePlatform = ref('')
+const runtimePlatformConfig = ref('')
 const models = ref([])
 const availableTools = ref([])
 const platformConfigs = ref([])
@@ -307,6 +327,7 @@ const form = reactive({
   description: '',
   system_prompt: '',
   platform: 'onebot',
+  platform_config: 'onebot',
   chat_model: '',
   vision_model: '',
   temperature: '',
@@ -348,31 +369,27 @@ const visionModelOptions = computed(() => {
   return opts
 })
 
-const platformOptions = computed(() => {
-  const byKey = Object.fromEntries(platformConfigs.value.map(p => [p.platform, p]))
-  const keys = Array.from(new Set([...Object.keys(PLATFORM_META), ...Object.keys(byKey)]))
-  return keys.map((key) => {
-    const cfg = byKey[key]
-    const meta = PLATFORM_META[key] || { label: key, title: key, desc: '' }
-    return {
-      key,
-      label: meta.label,
-      title: meta.title,
-      desc: meta.desc,
-      ready: cfg ? !!cfg.ready : false,
-      missingFields: Array.isArray(cfg?.missing_fields) ? cfg.missing_fields : [],
+const groupedPlatformConfigs = computed(() => {
+  const order = ['qqbot', 'onebot']
+  const groups = []
+  for (const key of order) {
+    const items = platformConfigs.value.filter(c => c.platform === key)
+    if (items.length) {
+      const meta = PLATFORM_META[key] || { title: key }
+      groups.push({ platform: key, title: meta.title, items })
     }
-  })
+  }
+  return groups
 })
 
 const selectedPlatform = computed(() =>
-  platformOptions.value.find(p => p.key === form.platform) || null,
+  platformConfigs.value.find(c => c.name === form.platform_config) || null,
 )
 
 const willCrossPlatformOnSave = computed(() => {
   if (editingMode.value !== 'edit' || !editingTarget.value?.is_active) return false
-  const rt = String(runtimePlatform.value || editingTarget.value.active_platform || '').trim()
-  return !!rt && form.platform !== rt
+  const rt = String(runtimePlatformConfig.value || editingTarget.value.active_platform_config || runtimePlatform.value || '').trim()
+  return !!rt && form.platform_config !== rt
 })
 
 function previewPrompt(text) {
@@ -388,6 +405,7 @@ function applyAgentToForm(it) {
   form.description = it.description || ''
   form.system_prompt = it.system_prompt || ''
   form.platform = it.platform || 'onebot'
+  form.platform_config = it.platform_config || it.platform || 'onebot'
   form.chat_model = it.chat_model || (models.value[0]?.name || '')
   form.vision_model = it.vision_model || ''
   form.temperature = it.temperature === null || it.temperature === undefined ? '' : String(it.temperature)
@@ -407,6 +425,7 @@ function resetCreateForm() {
   form.description = ''
   form.system_prompt = ''
   form.platform = runtimePlatform.value || 'onebot'
+  form.platform_config = runtimePlatformConfig.value || platformConfigs.value[0]?.name || form.platform
   form.chat_model = models.value[0]?.name || ''
   form.vision_model = ''
   form.temperature = ''
@@ -472,6 +491,7 @@ async function loadAll(quiet = true, preferAgentName = '') {
     agents.value = agData?.items || []
     activeAgent.value = agData?.active_agent || ''
     runtimePlatform.value = agData?.runtime_platform || ''
+    runtimePlatformConfig.value = agData?.runtime_platform_config || agData?.runtime_platform || ''
     models.value = modelData?.items || []
     availableTools.value = settingsData?.available_tools || []
     platformConfigs.value = platData?.items || []
@@ -533,7 +553,8 @@ async function saveAgent() {
     display_name: form.display_name.trim(),
     description: form.description.trim(),
     system_prompt: form.system_prompt,
-    platform: form.platform,
+    platform: selectedPlatform.value?.platform || form.platform,
+    platform_config: form.platform_config,
     chat_model: chatModel,
     vision_model: String(form.vision_model || '').trim(),
     temperature: tempParsed.value,
@@ -578,11 +599,12 @@ async function saveAgent() {
 
 async function activateAgent(it) {
   if (busyAction.value) return
-  const rt = String(runtimePlatform.value || '').trim()
-  const crossPlatform = !!rt && it.platform !== rt
-  if (crossPlatform) {
+  const rtCfg = String(runtimePlatformConfig.value || runtimePlatform.value || '').trim()
+  const targetCfg = String(it.platform_config || it.platform || '').trim()
+  const crossConfig = !!rtCfg && targetCfg !== rtCfg
+  if (crossConfig) {
     const okConfirm = window.confirm(
-      `目标智能体「${it.display_name || it.name}」绑定平台为「${platformLabel(it.platform)}」，与当前运行平台「${platformLabel(rt)}」不同。\n` +
+      `目标智能体「${it.display_name || it.name}」绑定配置为「${targetCfg}」（${platformLabel(it.platform)}），与当前运行配置「${rtCfg}」不同。\n` +
       '切换后将自动清理未执行的插件定时计划，且需优雅重启后生效。确认切换吗？',
     )
     if (!okConfirm) return

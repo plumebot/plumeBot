@@ -40,7 +40,8 @@ type UpsertAgent struct {
 	DisplayName  string             `json:"display_name"`
 	Description  string             `json:"description"`
 	SystemPrompt string             `json:"system_prompt"`
-	Platform     string             `json:"platform"`
+	Platform       string             `json:"platform"`
+	PlatformConfig string             `json:"platform_config"`
 	ChatModel    string             `json:"chat_model"`
 	VisionModel  string             `json:"vision_model"`
 	Temperature  *float64           `json:"temperature"`

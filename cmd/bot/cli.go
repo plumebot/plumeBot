@@ -129,12 +129,9 @@ func checkConfigReadOnly(path string) error {
 	return config.CheckFile(path)
 }
 
-// runBindPlatformCLI 切换当前活跃 Agent 绑定的 IM 平台。
+// runBindPlatformCLI 切换当前活跃 Agent 绑定的 IM 平台或具名连接配置。
 func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Writer) error {
 	target := strings.TrimSpace(targetPlatform)
-	if !isSupportedPlatform(target) {
-		return fmt.Errorf("不支持的平台 %q（仅允许 %s）", targetPlatform, strings.Join(supportedPlatforms, " 或 "))
-	}
 
 	cfgAgentName, cfgBotPlatform, err := readBindConfigContext(configPath)
 	if err != nil {
@@ -162,19 +159,25 @@ func runBindPlatformCLI(configPath, dataDir, targetPlatform string, stdout io.Wr
 		return err
 	}
 
-	if res.Changed {
-		fmt.Fprintf(stdout, "Agent %q 绑定平台已更新: %s -> %s（已清理未执行定时计划 %d 条，请重启机器人使更改生效）\n",
-			res.Agent, res.PrevPlatform, res.Platform, res.ClearedSchedules)
-	} else {
-		fmt.Fprintf(stdout, "Agent %q 绑定平台保持为 %s（未发生跨平台切换，清理未执行定时计划 0 条；如需生效请重启机器人）\n",
-			res.Agent, res.Platform)
+	formatBindTarget := func(cfgName, plat string) string {
+		if cfgName == "" || cfgName == plat {
+			return plat
+		}
+		return fmt.Sprintf("%s(%s)", cfgName, plat)
 	}
-	if target != entity.PlatformQQBot && strings.TrimSpace(cfgBotPlatform) == entity.PlatformQQBot {
+	if res.Changed {
+		fmt.Fprintf(stdout, "Agent %q 绑定配置已更新: %s -> %s（已清理未执行定时计划 %d 条，请重启机器人使更改生效）\n",
+			res.Agent, formatBindTarget(res.PrevPlatformConfig, res.PrevPlatform), formatBindTarget(res.PlatformConfig, res.Platform), res.ClearedSchedules)
+	} else {
+		fmt.Fprintf(stdout, "Agent %q 绑定配置保持为 %s（未发生跨配置切换，清理未执行定时计划 0 条；如需生效请重启机器人）\n",
+			res.Agent, formatBindTarget(res.PlatformConfig, res.Platform))
+	}
+	if res.Platform != entity.PlatformQQBot && strings.TrimSpace(cfgBotPlatform) == entity.PlatformQQBot {
 		fmt.Fprintln(stdout, "提示: 检测到配置文件中仍显式设置了 bot.platform=qqbot；若后续移除 QQBot 凭证，请同步将其置空或改为 onebot，以免启动或自更新预检失败。")
 	}
-	if defReg, err := newDefaultConnectorRegistry(); err == nil && !slices.Contains(defReg.Platforms(), target) {
+	if defReg, err := newDefaultConnectorRegistry(); err == nil && !slices.Contains(defReg.Platforms(), res.Platform) {
 		fmt.Fprintf(stdout, "注意: 当前版本尚未注册 %q 连接器实现（已注册: %s），在连接器接入前直接启动会报错；可随时执行 --bind-platform %s 切回。\n",
-			target, strings.Join(defReg.Platforms(), ", "), entity.PlatformOneBot)
+			res.Platform, strings.Join(defReg.Platforms(), ", "), entity.PlatformOneBot)
 	}
 	return nil
 }

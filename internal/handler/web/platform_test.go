@@ -100,10 +100,16 @@ func TestPlatformConfigsAndAgentPlatformEndpoints(t *testing.T) {
 		}
 	}
 
-	// 3. 非法平台参数返回 400/4001。
+	// 3. 未找到配置返回 404/4041；创建非法平台返回 400/4001。
 	status, env := doJSON(t, r, http.MethodGet, "/api/v1/platforms/configs/wechat", token, nil)
+	if status != http.StatusNotFound || env["code"] != float64(response.CodeNotFound) {
+		t.Fatalf("不存在的配置 GET 应 404/4041, 实际 %d %v", status, env)
+	}
+	status, env = doJSON(t, r, http.MethodPost, "/api/v1/platforms/configs", token, map[string]any{
+		"name": "wc-1", "platform": "wechat",
+	})
 	if status != http.StatusBadRequest || env["code"] != float64(response.CodeBadRequest) {
-		t.Fatalf("非法平台 GET 应 400/4001, 实际 %d %v", status, env)
+		t.Fatalf("非法平台 POST 应 400/4001, 实际 %d %v", status, env)
 	}
 
 	// 4. PUT /api/v1/platforms/configs/onebot：非法 URL 返回 4001；留空 access_token 保留已有密钥。

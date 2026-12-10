@@ -559,6 +559,7 @@ func TestStabilityHighConcurrencyDeterministic(t *testing.T) {
 		adminCfg,
 		adminCfg,
 		entity.PlatformOneBot,
+		entity.PlatformOneBot,
 		dataDir,
 		filepath.Join(t.TempDir(), "bot.exe"),
 		store,

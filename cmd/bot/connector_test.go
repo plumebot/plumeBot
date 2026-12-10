@@ -388,7 +388,7 @@ func TestResolveAgentPlatformSeedAndPrecedence(t *testing.T) {
 		pluginSvc := plugin.NewPluginService(nil)
 
 		// 1. 首次启动配置了 qqbot 但尚未填写凭证：构造报错，但不得提前清空定时计划或写入 agent_platform。
-		_, _, _, err = resolveAndWireConnector(
+		_, _, _, _, err = resolveAndWireConnector(
 			ctx,
 			defReg,
 			"PlumeBot",
@@ -415,7 +415,7 @@ func TestResolveAgentPlatformSeedAndPrecedence(t *testing.T) {
 		}
 
 		// 2. 用户将配置文件改回 onebot 重启，无需手工执行 CLI 即可直接自愈并保留计划。
-		conn, _, sched, err := resolveAndWireConnector(
+		conn, _, sched, _, err := resolveAndWireConnector(
 			ctx,
 			defReg,
 			"PlumeBot",
@@ -473,7 +473,7 @@ func TestResolveAgentPlatformSeedAndPrecedence(t *testing.T) {
 		ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
 		pluginSvc := plugin.NewPluginService(nil)
 
-		conn, _, sched, err := resolveAndWireConnector(
+		conn, _, sched, _, err := resolveAndWireConnector(
 			ctx,
 			defReg,
 			"PlumeBot",
@@ -686,7 +686,7 @@ llm:
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, _, sched, err := resolveAndWireConnector(
+	conn, _, sched, _, err := resolveAndWireConnector(
 		ctx,
 		defReg,
 		"PlumeBot",

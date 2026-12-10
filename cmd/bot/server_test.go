@@ -312,6 +312,7 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 		cfg,
 		cfg,
 		entity.PlatformOneBot,
+		entity.PlatformOneBot,
 		dataDir,
 		filepath.Join(t.TempDir(), "bot.exe"),
 		store,

@@ -51,8 +51,11 @@ type AgentProfileView struct {
 	Description    string            `json:"description"`
 	SystemPrompt   string            `json:"system_prompt"`
 	IsActive       bool              `json:"is_active"`
-	Platform       string            `json:"platform"`
-	ActivePlatform string            `json:"active_platform"`
+	Platform                  string            `json:"platform"`
+	ActivePlatform            string            `json:"active_platform"`
+	PlatformConfig            string            `json:"platform_config"`
+	PlatformConfigDisplayName string            `json:"platform_config_display_name"`
+	ActivePlatformConfig      string            `json:"active_platform_config"`
 	RestartPending bool              `json:"restart_pending"`
 	ChatModel      string            `json:"chat_model"`
 	VisionModel    string            `json:"vision_model"`
@@ -65,9 +68,10 @@ type AgentProfileView struct {
 }
 
 type AgentList struct {
-	Items           []AgentProfileView `json:"items"`
-	ActiveAgent     string             `json:"active_agent"`
-	RuntimePlatform string             `json:"runtime_platform"`
+	Items                 []AgentProfileView `json:"items"`
+	ActiveAgent           string             `json:"active_agent"`
+	RuntimePlatform       string             `json:"runtime_platform"`
+	RuntimePlatformConfig string             `json:"runtime_platform_config"`
 }
 
 type AgentMutationResult struct {

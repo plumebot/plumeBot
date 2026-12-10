@@ -33,21 +33,24 @@ type AgentPromptConfig struct {
 
 // AgentProfile 表示聚合后的完整智能体配置。
 type AgentProfile struct {
-	Name           string
-	DisplayName    string
-	Description    string
-	SystemPrompt   string
-	IsActive       bool
-	Platform       string
-	ActivePlatform string
-	ChatModel      string
-	VisionModel    string
-	Temperature    *float64
-	MaxTokens      int
-	ToolsEnabled   []string
-	Prompt         AgentPromptConfig
-	CreatedAt      int64
-	UpdatedAt      int64
+	Name                      string
+	DisplayName               string
+	Description               string
+	SystemPrompt              string
+	IsActive                  bool
+	Platform                  string
+	ActivePlatform            string
+	PlatformConfig            string
+	PlatformConfigDisplayName string
+	ActivePlatformConfig      string
+	ChatModel                 string
+	VisionModel               string
+	Temperature               *float64
+	MaxTokens                 int
+	ToolsEnabled              []string
+	Prompt                    AgentPromptConfig
+	CreatedAt                 int64
+	UpdatedAt                 int64
 }
 
 type AgentUpdateResult struct {
@@ -134,28 +137,32 @@ type LLMSettingsUpdateResult struct {
 }
 
 type AgentProfileView struct {
-	Name           string
-	DisplayName    string
-	Description    string
-	SystemPrompt   string
-	IsActive       bool
-	Platform       string
-	ActivePlatform string
-	RestartPending bool
-	ChatModel      string
-	VisionModel    string
-	Temperature    *float64
-	MaxTokens      int
-	ToolsEnabled   []string
-	Prompt         AgentPromptConfig
-	CreatedAt      int64
-	UpdatedAt      int64
+	Name                      string
+	DisplayName               string
+	Description               string
+	SystemPrompt              string
+	IsActive                  bool
+	Platform                  string
+	ActivePlatform            string
+	PlatformConfig            string
+	PlatformConfigDisplayName string
+	ActivePlatformConfig      string
+	RestartPending            bool
+	ChatModel                 string
+	VisionModel               string
+	Temperature               *float64
+	MaxTokens                 int
+	ToolsEnabled              []string
+	Prompt                    AgentPromptConfig
+	CreatedAt                 int64
+	UpdatedAt                 int64
 }
 
 type AgentList struct {
-	Items           []AgentProfileView
-	ActiveAgent     string
-	RuntimePlatform string
+	Items                 []AgentProfileView
+	ActiveAgent           string
+	RuntimePlatform       string
+	RuntimePlatformConfig string
 }
 
 type AgentMutationResult struct {

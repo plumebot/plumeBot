@@ -18,7 +18,7 @@ func (s *Storage) GetAgentPlatform(ctx context.Context, agent string) (*entity.A
 	row := s.db.QueryRowContext(ctx, sqlGetAgentPlatform, agent)
 
 	var ap entity.AgentPlatform
-	if err := row.Scan(&ap.Agent, &ap.Platform, &ap.ActivePlatform, &ap.UpdatedAt); err != nil {
+	if err := row.Scan(&ap.Agent, &ap.Platform, &ap.ActivePlatform, &ap.PlatformConfig, &ap.ActivePlatformConfig, &ap.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, entity.ErrNotFound
 		}
@@ -36,23 +36,48 @@ func (s *Storage) UpsertAgentPlatform(ctx context.Context, binding entity.AgentP
 	if platform == "" {
 		return errors.New("sqlite: platform 不能为空")
 	}
+	cfgName := strings.TrimSpace(binding.PlatformConfig)
+	if cfgName == "" {
+		cfgName = platform
+	}
 	active := strings.TrimSpace(binding.ActivePlatform)
+	activeCfg := strings.TrimSpace(binding.ActivePlatformConfig)
+	if activeCfg == "" && active != "" {
+		activeCfg = active
+	}
 	updatedAt := binding.UpdatedAt
 	if updatedAt <= 0 {
 		updatedAt = time.Now().Unix()
 	}
-	_, err := s.db.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, active, updatedAt)
+	_, err := s.db.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, active, cfgName, activeCfg, updatedAt)
 	return err
 }
 
-// SwitchAgentPlatform 单事务切换目标平台，跨平台时清理未执行定时计划。
-func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, platform string) (entity.AgentPlatformSwitch, error) {
+// resolvePlatformTargetTx 解析目标字符串（可为具名配置名或旧平台枚举）对应的 (platform, configName)。
+func resolvePlatformTargetTx(ctx context.Context, tx *sql.Tx, target string) (platform, configName string, err error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", "", errors.New("sqlite: platform 不能为空")
+	}
+	var p, n, d string
+	qErr := tx.QueryRowContext(ctx, sqlGetPlatformConfigMeta, target).Scan(&p, &n, &d)
+	if qErr == nil {
+		return strings.TrimSpace(p), strings.TrimSpace(n), nil
+	}
+	if !errors.Is(qErr, sql.ErrNoRows) {
+		return "", "", qErr
+	}
+	return target, target, nil
+}
+
+// SwitchAgentPlatform 单事务切换目标平台或具名配置，跨配置变更时清理未执行定时计划。
+func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, target string) (entity.AgentPlatformSwitch, error) {
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
 		return entity.AgentPlatformSwitch{}, errors.New("sqlite: agent 不能为空")
 	}
-	platform = strings.TrimSpace(platform)
-	if platform == "" {
+	target = strings.TrimSpace(target)
+	if target == "" {
 		return entity.AgentPlatformSwitch{}, errors.New("sqlite: platform 不能为空")
 	}
 
@@ -62,25 +87,40 @@ func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, platform strin
 	}
 	defer tx.Rollback()
 
+	platform, cfgName, err := resolvePlatformTargetTx(ctx, tx, target)
+	if err != nil {
+		return entity.AgentPlatformSwitch{}, err
+	}
+
 	prevPlatform := entity.PlatformOneBot
+	prevConfig := entity.PlatformOneBot
 	activePlatform := ""
+	activeConfig := ""
 	hadRecord := false
 
 	var existing entity.AgentPlatform
 	qErr := tx.QueryRowContext(ctx, sqlGetAgentPlatform, agent).Scan(
-		&existing.Agent, &existing.Platform, &existing.ActivePlatform, &existing.UpdatedAt,
+		&existing.Agent, &existing.Platform, &existing.ActivePlatform, &existing.PlatformConfig, &existing.ActivePlatformConfig, &existing.UpdatedAt,
 	)
 	if qErr == nil {
 		prevPlatform = strings.TrimSpace(existing.Platform)
+		prevConfig = strings.TrimSpace(existing.PlatformConfig)
+		if prevConfig == "" {
+			prevConfig = prevPlatform
+		}
 		activePlatform = strings.TrimSpace(existing.ActivePlatform)
+		activeConfig = strings.TrimSpace(existing.ActivePlatformConfig)
+		if activeConfig == "" {
+			activeConfig = activePlatform
+		}
 		hadRecord = true
 	} else if !errors.Is(qErr, sql.ErrNoRows) {
 		return entity.AgentPlatformSwitch{}, qErr
 	}
 
-	changed := platform != prevPlatform
+	changed := cfgName != prevConfig || platform != prevPlatform
 	shouldClear := changed
-	if shouldClear && activePlatform == "" {
+	if shouldClear && activeConfig == "" {
 		var agentCount int
 		if err := tx.QueryRowContext(ctx, sqlCountAgents).Scan(&agentCount); err != nil {
 			return entity.AgentPlatformSwitch{}, err
@@ -107,7 +147,7 @@ func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, platform strin
 	}
 
 	now := time.Now().Unix()
-	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, "", now); err != nil {
+	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, "", cfgName, "", now); err != nil {
 		return entity.AgentPlatformSwitch{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -116,26 +156,29 @@ func (s *Storage) SwitchAgentPlatform(ctx context.Context, agent, platform strin
 
 	return entity.AgentPlatformSwitch{
 		Binding: entity.AgentPlatform{
-			Agent:          agent,
-			Platform:       platform,
-			ActivePlatform: activePlatform,
-			UpdatedAt:      now,
+			Agent:                agent,
+			Platform:             platform,
+			ActivePlatform:       activePlatform,
+			PlatformConfig:       cfgName,
+			ActivePlatformConfig: activeConfig,
+			UpdatedAt:            now,
 		},
-		PrevPlatform:     prevPlatform,
-		HadRecord:        hadRecord,
-		Changed:          changed,
-		ClearedSchedules: cleared,
+		PrevPlatform:       prevPlatform,
+		PrevPlatformConfig: prevConfig,
+		HadRecord:          hadRecord,
+		Changed:            changed,
+		ClearedSchedules:   cleared,
 	}, nil
 }
 
-// ActivateAgentPlatform 启动阶段激活当前运行平台并兜底清理跨平台残留计划。
-func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform string) (seeded bool, clearedSchedules int64, err error) {
+// ActivateAgentPlatform 启动阶段激活当前运行配置并兜底清理跨配置残留计划。
+func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, target string) (seeded bool, clearedSchedules int64, err error) {
 	agent = strings.TrimSpace(agent)
 	if agent == "" {
 		return false, 0, errors.New("sqlite: agent 不能为空")
 	}
-	platform = strings.TrimSpace(platform)
-	if platform == "" {
+	target = strings.TrimSpace(target)
+	if target == "" {
 		return false, 0, errors.New("sqlite: platform 不能为空")
 	}
 
@@ -145,17 +188,22 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 	}
 	defer tx.Rollback()
 
+	platform, cfgName, err := resolvePlatformTargetTx(ctx, tx, target)
+	if err != nil {
+		return false, 0, err
+	}
+
 	var existing entity.AgentPlatform
 	qErr := tx.QueryRowContext(ctx, sqlGetAgentPlatform, agent).Scan(
-		&existing.Agent, &existing.Platform, &existing.ActivePlatform, &existing.UpdatedAt,
+		&existing.Agent, &existing.Platform, &existing.ActivePlatform, &existing.PlatformConfig, &existing.ActivePlatformConfig, &existing.UpdatedAt,
 	)
 	if errors.Is(qErr, sql.ErrNoRows) {
-		effectivePrevActive := lookupAnyActivePlatform(ctx, tx)
-		if effectivePrevActive == "" {
-			effectivePrevActive = entity.PlatformOneBot
+		_, effectivePrevCfg := lookupAnyActivePlatform(ctx, tx)
+		if effectivePrevCfg == "" {
+			effectivePrevCfg = entity.PlatformOneBot
 		}
 		var cleared int64
-		if effectivePrevActive != platform {
+		if effectivePrevCfg != cfgName {
 			res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
 			if err != nil {
 				return false, 0, err
@@ -166,7 +214,7 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 			}
 		}
 		now := time.Now().Unix()
-		if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, platform, now); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, agent, platform, platform, cfgName, cfgName, now); err != nil {
 			return false, 0, err
 		}
 		if _, err := tx.ExecContext(ctx, sqlClearOtherActivePlatforms, agent); err != nil {
@@ -182,16 +230,20 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 	}
 
 	prevActive := strings.TrimSpace(existing.ActivePlatform)
-	effectivePrevActive := prevActive
-	if effectivePrevActive == "" {
-		effectivePrevActive = lookupAnyActivePlatform(ctx, tx)
+	prevActiveCfg := strings.TrimSpace(existing.ActivePlatformConfig)
+	if prevActiveCfg == "" {
+		prevActiveCfg = prevActive
 	}
-	if effectivePrevActive == "" {
-		effectivePrevActive = entity.PlatformOneBot
+	effectivePrevCfg := prevActiveCfg
+	if effectivePrevCfg == "" {
+		_, effectivePrevCfg = lookupAnyActivePlatform(ctx, tx)
+	}
+	if effectivePrevCfg == "" {
+		effectivePrevCfg = entity.PlatformOneBot
 	}
 
 	var cleared int64
-	if effectivePrevActive != platform {
+	if effectivePrevCfg != cfgName {
 		res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
 		if err != nil {
 			return false, 0, err
@@ -203,12 +255,13 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 	}
 
 	existingPlatform := strings.TrimSpace(existing.Platform)
-	if prevActive != platform || existingPlatform != platform {
+	existingCfg := strings.TrimSpace(existing.PlatformConfig)
+	if prevActive != platform || existingPlatform != platform || prevActiveCfg != cfgName || existingCfg != cfgName {
 		updatedAt := existing.UpdatedAt
-		if existingPlatform != platform || updatedAt <= 0 {
+		if existingCfg != cfgName || existingPlatform != platform || updatedAt <= 0 {
 			updatedAt = time.Now().Unix()
 		}
-		if _, err := tx.ExecContext(ctx, sqlSetActiveAgentPlatform, platform, platform, updatedAt, agent); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlSetActiveAgentPlatform, platform, platform, cfgName, cfgName, updatedAt, agent); err != nil {
 			return false, 0, err
 		}
 	}
@@ -222,12 +275,17 @@ func (s *Storage) ActivateAgentPlatform(ctx context.Context, agent, platform str
 	return false, cleared, nil
 }
 
-func lookupAnyActivePlatform(ctx context.Context, tx *sql.Tx) string {
-	var p string
-	if err := tx.QueryRowContext(ctx, sqlGetAnyActivePlatform).Scan(&p); err != nil {
-		return ""
+func lookupAnyActivePlatform(ctx context.Context, tx *sql.Tx) (string, string) {
+	var p, cfg string
+	if err := tx.QueryRowContext(ctx, sqlGetAnyActivePlatform).Scan(&p, &cfg); err != nil {
+		return "", ""
 	}
-	return strings.TrimSpace(p)
+	p = strings.TrimSpace(p)
+	cfg = strings.TrimSpace(cfg)
+	if cfg == "" {
+		cfg = p
+	}
+	return p, cfg
 }
 
 func (s *Storage) ListAgentPlatforms(ctx context.Context) ([]entity.AgentPlatform, error) {
@@ -240,7 +298,7 @@ func (s *Storage) ListAgentPlatforms(ctx context.Context) ([]entity.AgentPlatfor
 	var out []entity.AgentPlatform
 	for rows.Next() {
 		var ap entity.AgentPlatform
-		if err := rows.Scan(&ap.Agent, &ap.Platform, &ap.ActivePlatform, &ap.UpdatedAt); err != nil {
+		if err := rows.Scan(&ap.Agent, &ap.Platform, &ap.ActivePlatform, &ap.PlatformConfig, &ap.ActivePlatformConfig, &ap.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, ap)

@@ -192,3 +192,107 @@ func TestPlatformConfigsCRUDAndSeed(t *testing.T) {
 		t.Fatalf("ListPlatformConfigs 排序或内容不符: %+v", list)
 	}
 }
+
+func TestMultiPlatformConfigsMigrationAndRefGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 模拟 001～012 旧库，插入旧 platform_configs 与 agent_platform 记录，升级到 013。
+	oldDir := t.TempDir()
+	oldDBPath := filepath.Join(oldDir, "plumebot.db")
+	db, err := sql.Open("sqlite", "file:"+oldDBPath+"?_busy_timeout=5000&_journal_mode=WAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, sqlCreateSchemaMigrations); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	oldVersions := []string{
+		"001_initial_schema.sql", "002_group_mgmt.sql", "003_admin_user.sql", "004_memory_recall.sql",
+		"005_recall_chunks.sql", "006_plugin_schedules.sql", "007_agent_platform.sql", "008_platform_configs.sql",
+		"009_agents_and_llm.sql", "010_summary_fused.sql", "011_recall_perf_and_gc.sql", "012_chat_directory.sql",
+	}
+	for _, v := range oldVersions {
+		script, err := schemaFS.ReadFile("migrations/" + v)
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, string(script)); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES (?)`, v); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO platform_configs (platform, config_json, updated_at) VALUES ('qqbot', '{"app_id":"old-app","client_secret":"old-sec","sandbox":true}', 1700000100)`,
+	); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO agent_platform (agent, platform, active_platform, updated_at) VALUES ('PlumeBot', 'qqbot', 'qqbot', 1700000100)`,
+	); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(oldDir)
+	if err != nil {
+		t.Fatalf("旧库升级 013 失败: %v", err)
+	}
+	defer s.Close()
+
+	gotQB, err := s.GetPlatformConfig(ctx, "qqbot")
+	if err != nil {
+		t.Fatalf("升级后读取 qqbot 配置失败: %v", err)
+	}
+	if gotQB.Name != "qqbot" || gotQB.Platform != entity.PlatformQQBot || gotQB.QQBot.AppID != "old-app" || !gotQB.QQBot.Sandbox {
+		t.Fatalf("升级后 qqbot 配置数据丢失或错误: %+v", gotQB)
+	}
+	ap, err := s.GetAgentPlatform(ctx, "PlumeBot")
+	if err != nil {
+		t.Fatalf("升级后读取 agent_platform 失败: %v", err)
+	}
+	if ap.PlatformConfig != "qqbot" || ap.ActivePlatformConfig != "qqbot" {
+		t.Fatalf("升级后 agent_platform 未回填配置名: %+v", ap)
+	}
+
+	// 2. 新建第二个 qqbot 配置，测试引用保护与删除。
+	if err := s.CreatePlatformConfig(ctx, entity.PlatformConfig{
+		Name:        "qqbot-test",
+		DisplayName: "沙箱测试",
+		Platform:    entity.PlatformQQBot,
+		QQBot:       entity.QQBotPlatformConfig{AppID: "test-app", ClientSecret: "test-sec", Sandbox: true},
+	}); err != nil {
+		t.Fatalf("CreatePlatformConfig 失败: %v", err)
+	}
+	if err := s.CreatePlatformConfig(ctx, entity.PlatformConfig{
+		Name: "qqbot-test", Platform: entity.PlatformQQBot,
+	}); !errors.Is(err, entity.ErrConflict) {
+		t.Fatalf("重名 CreatePlatformConfig 应返回 ErrConflict, 实际: %v", err)
+	}
+
+	// qqbot 正被 PlumeBot 引用，删除应拦截。
+	if err := s.DeletePlatformConfig(ctx, "qqbot"); !errors.Is(err, entity.ErrConflict) {
+		t.Fatalf("被引用配置删除应返回 ErrConflict, 实际: %v", err)
+	}
+	refs, err := s.ListPlatformConfigRefAgents(ctx, "qqbot")
+	if err != nil || len(refs) != 1 || refs[0] != "PlumeBot" {
+		t.Fatalf("ListPlatformConfigRefAgents 不符: %+v err=%v", refs, err)
+	}
+
+	// qqbot-test 未被引用，可正常删除。
+	if err := s.DeletePlatformConfig(ctx, "qqbot-test"); err != nil {
+		t.Fatalf("删除未引用配置失败: %v", err)
+	}
+	if _, err := s.GetPlatformConfig(ctx, "qqbot-test"); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("删除后查询应返回 ErrNotFound, 实际: %v", err)
+	}
+}

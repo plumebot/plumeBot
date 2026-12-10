@@ -168,120 +168,271 @@
     </div>
 
     <div class="card">
-      <h2>IM 平台连接凭证</h2>
-      <div class="plat-cred-grid">
-        <div class="subpanel plat-cred-box">
-          <div class="plat-card-head">
-            <h3>OneBot v11（NapCat）</h3>
-            <div class="ag-badges">
-              <span class="ag-badge" :class="onebotView?.ready ? 'is-ok' : 'is-warn'">
-                {{ onebotView?.ready ? '配置就绪' : '待完善' }}
-              </span>
-              <span v-if="hasAnyEnv(onebotView)" class="ag-badge is-env">含 ENV 覆盖</span>
-            </div>
-          </div>
-          <p class="muted" style="margin-top:4px">
-            缺少字段：{{ onebotView?.missing_fields?.length ? onebotView.missing_fields.join('、') : '无' }}
-          </p>
+      <h2>IM 平台连接配置池</h2>
+      <div class="agent-toolbar">
+        <div class="actions">
+          <button id="plat-new-btn" type="button" @click="startCreatePlatform">+ 新增平台配置</button>
+          <button id="plat-qr-create-btn" type="button" @click="startQRCreate">+ QQBot 扫码新建</button>
+          <button class="gray" type="button" @click="loadAll(false)">刷新配置</button>
+        </div>
+        <div class="plat-filter-chips">
+          <span
+            class="plat-chip"
+            :class="{ on: platformFilter === 'all' }"
+            @click="platformFilter = 'all'"
+          >全部</span>
+          <span
+            class="plat-chip"
+            :class="{ on: platformFilter === 'qqbot' }"
+            @click="platformFilter = 'qqbot'"
+          >QQ 官方机器人</span>
+          <span
+            class="plat-chip"
+            :class="{ on: platformFilter === 'onebot' }"
+            @click="platformFilter = 'onebot'"
+          >OneBot (NapCat)</span>
+        </div>
+      </div>
 
-          <div class="plat-field">
-            <label>
-              Bot QQ 号（self_id）
-              <span v-if="onebotView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span>
-            </label>
-            <input v-model="onebotForm.self_id" inputmode="numeric" placeholder="可选；需为正整数 QQ 号">
-          </div>
+      <div class="tbl-wrap">
+        <table id="platform-table">
+          <thead>
+            <tr>
+              <th>配置标识</th>
+              <th>备注名称</th>
+              <th>平台类型</th>
+              <th>连接摘要</th>
+              <th>状态与绑定</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in filteredPlatformViews" :key="p.name">
+              <td><code>{{ p.name }}</code></td>
+              <td>{{ p.display_name || p.name }}</td>
+              <td>
+                <span class="ag-badge is-plat">{{ platformLabel(p.platform) }}</span>
+              </td>
+              <td class="cell-break">
+                <span v-if="p.platform === 'qqbot'" class="muted">
+                  AppID: {{ p.qqbot?.app_id || '未配置' }} ·
+                  {{ p.qqbot?.sandbox ? '沙箱' : '正式' }} ·
+                  密钥: {{ p.qqbot?.client_secret_set ? (p.qqbot.client_secret_masked || '已配置') : '未配置' }}
+                </span>
+                <span v-else class="muted">
+                  QQ: {{ p.onebot?.self_id || '未填' }} ·
+                  {{ p.onebot?.ws_url || '默认 WS' }}
+                  <template v-if="p.onebot?.webui_url"> · WebUI 已配</template>
+                </span>
+              </td>
+              <td>
+                <div class="ag-badges">
+                  <span v-if="p.is_running" class="ag-badge is-active">运行中</span>
+                  <span class="ag-badge" :class="p.ready ? 'is-ok' : 'is-warn'">
+                    {{ p.ready ? '配置就绪' : '待完善' }}
+                  </span>
+                  <span v-if="hasAnyEnv(p)" class="ag-badge is-env">ENV 托管</span>
+                  <span v-if="p.bound_agents?.length" class="ag-badge">
+                    绑定: {{ p.bound_agents.join(', ') }}
+                  </span>
+                </div>
+              </td>
+              <td>
+                <button
+                  type="button"
+                  :disabled="deletingPlatform === p.name"
+                  @click="startQRExisting(p)"
+                >{{ p.platform === 'qqbot' ? '扫码绑定' : '扫码登录' }}</button>
+                <button class="gray" type="button" :disabled="deletingPlatform === p.name" @click="editPlatform(p)">编辑</button>
+                <button class="danger" type="button" :disabled="deletingPlatform === p.name" @click="deletePlatform(p)">删除</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-          <div class="plat-field">
-            <label>WebSocket 地址（ws_url）</label>
-            <input v-model="onebotForm.ws_url" placeholder="如 ws://127.0.0.1:3001">
-          </div>
+      <div v-if="platEditorOpen" ref="platEditorRef" class="subpanel">
+        <div class="editor-head">
+          <h3>{{ platMode === 'create' ? '新增平台连接配置' : `编辑连接配置 · ${platForm.name}` }}</h3>
+          <button class="gray mini-btn" type="button" @click="platEditorOpen = false">收起</button>
+        </div>
 
-          <div class="plat-field">
-            <label>Access Token（当前：{{ onebotTokenLabel }}）</label>
+        <div class="row">
+          <div>
+            <label>配置标识（name）</label>
             <input
-              v-model="onebotForm.access_token"
-              type="password"
-              autocomplete="new-password"
-              :disabled="onebotForm.clear_access_token"
-              placeholder="留空保持现有 Access Token"
+              v-model="platForm.name"
+              :disabled="platMode === 'edit'"
+              placeholder="如 qqbot-prod / napcat-alt"
             >
-            <label class="chk-line">
-              <input v-model="onebotForm.clear_access_token" type="checkbox" @change="onToggleClearOnebotToken">
-              <span>清空已保存的 Access Token</span>
-            </label>
           </div>
-
-          <div class="actions">
-            <button id="onebot-save-btn" type="button" :disabled="savingOneBot" @click="saveOneBot">
-              保存 OneBot 配置
-            </button>
+          <div>
+            <label>备注名称（display_name）</label>
+            <input v-model="platForm.display_name" placeholder="如 正式主号 / 沙箱测试号">
+          </div>
+          <div>
+            <label>平台类型（platform）</label>
+            <select v-model="platForm.platform" :disabled="platMode === 'edit'">
+              <option value="qqbot">qqbot（QQ 官方机器人）</option>
+              <option value="onebot">onebot（OneBot v11 · NapCat）</option>
+            </select>
           </div>
         </div>
 
-        <div class="subpanel plat-cred-box">
-          <div class="plat-card-head">
-            <h3>QQ 官方机器人（OpenAPI v2）</h3>
-            <div class="ag-badges">
-              <span class="ag-badge" :class="qqbotView?.ready ? 'is-ok' : 'is-warn'">
-                {{ qqbotView?.ready ? '配置就绪' : '待完善' }}
-              </span>
-              <span v-if="hasAnyEnv(qqbotView)" class="ag-badge is-env">含 ENV 覆盖</span>
+        <template v-if="platForm.platform === 'onebot'">
+          <div class="row">
+            <div>
+              <label>
+                Bot QQ 号（self_id）
+                <span v-if="editingPlatView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span>
+              </label>
+              <input v-model="platForm.self_id" inputmode="numeric" placeholder="可选；或通过扫码登录自动回填">
+            </div>
+            <div>
+              <label>WebSocket 地址（ws_url）</label>
+              <input v-model="platForm.ws_url" placeholder="如 ws://127.0.0.1:3001">
+            </div>
+            <div>
+              <label>
+                Access Token（当前：{{ platAccessTokenLabel }}）
+                <span v-if="editingPlatView?.env_overridden?.access_token" class="ag-badge is-env inline-badge">ENV 托管</span>
+              </label>
+              <input
+                v-model="platForm.access_token"
+                type="password"
+                autocomplete="new-password"
+                :disabled="platForm.clear_access_token"
+                placeholder="留空保持现有 Access Token"
+              >
+              <label v-if="platMode === 'edit'" class="chk-line">
+                <input v-model="platForm.clear_access_token" type="checkbox" @change="onToggleClearPlatAccessToken">
+                <span>清空已保存的 Access Token</span>
+              </label>
             </div>
           </div>
-          <p class="muted" style="margin-top:4px">
-            缺少字段：{{ qqbotView?.missing_fields?.length ? qqbotView.missing_fields.join('、') : '无' }}
-          </p>
 
-          <div class="plat-field">
-            <label>
-              AppID（app_id）
-              <span v-if="qqbotView?.env_overridden?.app_id" class="ag-badge is-env inline-badge">ENV 托管</span>
-            </label>
-            <input v-model="qqbotForm.app_id" placeholder="QQ 开放平台机器人 AppID">
+          <div class="row">
+            <div>
+              <label>NapCat WebUI 地址（用于台内扫码登录）</label>
+              <input v-model="platForm.webui_url" placeholder="如 http://127.0.0.1:6099（可选）">
+            </div>
+            <div>
+              <label>
+                NapCat WebUI Token（当前：{{ platWebUITokenLabel }}）
+                <span v-if="editingPlatView?.env_overridden?.webui_token" class="ag-badge is-env inline-badge">ENV 托管</span>
+              </label>
+              <input
+                v-model="platForm.webui_token"
+                type="password"
+                autocomplete="new-password"
+                :disabled="platForm.clear_webui_token"
+                placeholder="留空保持现有 WebUI Token"
+              >
+            </div>
+            <div v-if="platMode === 'edit'" class="chk-col">
+              <label>WebUI Token 清理</label>
+              <label class="chk-line">
+                <input v-model="platForm.clear_webui_token" type="checkbox" @change="onToggleClearWebUIToken">
+                <span>清空已保存的 WebUI Token</span>
+              </label>
+            </div>
           </div>
+        </template>
 
-          <div class="plat-field">
-            <label>
-              Client Secret（当前：{{ qqbotSecretLabel }}）
-              <span v-if="qqbotView?.env_overridden?.client_secret" class="ag-badge is-env inline-badge">ENV 托管</span>
-            </label>
-            <input
-              v-model="qqbotForm.client_secret"
-              type="password"
-              autocomplete="new-password"
-              :disabled="qqbotForm.clear_client_secret"
-              placeholder="留空保持现有 Client Secret"
-            >
+        <template v-else>
+          <div class="row">
+            <div>
+              <label>
+                AppID（app_id）
+                <span v-if="editingPlatView?.env_overridden?.app_id" class="ag-badge is-env inline-badge">ENV 托管</span>
+              </label>
+              <input v-model="platForm.app_id" placeholder="QQ 开放平台机器人 AppID">
+            </div>
+            <div>
+              <label>
+                Client Secret（当前：{{ platQQSecretLabel }}）
+                <span v-if="editingPlatView?.env_overridden?.client_secret" class="ag-badge is-env inline-badge">ENV 托管</span>
+              </label>
+              <input
+                v-model="platForm.client_secret"
+                type="password"
+                autocomplete="new-password"
+                :disabled="platForm.clear_client_secret"
+                placeholder="留空保持现有 Client Secret"
+              >
+              <label v-if="platMode === 'edit'" class="chk-line">
+                <input v-model="platForm.clear_client_secret" type="checkbox" @change="onToggleClearQQSecret">
+                <span>清空已保存的 Client Secret</span>
+              </label>
+            </div>
+            <div class="chk-col">
+              <label>运行环境</label>
+              <label class="chk-line">
+                <input v-model="platForm.sandbox" type="checkbox">
+                <span>启用沙箱环境（sandbox）</span>
+              </label>
+            </div>
+          </div>
+        </template>
+
+        <div class="actions">
+          <button type="button" :disabled="savingPlatform" @click="savePlatform">
+            {{ platMode === 'create' ? '创建平台配置' : '保存平台配置' }}
+          </button>
+          <button class="gray" type="button" @click="platEditorOpen = false">取消</button>
+        </div>
+      </div>
+
+      <div v-if="qrCreateFormOpen" class="subpanel">
+        <div class="editor-head">
+          <h3>QQBot 扫码一键新建配置</h3>
+          <button class="gray mini-btn" type="button" @click="qrCreateFormOpen = false">收起</button>
+        </div>
+        <div class="row">
+          <div>
+            <label>新配置标识（name）</label>
+            <input v-model="qrCreateForm.name" placeholder="如 qqbot-main">
+          </div>
+          <div>
+            <label>备注名称（display_name）</label>
+            <input v-model="qrCreateForm.display_name" placeholder="如 正式主号">
+          </div>
+          <div class="chk-col">
+            <label>运行环境</label>
             <label class="chk-line">
-              <input v-model="qqbotForm.clear_client_secret" type="checkbox" @change="onToggleClearQQBotSecret">
-              <span>清空已保存的 Client Secret</span>
+              <input v-model="qrCreateForm.sandbox" type="checkbox">
+              <span>启用沙箱环境（sandbox）</span>
             </label>
           </div>
-
-          <label class="chk-line" style="margin-top:10px">
-            <input v-model="qqbotForm.sandbox" type="checkbox">
-            <span>启用沙箱环境（sandbox）</span>
-          </label>
-
-          <div class="actions">
-            <button id="qqbot-save-btn" type="button" :disabled="savingQQBot" @click="saveQQBot">
-              保存 QQ 官方机器人配置
-            </button>
-          </div>
+        </div>
+        <div class="actions">
+          <button type="button" :disabled="qrLoading" @click="submitQRCreate">生成绑定二维码</button>
+          <button class="gray" type="button" @click="qrCreateFormOpen = false">取消</button>
         </div>
       </div>
     </div>
+
+    <QRConnectModal
+      :open="qrModalOpen"
+      :session="qrSession"
+      :loading="qrLoading"
+      :error-msg="qrError"
+      @close="onQRModalClose"
+      @retry="retryQR"
+      @succeeded="onQRSucceeded"
+    />
   </section>
 </template>
 
 <script setup>
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { api, flash } from '../../composables/useApi.js'
+import QRConnectModal from '../QRConnectModal.vue'
 import {
   markRestartRequired,
   parseNonNegInt,
   parseOptionalFloat,
+  platformLabel,
 } from '../../composables/useRestart.js'
 
 const models = ref([])
@@ -312,29 +463,68 @@ const settingsForm = reactive({
 const savingSettings = ref(false)
 
 const platformViews = ref([])
-const savingOneBot = ref(false)
-const savingQQBot = ref(false)
+const platformFilter = ref('all')
+const platEditorOpen = ref(false)
+const platMode = ref('create')
+const platEditorRef = ref(null)
+const savingPlatform = ref(false)
+const deletingPlatform = ref('')
 
-const onebotForm = reactive({
+const platForm = reactive({
+  name: '',
+  display_name: '',
+  platform: 'qqbot',
   self_id: '',
-  ws_url: '',
+  ws_url: 'ws://127.0.0.1:3001',
   access_token: '',
   clear_access_token: false,
-})
-
-const qqbotForm = reactive({
+  webui_url: '',
+  webui_token: '',
+  clear_webui_token: false,
   app_id: '',
   client_secret: '',
   clear_client_secret: false,
   sandbox: false,
 })
 
-const onebotView = computed(() =>
-  platformViews.value.find(v => v.platform === 'onebot') || null,
+const qrCreateFormOpen = ref(false)
+const qrCreateForm = reactive({
+  name: '',
+  display_name: '',
+  sandbox: false,
+})
+const qrModalOpen = ref(false)
+const qrLoading = ref(false)
+const qrSession = ref(null)
+const qrError = ref('')
+let lastQRAction = null
+
+const filteredPlatformViews = computed(() => {
+  if (platformFilter.value === 'all') return platformViews.value
+  return platformViews.value.filter(v => v.platform === platformFilter.value)
+})
+
+const editingPlatView = computed(() =>
+  platMode.value === 'edit' ? platformViews.value.find(v => v.name === platForm.name) || null : null,
 )
-const qqbotView = computed(() =>
-  platformViews.value.find(v => v.platform === 'qqbot') || null,
-)
+
+const platAccessTokenLabel = computed(() => {
+  const ob = editingPlatView.value?.onebot
+  if (!ob) return '未配置'
+  return ob.access_token_set ? (ob.access_token_masked || '已配置') : '未配置'
+})
+
+const platWebUITokenLabel = computed(() => {
+  const ob = editingPlatView.value?.onebot
+  if (!ob) return '未配置'
+  return ob.webui_token_set ? (ob.webui_token_masked || '已配置') : '未配置'
+})
+
+const platQQSecretLabel = computed(() => {
+  const qb = editingPlatView.value?.qqbot
+  if (!qb) return '未配置'
+  return qb.client_secret_set ? (qb.client_secret_masked || '已配置') : '未配置'
+})
 
 const embeddingModelOptions = computed(() => {
   const opts = models.value.map(m => ({
@@ -362,17 +552,7 @@ const modelKeyPlaceholder = computed(() => {
   return '留空保持未配置，或输入新 API Key'
 })
 
-const onebotTokenLabel = computed(() => {
-  const ob = onebotView.value?.onebot
-  if (!ob) return '未知'
-  return ob.access_token_set ? (ob.access_token_masked || '已配置') : '未配置'
-})
-
-const qqbotSecretLabel = computed(() => {
-  const qb = qqbotView.value?.qqbot
-  if (!qb) return '未知'
-  return qb.client_secret_set ? (qb.client_secret_masked || '已配置') : '未配置'
-})
+// 已由 platAccessTokenLabel / platQQSecretLabel 替代
 
 function hasAnyEnv(view) {
   const map = view?.env_overridden
@@ -390,20 +570,6 @@ function applySettings(st) {
 
 function applyPlatformViews(items) {
   platformViews.value = Array.isArray(items) ? items : []
-  const ob = onebotView.value?.onebot
-  if (ob) {
-    onebotForm.self_id = ob.self_id || ''
-    onebotForm.ws_url = ob.ws_url || ''
-    onebotForm.access_token = ''
-    onebotForm.clear_access_token = false
-  }
-  const qb = qqbotView.value?.qqbot
-  if (qb) {
-    qqbotForm.app_id = qb.app_id || ''
-    qqbotForm.client_secret = ''
-    qqbotForm.clear_client_secret = false
-    qqbotForm.sandbox = !!qb.sandbox
-  }
 }
 
 async function loadAll(quiet = true) {
@@ -466,15 +632,207 @@ function onToggleClearModelKey() {
   }
 }
 
-function onToggleClearOnebotToken() {
-  if (onebotForm.clear_access_token) {
-    onebotForm.access_token = ''
+function onToggleClearPlatAccessToken() {
+  if (platForm.clear_access_token) platForm.access_token = ''
+}
+
+function onToggleClearWebUIToken() {
+  if (platForm.clear_webui_token) platForm.webui_token = ''
+}
+
+function onToggleClearQQSecret() {
+  if (platForm.clear_client_secret) platForm.client_secret = ''
+}
+
+function startCreatePlatform() {
+  qrCreateFormOpen.value = false
+  platMode.value = 'create'
+  platForm.name = ''
+  platForm.display_name = ''
+  platForm.platform = 'qqbot'
+  platForm.self_id = ''
+  platForm.ws_url = 'ws://127.0.0.1:3001'
+  platForm.access_token = ''
+  platForm.clear_access_token = false
+  platForm.webui_url = ''
+  platForm.webui_token = ''
+  platForm.clear_webui_token = false
+  platForm.app_id = ''
+  platForm.client_secret = ''
+  platForm.clear_client_secret = false
+  platForm.sandbox = false
+  platEditorOpen.value = true
+  nextTick(() => {
+    platEditorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+}
+
+function editPlatform(p) {
+  qrCreateFormOpen.value = false
+  platMode.value = 'edit'
+  platForm.name = p.name || ''
+  platForm.display_name = p.display_name || ''
+  platForm.platform = p.platform || 'onebot'
+  platForm.self_id = p.onebot?.self_id || ''
+  platForm.ws_url = p.onebot?.ws_url || 'ws://127.0.0.1:3001'
+  platForm.access_token = ''
+  platForm.clear_access_token = false
+  platForm.webui_url = p.onebot?.webui_url || ''
+  platForm.webui_token = ''
+  platForm.clear_webui_token = false
+  platForm.app_id = p.qqbot?.app_id || ''
+  platForm.client_secret = ''
+  platForm.clear_client_secret = false
+  platForm.sandbox = !!p.qqbot?.sandbox
+  platEditorOpen.value = true
+  nextTick(() => {
+    platEditorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+}
+
+async function savePlatform() {
+  const name = platForm.name.trim()
+  if (!name) return flash('请填写配置标识（name）')
+
+  const payload = {
+    name,
+    display_name: platForm.display_name.trim(),
+    platform: platForm.platform,
+    self_id: platForm.self_id.trim(),
+    ws_url: platForm.ws_url.trim(),
+    access_token: platForm.clear_access_token ? '' : platForm.access_token.trim(),
+    clear_access_token: !!platForm.clear_access_token,
+    webui_url: platForm.webui_url.trim(),
+    webui_token: platForm.clear_webui_token ? '' : platForm.webui_token.trim(),
+    clear_webui_token: !!platForm.clear_webui_token,
+    app_id: platForm.app_id.trim(),
+    client_secret: platForm.clear_client_secret ? '' : platForm.client_secret.trim(),
+    clear_client_secret: !!platForm.clear_client_secret,
+    sandbox: !!platForm.sandbox,
+  }
+
+  savingPlatform.value = true
+  try {
+    if (platMode.value === 'create') {
+      await api('/platforms/configs', { method: 'POST', body: payload })
+      await loadAll(true)
+      platEditorOpen.value = false
+      flash(`平台配置「${name}」已创建`, true)
+    } else {
+      const res = await api('/platforms/configs/' + encodeURIComponent(name), {
+        method: 'PUT',
+        body: payload,
+      })
+      await loadAll(true)
+      platEditorOpen.value = false
+      if (res?.restart_required) {
+        markRestartRequired(`修改了平台连接配置「${name}」`)
+        flash(`配置「${name}」已保存，请点击顶部「立即优雅重启」使连接器重连生效`, true)
+      } else {
+        flash(`配置「${name}」已保存`, true)
+      }
+    }
+  } catch (e) {
+    flash(e.message)
+  } finally {
+    savingPlatform.value = false
   }
 }
 
-function onToggleClearQQBotSecret() {
-  if (qqbotForm.clear_client_secret) {
-    qqbotForm.client_secret = ''
+async function deletePlatform(p) {
+  if (deletingPlatform.value) return
+  if (!window.confirm(`确认删除平台配置「${p.display_name || p.name}」（${p.name}）吗？\n若正被任何智能体引用或运行中，删除将被安全拦截。`)) {
+    return
+  }
+  deletingPlatform.value = p.name
+  try {
+    await api('/platforms/configs/' + encodeURIComponent(p.name), { method: 'DELETE' })
+    if (platEditorOpen.value && platForm.name === p.name) {
+      platEditorOpen.value = false
+    }
+    await loadAll(true)
+    flash(`已删除平台配置「${p.name}」`, true)
+  } catch (e) {
+    flash(e.message)
+  } finally {
+    deletingPlatform.value = ''
+  }
+}
+
+function startQRCreate() {
+  platEditorOpen.value = false
+  qrCreateForm.name = ''
+  qrCreateForm.display_name = ''
+  qrCreateForm.sandbox = false
+  qrCreateFormOpen.value = true
+}
+
+async function submitQRCreate() {
+  const name = qrCreateForm.name.trim()
+  if (!name) return flash('请填写新配置标识（name）')
+  await launchQRSession(() => api('/platforms/qr/start', {
+    method: 'POST',
+    body: {
+      mode: 'create',
+      name,
+      display_name: qrCreateForm.display_name.trim(),
+      platform: 'qqbot',
+      sandbox: !!qrCreateForm.sandbox,
+    },
+  }))
+}
+
+async function startQRExisting(p) {
+  if (p.platform === 'onebot' && !p.onebot?.webui_url) {
+    editPlatform(p)
+    return flash('请先填写 NapCat WebUI 地址并保存后再发起扫码登录')
+  }
+  await launchQRSession(() => api('/platforms/configs/' + encodeURIComponent(p.name) + '/qr/start', {
+    method: 'POST',
+    body: {},
+  }))
+}
+
+async function launchQRSession(fetcher) {
+  lastQRAction = fetcher
+  qrModalOpen.value = true
+  qrLoading.value = true
+  qrSession.value = null
+  qrError.value = ''
+  try {
+    const sess = await fetcher()
+    qrSession.value = sess
+  } catch (e) {
+    qrError.value = e?.message || '发起扫码失败'
+  } finally {
+    qrLoading.value = false
+  }
+}
+
+function retryQR() {
+  if (lastQRAction) {
+    launchQRSession(lastQRAction)
+  }
+}
+
+function onQRModalClose() {
+  qrModalOpen.value = false
+  qrSession.value = null
+  qrError.value = ''
+}
+
+async function onQRSucceeded(res) {
+  qrCreateFormOpen.value = false
+  await loadAll(true)
+  setTimeout(() => {
+    qrModalOpen.value = false
+    qrSession.value = null
+  }, 600)
+  if (res?.restart_required) {
+    markRestartRequired(`通过扫码更新了运行中配置「${res.config_name}」`)
+    flash(`扫码成功，已更新配置「${res.config_name}」；请点击顶部「立即优雅重启」生效`, true)
+  } else {
+    flash(`扫码成功，配置「${res?.config_name || ''}」已就绪`, true)
   }
 }
 
@@ -602,57 +960,7 @@ async function saveSettings() {
   }
 }
 
-async function saveOneBot() {
-  savingOneBot.value = true
-  try {
-    const res = await api('/platforms/configs/onebot', {
-      method: 'PUT',
-      body: {
-        self_id: onebotForm.self_id.trim(),
-        ws_url: onebotForm.ws_url.trim(),
-        access_token: onebotForm.clear_access_token ? '' : onebotForm.access_token.trim(),
-        clear_access_token: !!onebotForm.clear_access_token,
-      },
-    })
-    await loadAll(true)
-    if (res?.restart_required) {
-      markRestartRequired('修改了 OneBot 平台连接配置')
-      flash('OneBot 连接配置已保存，请点击顶部「立即优雅重启」使连接器重连生效', true)
-    } else {
-      flash('OneBot 连接配置已保存', true)
-    }
-  } catch (e) {
-    flash(e.message)
-  } finally {
-    savingOneBot.value = false
-  }
-}
-
-async function saveQQBot() {
-  savingQQBot.value = true
-  try {
-    const res = await api('/platforms/configs/qqbot', {
-      method: 'PUT',
-      body: {
-        app_id: qqbotForm.app_id.trim(),
-        client_secret: qqbotForm.clear_client_secret ? '' : qqbotForm.client_secret.trim(),
-        clear_client_secret: !!qqbotForm.clear_client_secret,
-        sandbox: !!qqbotForm.sandbox,
-      },
-    })
-    await loadAll(true)
-    if (res?.restart_required) {
-      markRestartRequired('修改了 QQ 官方机器人连接配置')
-      flash('QQ 官方机器人配置已保存，请点击顶部「立即优雅重启」使连接器重连生效', true)
-    } else {
-      flash('QQ 官方机器人配置已保存', true)
-    }
-  } catch (e) {
-    flash(e.message)
-  } finally {
-    savingQQBot.value = false
-  }
-}
+// 已合并到 savePlatform / startQRExisting
 
 onMounted(() => {
   loadAll(true)

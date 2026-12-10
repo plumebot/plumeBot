@@ -42,9 +42,10 @@ func (h *AgentHandler) list(c *gin.Context) {
 		items = append(items, toAgentProfileViewDTO(it))
 	}
 	ok(c, response.AgentList{
-		Items:           items,
-		ActiveAgent:     res.ActiveAgent,
-		RuntimePlatform: res.RuntimePlatform,
+		Items:                 items,
+		ActiveAgent:           res.ActiveAgent,
+		RuntimePlatform:       res.RuntimePlatform,
+		RuntimePlatformConfig: res.RuntimePlatformConfig,
 	})
 }
 
@@ -128,17 +129,18 @@ func toAgentEntity(name string, req request.UpsertAgent) entity.AgentProfile {
 		}
 	}
 	return entity.AgentProfile{
-		Name:         name,
-		DisplayName:  req.DisplayName,
-		Description:  req.Description,
-		SystemPrompt: req.SystemPrompt,
-		Platform:     req.Platform,
-		ChatModel:    req.ChatModel,
-		VisionModel:  req.VisionModel,
-		Temperature:  req.Temperature,
-		MaxTokens:    req.MaxTokens,
-		ToolsEnabled: req.ToolsEnabled,
-		Prompt:       prompt,
+		Name:           name,
+		DisplayName:    req.DisplayName,
+		Description:    req.Description,
+		SystemPrompt:   req.SystemPrompt,
+		Platform:       req.Platform,
+		PlatformConfig: req.PlatformConfig,
+		ChatModel:      req.ChatModel,
+		VisionModel:    req.VisionModel,
+		Temperature:    req.Temperature,
+		MaxTokens:      req.MaxTokens,
+		ToolsEnabled:   req.ToolsEnabled,
+		Prompt:         prompt,
 	}
 }
 
@@ -146,19 +148,22 @@ func toAgentProfileViewDTO(v entity.AgentProfileView) response.AgentProfileView 
 	tools := make([]string, len(v.ToolsEnabled))
 	copy(tools, v.ToolsEnabled)
 	return response.AgentProfileView{
-		Name:           v.Name,
-		DisplayName:    v.DisplayName,
-		Description:    v.Description,
-		SystemPrompt:   v.SystemPrompt,
-		IsActive:       v.IsActive,
-		Platform:       v.Platform,
-		ActivePlatform: v.ActivePlatform,
-		RestartPending: v.RestartPending,
-		ChatModel:      v.ChatModel,
-		VisionModel:    v.VisionModel,
-		Temperature:    v.Temperature,
-		MaxTokens:      v.MaxTokens,
-		ToolsEnabled:   tools,
+		Name:                      v.Name,
+		DisplayName:               v.DisplayName,
+		Description:               v.Description,
+		SystemPrompt:              v.SystemPrompt,
+		IsActive:                  v.IsActive,
+		Platform:                  v.Platform,
+		ActivePlatform:            v.ActivePlatform,
+		PlatformConfig:            v.PlatformConfig,
+		PlatformConfigDisplayName: v.PlatformConfigDisplayName,
+		ActivePlatformConfig:      v.ActivePlatformConfig,
+		RestartPending:            v.RestartPending,
+		ChatModel:                 v.ChatModel,
+		VisionModel:               v.VisionModel,
+		Temperature:               v.Temperature,
+		MaxTokens:                 v.MaxTokens,
+		ToolsEnabled:              tools,
 		Prompt: response.AgentPromptConfig{
 			FactsPerMember:       v.Prompt.FactsPerMember,
 			JargonCap:            v.Prompt.JargonCap,

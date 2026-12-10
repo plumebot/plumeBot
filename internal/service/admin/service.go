@@ -31,6 +31,28 @@ func WithPlatformDefaults(onebot entity.OneBotPlatformConfig, qqbot entity.QQBot
 		s.seedOneBot = onebot
 		s.seedQQBot = qqbot
 		s.runtimePlatform = strings.TrimSpace(runtimePlatform)
+		if s.runtimePlatformConfig == "" && s.runtimePlatform != "" {
+			s.runtimePlatformConfig = s.runtimePlatform
+		}
+	}
+}
+
+func WithRuntimePlatformConfig(name string) Option {
+	return func(s *Service) {
+		s.runtimePlatformConfig = strings.TrimSpace(name)
+	}
+}
+
+func WithQRProviders(providers ...domain.QRConnectProvider) Option {
+	return func(s *Service) {
+		if s.qrProviders == nil {
+			s.qrProviders = make(map[string]domain.QRConnectProvider)
+		}
+		for _, p := range providers {
+			if p != nil && strings.TrimSpace(p.Platform()) != "" {
+				s.qrProviders[strings.TrimSpace(p.Platform())] = p
+			}
+		}
 	}
 }
 
@@ -70,12 +92,15 @@ type Service struct {
 	sum              domain.SessionSummaryReader
 	reloader         domain.AgentRuntimeReloader
 	mgr              *jwt.Manager
-	seedOneBot       entity.OneBotPlatformConfig
-	seedQQBot        entity.QQBotPlatformConfig
-	runtimePlatform  string
-	envLookup        func(string) string
+	seedOneBot            entity.OneBotPlatformConfig
+	seedQQBot             entity.QQBotPlatformConfig
+	runtimePlatform       string
+	runtimePlatformConfig string
+	envLookup             func(string) string
 	availableTools   []entity.AvailableTool
 	availableToolSet map[string]struct{}
+	qrProviders      map[string]domain.QRConnectProvider
+	qrMgr            *qrSessionManager
 }
 
 func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manager, opts ...Option) *Service {
@@ -89,6 +114,8 @@ func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manage
 		envLookup:        os.Getenv,
 		availableTools:   defTools,
 		availableToolSet: buildToolSet(defTools),
+		qrProviders:      make(map[string]domain.QRConnectProvider),
+		qrMgr:            newQRSessionManager(maxActiveQRSessions, defaultQRSessionTTL),
 	}
 	for _, opt := range opts {
 		if opt != nil {

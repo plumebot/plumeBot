@@ -595,3 +595,37 @@ func TestLookupModelAPIKeyEnvPOSIXFallback(t *testing.T) {
 		t.Fatalf("精确变量名应优先于下划线兼容变量, 实际 %q", got)
 	}
 }
+
+func TestLookupPlatformConfigEnv(t *testing.T) {
+	envs := map[string]string{
+		EnvQQBotAppID:                  "legacy-appid",
+		"PLUMEBOT_QQBOT_APPID_QQBOT":   "named-default-appid",
+		"PLUMEBOT_QQBOT_APPID_PROD_01": "prod-appid",
+		EnvSelfID:                      "10001",
+		"PLUMEBOT_SELFID_NAPCAT_ALT":   "20002",
+	}
+	lookup := func(k string) string { return envs[k] }
+
+	// 1. 同名配置优先匹配按名变量。
+	if val, envName := LookupPlatformConfigEnv(EnvQQBotAppIDPrefix, "qqbot", EnvQQBotAppID, "qqbot", lookup); val != "named-default-appid" || envName != "PLUMEBOT_QQBOT_APPID_QQBOT" {
+		t.Fatalf("默认配置应优先按名变量, 实际 val=%q env=%q", val, envName)
+	}
+
+	// 2. 归一化匹配（prod-01 -> PROD_01）。
+	if val, envName := LookupPlatformConfigEnv(EnvQQBotAppIDPrefix, "prod-01", EnvQQBotAppID, "qqbot", lookup); val != "prod-appid" || envName != "PLUMEBOT_QQBOT_APPID_PROD_01" {
+		t.Fatalf("归一化按名变量未命中, 实际 val=%q env=%q", val, envName)
+	}
+
+	// 3. 新建其他配置名绝不回退旧全局环境变量。
+	if val, envName := LookupPlatformConfigEnv(EnvQQBotAppIDPrefix, "qqbot-other", EnvQQBotAppID, "qqbot", lookup); val != "" || envName != "" {
+		t.Fatalf("非默认配置不应串扰旧全局环境变量, 实际 val=%q env=%q", val, envName)
+	}
+
+	// 4. 默认配置未设按名变量时，回退旧全局环境变量。
+	if val, envName := LookupPlatformConfigEnv(EnvSelfIDPrefix, "onebot", EnvSelfID, "onebot", lookup); val != "10001" || envName != EnvSelfID {
+		t.Fatalf("默认配置应回退旧全局环境变量, 实际 val=%q env=%q", val, envName)
+	}
+	if val, envName := LookupPlatformConfigEnv(EnvSelfIDPrefix, "napcat-alt", EnvSelfID, "onebot", lookup); val != "20002" || envName != "PLUMEBOT_SELFID_NAPCAT_ALT" {
+		t.Fatalf("napcat-alt 应命中自身按名变量, 实际 val=%q env=%q", val, envName)
+	}
+}

@@ -118,9 +118,16 @@ func newDefaultConnectorRegistry() (*ConnectorRegistry, error) {
 	return reg, nil
 }
 
-// seedAndLoadPlatformConfigs 初始化平台配置表并叠加环境变量。
-func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *config.Config) error {
+// seedPlatformConfigsIfEmpty 在配置池为空时从 config.yaml 无感导入默认 onebot 与 qqbot 配置。
+func seedPlatformConfigsIfEmpty(ctx context.Context, store domain.Storage, cfg *config.Config) error {
 	if store == nil || cfg == nil {
+		return nil
+	}
+	existing, err := store.ListPlatformConfigs(ctx)
+	if err != nil {
+		return fmt.Errorf("读取平台配置列表失败: %w", err)
+	}
+	if len(existing) > 0 {
 		return nil
 	}
 
@@ -131,7 +138,9 @@ func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *
 	}
 	seeds := []entity.PlatformConfig{
 		{
-			Platform: entity.PlatformOneBot,
+			Name:        entity.PlatformOneBot,
+			DisplayName: "默认 OneBot (NapCat)",
+			Platform:    entity.PlatformOneBot,
 			OneBot: entity.OneBotPlatformConfig{
 				SelfID:      strings.TrimSpace(raw.Bot.SelfID),
 				WsURL:       onebotWsURL,
@@ -139,7 +148,9 @@ func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *
 			},
 		},
 		{
-			Platform: entity.PlatformQQBot,
+			Name:        entity.PlatformQQBot,
+			DisplayName: "默认 QQ 官方机器人",
+			Platform:    entity.PlatformQQBot,
 			QQBot: entity.QQBotPlatformConfig{
 				AppID:        strings.TrimSpace(raw.QQBot.AppID),
 				ClientSecret: strings.TrimSpace(raw.QQBot.ClientSecret),
@@ -151,53 +162,89 @@ func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *
 	for _, item := range seeds {
 		seeded, err := store.SeedPlatformConfigIfNotExists(ctx, item)
 		if err != nil {
-			return fmt.Errorf("seed %s 平台配置失败: %w", item.Platform, err)
+			return fmt.Errorf("seed %s 平台配置失败: %w", item.Name, err)
 		}
 		if seeded {
-			logger.Info("已从配置文件无感导入平台连接配置", logger.S("platform", item.Platform))
+			logger.Info("已从配置文件无感导入平台连接配置",
+				logger.S("config", item.Name),
+				logger.S("platform", item.Platform))
 		}
-	}
-
-	obCfg, err := store.GetPlatformConfig(ctx, entity.PlatformOneBot)
-	if err != nil {
-		return fmt.Errorf("读取 onebot 平台配置失败: %w", err)
-	}
-	qbCfg, err := store.GetPlatformConfig(ctx, entity.PlatformQQBot)
-	if err != nil {
-		return fmt.Errorf("读取 qqbot 平台配置失败: %w", err)
-	}
-
-	ob := obCfg.OneBot
-	if strings.TrimSpace(ob.WsURL) == "" {
-		ob.WsURL = config.DefaultWsURL
-	}
-	if envSelfID := strings.TrimSpace(os.Getenv(config.EnvSelfID)); envSelfID != "" {
-		ob.SelfID = envSelfID
-	}
-
-	qb := qbCfg.QQBot
-	if envAppID := strings.TrimSpace(os.Getenv(config.EnvQQBotAppID)); envAppID != "" {
-		qb.AppID = envAppID
-	}
-	if envSecret := strings.TrimSpace(os.Getenv(config.EnvQQBotSecret)); envSecret != "" {
-		qb.ClientSecret = envSecret
-	}
-
-	cfg.Bot.SelfID = ob.SelfID
-	cfg.Onebot = config.OnebotConfig{
-		WsURL:       ob.WsURL,
-		AccessToken: ob.AccessToken,
-	}
-	cfg.QQBot = config.QQBotConfig{
-		AppID:        qb.AppID,
-		ClientSecret: qb.ClientSecret,
-		Sandbox:      qb.Sandbox,
 	}
 	return nil
 }
 
-// peekAgentPlatform 只读解析启动期当前 Agent 的目标平台。
-func peekAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfgPlatform string) (platform string, fromDB bool, err error) {
+// loadPlatformConfigByName 按具名配置加载连接参数并叠加按配置名隔离的环境变量。
+func loadPlatformConfigByName(ctx context.Context, store domain.Storage, cfg *config.Config, configName string) (string, error) {
+	if store == nil || cfg == nil {
+		return "", nil
+	}
+	target := strings.TrimSpace(configName)
+	if target == "" {
+		target = strings.TrimSpace(cfg.Bot.Platform)
+	}
+	if target == "" {
+		target = config.DefaultBotPlatform
+	}
+
+	pc, err := store.GetPlatformConfig(ctx, target)
+	if err != nil {
+		return "", fmt.Errorf("读取平台配置 %q 失败: %w", target, err)
+	}
+	applyPlatformConfigToRuntime(cfg, *pc)
+	return pc.Platform, nil
+}
+
+func applyPlatformConfigToRuntime(cfg *config.Config, pc entity.PlatformConfig) {
+	name := strings.TrimSpace(pc.Name)
+	switch pc.Platform {
+	case entity.PlatformOneBot:
+		ob := pc.OneBot
+		if strings.TrimSpace(ob.WsURL) == "" {
+			ob.WsURL = config.DefaultWsURL
+		}
+		if envSelfID, _ := config.LookupPlatformConfigEnv(config.EnvSelfIDPrefix, name, config.EnvSelfID, entity.PlatformOneBot, os.Getenv); envSelfID != "" {
+			ob.SelfID = envSelfID
+		}
+		if envToken, _ := config.LookupPlatformConfigEnv(config.EnvOneBotTokenPrefix, name, "", "", os.Getenv); envToken != "" {
+			ob.AccessToken = envToken
+		}
+		cfg.Bot.SelfID = ob.SelfID
+		cfg.Onebot = config.OnebotConfig{
+			WsURL:       ob.WsURL,
+			AccessToken: ob.AccessToken,
+		}
+	case entity.PlatformQQBot:
+		qb := pc.QQBot
+		if envAppID, _ := config.LookupPlatformConfigEnv(config.EnvQQBotAppIDPrefix, name, config.EnvQQBotAppID, entity.PlatformQQBot, os.Getenv); envAppID != "" {
+			qb.AppID = envAppID
+		}
+		if envSecret, _ := config.LookupPlatformConfigEnv(config.EnvQQBotSecretPrefix, name, config.EnvQQBotSecret, entity.PlatformQQBot, os.Getenv); envSecret != "" {
+			qb.ClientSecret = envSecret
+		}
+		cfg.QQBot = config.QQBotConfig{
+			AppID:        qb.AppID,
+			ClientSecret: qb.ClientSecret,
+			Sandbox:      qb.Sandbox,
+		}
+	}
+}
+
+// seedAndLoadPlatformConfigs 初始化平台配置池并加载默认 onebot/qqbot 环境变量视图。
+func seedAndLoadPlatformConfigs(ctx context.Context, store domain.Storage, cfg *config.Config) error {
+	if err := seedPlatformConfigsIfEmpty(ctx, store, cfg); err != nil {
+		return err
+	}
+	if obCfg, err := store.GetPlatformConfig(ctx, entity.PlatformOneBot); err == nil {
+		applyPlatformConfigToRuntime(cfg, *obCfg)
+	}
+	if qbCfg, err := store.GetPlatformConfig(ctx, entity.PlatformQQBot); err == nil {
+		applyPlatformConfigToRuntime(cfg, *qbCfg)
+	}
+	return nil
+}
+
+// peekAgentPlatform 只读解析启动期当前 Agent 的目标平台与具名配置名。
+func peekAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfgPlatform string) (platform string, configName string, fromDB bool, err error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
 		agentName = config.DefaultAgentName
@@ -210,63 +257,77 @@ func peekAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfg
 		if initPlatform == "" {
 			initPlatform = config.DefaultBotPlatform
 		}
-		if !isSupportedPlatform(initPlatform) {
-			return "", false, fmt.Errorf("bot.platform 非法 %q（仅允许 %s）", initPlatform, strings.Join(supportedPlatforms, " 或 "))
+		if pc, pcErr := store.GetPlatformConfig(ctx, initPlatform); pcErr == nil {
+			return pc.Platform, pc.Name, false, nil
 		}
-		return initPlatform, false, nil
+		if !isSupportedPlatform(initPlatform) {
+			return "", "", false, fmt.Errorf("bot.platform 非法 %q（仅允许 %s）", initPlatform, strings.Join(supportedPlatforms, " 或 "))
+		}
+		return initPlatform, initPlatform, false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("读取 Agent 平台绑定失败: %w", err)
+		return "", "", false, fmt.Errorf("读取 Agent 平台绑定失败: %w", err)
 	}
 
 	dbPlatform := strings.TrimSpace(existing.Platform)
-	if !isSupportedPlatform(dbPlatform) {
-		return "", false, fmt.Errorf("DB agent_platform 表中平台 %q 不受支持（仅允许 %s）", existing.Platform, strings.Join(supportedPlatforms, " 或 "))
+	dbConfig := strings.TrimSpace(existing.PlatformConfig)
+	if dbConfig == "" {
+		dbConfig = dbPlatform
 	}
-	if cfgPlatform != "" && cfgPlatform != dbPlatform {
+	if pc, pcErr := store.GetPlatformConfig(ctx, dbConfig); pcErr == nil {
+		dbPlatform = pc.Platform
+		dbConfig = pc.Name
+	} else if !errors.Is(pcErr, entity.ErrNotFound) {
+		return "", "", true, fmt.Errorf("读取平台配置 %q 失败: %w", dbConfig, pcErr)
+	}
+	if !isSupportedPlatform(dbPlatform) {
+		return "", "", false, fmt.Errorf("DB agent_platform 表中平台 %q 不受支持（仅允许 %s）", existing.Platform, strings.Join(supportedPlatforms, " 或 "))
+	}
+	if cfgPlatform != "" && cfgPlatform != dbPlatform && cfgPlatform != dbConfig {
 		logger.Warn("Agent 平台绑定以 DB agent_platform 表为准，如需切换请使用 --bind-platform 或管理接口",
 			logger.S("agent", agentName),
 			logger.S("db_platform", dbPlatform),
+			logger.S("db_config", dbConfig),
 			logger.S("config_platform", cfgPlatform))
 	}
-	return dbPlatform, true, nil
+	return dbPlatform, dbConfig, true, nil
 }
 
-// activateAgentPlatform 在连接器校验通过后落库激活平台并清理残留定时计划。
-func activateAgentPlatform(ctx context.Context, store domain.Storage, agentName, platform string) (seeded bool, clearedSchedules int64, err error) {
+// activateAgentPlatform 在连接器校验通过后落库激活配置并清理残留定时计划。
+func activateAgentPlatform(ctx context.Context, store domain.Storage, agentName, targetConfig string) (seeded bool, clearedSchedules int64, err error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
 		agentName = config.DefaultAgentName
 	}
-	seeded, cleared, err := store.ActivateAgentPlatform(ctx, agentName, platform)
+	seeded, cleared, err := store.ActivateAgentPlatform(ctx, agentName, targetConfig)
 	if err != nil {
 		return false, 0, fmt.Errorf("激活 Agent 平台绑定失败: %w", err)
 	}
 	if seeded {
 		logger.Info("已 seed Agent 平台绑定",
 			logger.S("agent", agentName),
-			logger.S("platform", platform),
+			logger.S("platform_config", targetConfig),
 			logger.I64("cleared_schedules", cleared))
 	} else if cleared > 0 {
 		logger.Info("Agent 平台切换首次启动已生效，已兜底清理切换期间残留定时计划",
 			logger.S("agent", agentName),
-			logger.S("platform", platform),
+			logger.S("platform_config", targetConfig),
 			logger.I64("cleared_schedules", cleared))
 	} else {
 		logger.Info("Agent 平台绑定来自 DB agent_platform 表",
 			logger.S("agent", agentName),
-			logger.S("platform", platform))
+			logger.S("platform_config", targetConfig))
 	}
 	return seeded, cleared, nil
 }
 
 // resolveAgentPlatform 解析并立即在存储层激活当前 Agent 绑定的平台。
 func resolveAgentPlatform(ctx context.Context, store domain.Storage, agentName, cfgPlatform string) (platform string, seeded bool, clearedSchedules int64, err error) {
-	platform, _, err = peekAgentPlatform(ctx, store, agentName, cfgPlatform)
+	platform, configName, _, err := peekAgentPlatform(ctx, store, agentName, cfgPlatform)
 	if err != nil {
 		return "", false, 0, err
 	}
-	seeded, clearedSchedules, err = activateAgentPlatform(ctx, store, agentName, platform)
+	seeded, clearedSchedules, err = activateAgentPlatform(ctx, store, agentName, configName)
 	if err != nil {
 		return "", false, 0, err
 	}
@@ -274,23 +335,33 @@ func resolveAgentPlatform(ctx context.Context, store domain.Storage, agentName, 
 }
 
 type platformBindResult struct {
-	Agent            string
-	PrevPlatform     string
-	Platform         string
-	HadRecord        bool
-	Changed          bool
-	ClearedSchedules int64
+	Agent              string
+	PrevPlatform       string
+	PrevPlatformConfig string
+	Platform           string
+	PlatformConfig     string
+	HadRecord          bool
+	Changed            bool
+	ClearedSchedules   int64
 }
 
-// switchAgentPlatform 在单事务内切换 Agent 绑定平台并按需清理未执行定时计划。
-func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, targetPlatform string) (platformBindResult, error) {
+// switchAgentPlatform 在单事务内切换 Agent 绑定配置或平台并按需清理未执行定时计划。
+func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, target string) (platformBindResult, error) {
 	agentName = strings.TrimSpace(agentName)
 	if agentName == "" {
 		agentName = config.DefaultAgentName
 	}
-	target := strings.TrimSpace(targetPlatform)
-	if !isSupportedPlatform(target) {
-		return platformBindResult{}, fmt.Errorf("不支持的平台 %q（仅允许 %s）", targetPlatform, strings.Join(supportedPlatforms, " 或 "))
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return platformBindResult{}, errors.New("目标平台或配置名不能为空")
+	}
+
+	if _, err := store.GetPlatformConfig(ctx, target); errors.Is(err, entity.ErrNotFound) {
+		if !isSupportedPlatform(target) {
+			return platformBindResult{}, fmt.Errorf("未找到平台配置 %q，且非受支持平台（%s）", target, strings.Join(supportedPlatforms, " 或 "))
+		}
+	} else if err != nil {
+		return platformBindResult{}, fmt.Errorf("查询平台配置 %q 失败: %w", target, err)
 	}
 
 	sw, err := store.SwitchAgentPlatform(ctx, agentName, target)
@@ -299,16 +370,18 @@ func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, t
 	}
 
 	return platformBindResult{
-		Agent:            sw.Binding.Agent,
-		PrevPlatform:     sw.PrevPlatform,
-		Platform:         sw.Binding.Platform,
-		HadRecord:        sw.HadRecord,
-		Changed:          sw.Changed,
-		ClearedSchedules: sw.ClearedSchedules,
+		Agent:              sw.Binding.Agent,
+		PrevPlatform:       sw.PrevPlatform,
+		PrevPlatformConfig: sw.PrevPlatformConfig,
+		Platform:           sw.Binding.Platform,
+		PlatformConfig:     sw.Binding.PlatformConfig,
+		HadRecord:          sw.HadRecord,
+		Changed:            sw.Changed,
+		ClearedSchedules:   sw.ClearedSchedules,
 	}, nil
 }
 
-// resolveAndWireConnector 解析目标平台、装配连接器并在成功后落库激活。
+// resolveAndWireConnector 解析目标配置、装配连接器并在成功后落库激活。
 func resolveAndWireConnector(
 	ctx context.Context,
 	reg *ConnectorRegistry,
@@ -320,10 +393,13 @@ func resolveAndWireConnector(
 	pluginSvc *plugin.PluginService,
 	controlSvc domain.Control,
 	schedOpts event.SchedulerOptions,
-) (ManagedConnector, *event.EventService, *event.PluginScheduler, error) {
-	platform, _, err := peekAgentPlatform(ctx, deps.Storage, agentName, deps.Config.Bot.Platform)
+) (ManagedConnector, *event.EventService, *event.PluginScheduler, string, error) {
+	platform, configName, _, err := peekAgentPlatform(ctx, deps.Storage, agentName, deps.Config.Bot.Platform)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
+	}
+	if _, err := loadPlatformConfigByName(ctx, deps.Storage, &deps.Config, configName); err != nil && !errors.Is(err, entity.ErrNotFound) {
+		return nil, nil, nil, "", err
 	}
 	conn, eventSvc, scheduler, err := wireEventAndConnector(
 		ctx,
@@ -338,13 +414,13 @@ func resolveAndWireConnector(
 		schedOpts,
 	)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
-	if _, _, err := activateAgentPlatform(ctx, deps.Storage, agentName, platform); err != nil {
+	if _, _, err := activateAgentPlatform(ctx, deps.Storage, agentName, configName); err != nil {
 		_ = conn.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
-	return conn, eventSvc, scheduler, nil
+	return conn, eventSvc, scheduler, configName, nil
 }
 
 // wireEventAndConnector 执行连接器与事件服务的两阶段无环装配。
