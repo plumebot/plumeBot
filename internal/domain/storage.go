@@ -69,8 +69,11 @@ type Storage interface {
 	ListAgentPlatforms(ctx context.Context) ([]entity.AgentPlatform, error)
 	DeleteAllPluginSchedules(ctx context.Context) (int64, error)
 
-	GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfig, error)
+	GetPlatformConfig(ctx context.Context, name string) (*entity.PlatformConfig, error)
+	CreatePlatformConfig(ctx context.Context, cfg entity.PlatformConfig) error
 	UpsertPlatformConfig(ctx context.Context, cfg entity.PlatformConfig) error
+	DeletePlatformConfig(ctx context.Context, name string) error
+	ListPlatformConfigRefAgents(ctx context.Context, name string) ([]string, error)
 	SeedPlatformConfigIfNotExists(ctx context.Context, cfg entity.PlatformConfig) (seeded bool, err error)
 	ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfig, error)
 

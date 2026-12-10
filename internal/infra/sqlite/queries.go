@@ -354,36 +354,62 @@ ORDER BY timestamp, id LIMIT ?`
 	sqlDeletePluginSchedulesByPlugin = `DELETE FROM plugin_schedules WHERE plugin = ?`
 	sqlDeleteAllPluginSchedules      = `DELETE FROM plugin_schedules`
 
-	sqlGetAgentPlatform = `SELECT agent, platform, active_platform, updated_at FROM agent_platform WHERE agent = ?`
+	sqlGetAgentPlatform = `SELECT agent, platform, active_platform,
+	 COALESCE(NULLIF(trim(platform_config), ''), platform) AS platform_config,
+	 CASE WHEN trim(active_platform_config) <> '' THEN active_platform_config ELSE active_platform END AS active_platform_config,
+	 updated_at
+	 FROM agent_platform WHERE agent = ?`
 
-	sqlUpsertAgentPlatform = `INSERT INTO agent_platform (agent, platform, active_platform, updated_at) VALUES (?, ?, ?, ?)
+	sqlUpsertAgentPlatform = `INSERT INTO agent_platform (agent, platform, active_platform, platform_config, active_platform_config, updated_at) VALUES (?, ?, ?, ?, ?, ?)
 	 ON CONFLICT(agent) DO UPDATE SET
 	 platform=excluded.platform,
+	 platform_config=excluded.platform_config,
 	 active_platform=CASE WHEN excluded.active_platform <> '' THEN excluded.active_platform ELSE agent_platform.active_platform END,
+	 active_platform_config=CASE WHEN excluded.active_platform_config <> '' THEN excluded.active_platform_config ELSE agent_platform.active_platform_config END,
 	 updated_at=excluded.updated_at`
 
-	sqlSetActiveAgentPlatform = `UPDATE agent_platform SET platform = ?, active_platform = ?, updated_at = ? WHERE agent = ?`
+	sqlSetActiveAgentPlatform = `UPDATE agent_platform SET platform = ?, active_platform = ?, platform_config = ?, active_platform_config = ?, updated_at = ? WHERE agent = ?`
 
-	sqlListAgentPlatforms = `SELECT agent, platform, active_platform, updated_at FROM agent_platform ORDER BY agent`
+	sqlListAgentPlatforms = `SELECT agent, platform, active_platform,
+	 COALESCE(NULLIF(trim(platform_config), ''), platform) AS platform_config,
+	 CASE WHEN trim(active_platform_config) <> '' THEN active_platform_config ELSE active_platform END AS active_platform_config,
+	 updated_at
+	 FROM agent_platform ORDER BY agent`
 
-	sqlGetPlatformConfig = `SELECT platform, config_json, updated_at FROM platform_configs WHERE platform = ?`
+	sqlExistsPlatformConfig = `SELECT EXISTS(SELECT 1 FROM platform_configs WHERE name = ?)`
 
-	sqlUpsertPlatformConfig = `INSERT INTO platform_configs (platform, config_json, updated_at) VALUES (?, ?, ?)
-	 ON CONFLICT(platform) DO UPDATE SET
+	sqlGetPlatformConfig = `SELECT name, display_name, platform, config_json, created_at, updated_at FROM platform_configs WHERE name = ?`
+
+	sqlGetPlatformConfigMeta = `SELECT platform, name, display_name FROM platform_configs WHERE name = ?`
+
+	sqlInsertPlatformConfig = `INSERT INTO platform_configs (name, display_name, platform, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
+
+	sqlUpsertPlatformConfig = `INSERT INTO platform_configs (name, display_name, platform, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+	 ON CONFLICT(name) DO UPDATE SET
+	 display_name=CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE platform_configs.display_name END,
+	 platform=excluded.platform,
 	 config_json=excluded.config_json,
 	 updated_at=excluded.updated_at`
 
-	sqlSeedPlatformConfig = `INSERT OR IGNORE INTO platform_configs (platform, config_json, updated_at) VALUES (?, ?, ?)`
+	sqlSeedPlatformConfig = `INSERT OR IGNORE INTO platform_configs (name, display_name, platform, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
 
-	sqlListPlatformConfigs = `SELECT platform, config_json, updated_at FROM platform_configs ORDER BY platform`
+	sqlDeletePlatformConfig = `DELETE FROM platform_configs WHERE name = ?`
 
-	sqlGetAnyActivePlatform = `SELECT active_platform FROM agent_platform WHERE active_platform <> '' ORDER BY updated_at DESC, agent ASC LIMIT 1`
+	sqlListPlatformConfigs = `SELECT name, display_name, platform, config_json, created_at, updated_at FROM platform_configs ORDER BY platform ASC, name ASC`
 
-	sqlClearOtherActivePlatforms = `UPDATE agent_platform SET active_platform = '' WHERE agent <> ? AND active_platform <> ''`
+	sqlListAgentsReferencingPlatformConfig = `SELECT agent FROM agent_platform
+	 WHERE COALESCE(NULLIF(trim(platform_config), ''), platform) = ?
+	 ORDER BY agent ASC`
+
+	sqlGetAnyActivePlatform = `SELECT active_platform,
+	 CASE WHEN trim(active_platform_config) <> '' THEN active_platform_config ELSE active_platform END AS active_platform_config
+	 FROM agent_platform WHERE active_platform <> '' OR active_platform_config <> '' ORDER BY updated_at DESC, agent ASC LIMIT 1`
+
+	sqlClearOtherActivePlatforms = `UPDATE agent_platform SET active_platform = '', active_platform_config = '' WHERE agent <> ? AND (active_platform <> '' OR active_platform_config <> '')`
 
 	sqlDeleteAgentPlatformByAgent = `DELETE FROM agent_platform WHERE agent = ?`
 
-	sqlSeedAgentPlatformIfNotExists = `INSERT OR IGNORE INTO agent_platform (agent, platform, active_platform, updated_at) VALUES (?, ?, '', ?)`
+	sqlSeedAgentPlatformIfNotExists = `INSERT OR IGNORE INTO agent_platform (agent, platform, active_platform, platform_config, active_platform_config, updated_at) VALUES (?, ?, '', ?, '', ?)`
 
 	sqlDeletePersonaByAgent = `DELETE FROM persona WHERE agent = ?`
 
@@ -443,11 +469,15 @@ ORDER BY timestamp, id LIMIT ?`
 	 a.created_at, a.updated_at,
 	 COALESCE(NULLIF(trim(p.name), ''), a.name) AS display_name,
 	 COALESCE(p.system_prompt, '') AS system_prompt,
-	 COALESCE(NULLIF(trim(ap.platform), ''), 'onebot') AS platform,
-	 COALESCE(ap.active_platform, '') AS active_platform
+	 COALESCE(NULLIF(trim(pc.platform), ''), NULLIF(trim(ap.platform), ''), 'onebot') AS platform,
+	 COALESCE(ap.active_platform, '') AS active_platform,
+	 COALESCE(NULLIF(trim(ap.platform_config), ''), NULLIF(trim(ap.platform), ''), 'onebot') AS platform_config,
+	 COALESCE(NULLIF(trim(pc.display_name), ''), NULLIF(trim(ap.platform_config), ''), NULLIF(trim(ap.platform), ''), 'onebot') AS platform_config_display_name,
+	 CASE WHEN trim(COALESCE(ap.active_platform_config, '')) <> '' THEN ap.active_platform_config ELSE COALESCE(ap.active_platform, '') END AS active_platform_config
 	 FROM agents a
 	 LEFT JOIN persona p ON p.agent = a.name
-	 LEFT JOIN agent_platform ap ON ap.agent = a.name`
+	 LEFT JOIN agent_platform ap ON ap.agent = a.name
+	 LEFT JOIN platform_configs pc ON pc.name = COALESCE(NULLIF(trim(ap.platform_config), ''), ap.platform)`
 
 	sqlGetAgentProfile = sqlSelectAgentProfileBase + ` WHERE a.name = ?`
 

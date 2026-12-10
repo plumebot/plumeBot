@@ -75,19 +75,19 @@ export function dismissTransientReasons() {
 
 export function syncAgentsRestartState(agentListData) {
   const items = Array.isArray(agentListData?.items) ? agentListData.items : []
-  const runtimePlatform = String(agentListData?.runtime_platform || '').trim()
+  const runtimeConfig = String(agentListData?.runtime_platform_config || agentListData?.runtime_platform || '').trim()
   const pending = items.find(it => it && it.is_active && it.restart_pending)
   if (pending) {
     agentRestartPending.value = true
     const name = pending.display_name || pending.name
-    const targetLabel = platformLabel(pending.platform)
-    const runLabel = platformLabel(runtimePlatform || pending.active_platform)
-    pendingAgentText.value = `当前生效智能体「${name}」目标平台（${targetLabel}）与运行平台（${runLabel}）不同`
+    const targetCfg = String(pending.platform_config || pending.platform || '').trim()
+    const runCfg = String(runtimeConfig || pending.active_platform_config || pending.active_platform || '').trim()
+    pendingAgentText.value = `当前生效智能体「${name}」目标配置（${targetCfg}）与运行中配置（${runCfg}）不同`
   } else {
     agentRestartPending.value = false
     pendingAgentText.value = ''
     restartReasons.value = restartReasons.value.filter(
-      r => r !== '跨平台切换当前智能体' && r !== '修改活跃智能体绑定平台',
+      r => r !== '跨平台切换当前智能体' && r !== '跨配置切换当前智能体' && r !== '修改活跃智能体绑定平台' && r !== '修改活跃智能体绑定配置',
     )
   }
 }

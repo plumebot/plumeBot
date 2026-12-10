@@ -46,12 +46,18 @@ type Admin interface {
 	GetSessionWindow(ctx context.Context, sessionKey string) []entity.SessionMessage
 	GetSessionSummaries(ctx context.Context, sessionKey string) []entity.SessionSummary
 
-	ListPlatformConfigs(ctx context.Context) ([]entity.PlatformConfigView, error)
-	GetPlatformConfig(ctx context.Context, platform string) (*entity.PlatformConfigView, error)
+	ListPlatformConfigs(ctx context.Context) (*entity.PlatformConfigList, error)
+	GetPlatformConfig(ctx context.Context, name string) (*entity.PlatformConfigView, error)
+	CreatePlatformConfig(ctx context.Context, by string, in entity.PlatformConfigUpdate) (*entity.PlatformConfigView, error)
 	UpdatePlatformConfig(ctx context.Context, by string, in entity.PlatformConfigUpdate) (*entity.PlatformConfigUpdateResult, error)
+	DeletePlatformConfig(ctx context.Context, by, name string) error
 	ListAgentPlatforms(ctx context.Context) (*entity.AgentPlatformList, error)
 	GetAgentPlatform(ctx context.Context, agent string) (*entity.AgentPlatform, error)
-	SetAgentPlatform(ctx context.Context, by, agent, platform string) (*entity.AgentPlatformSetResult, error)
+	SetAgentPlatform(ctx context.Context, by, agent, target string) (*entity.AgentPlatformSetResult, error)
+
+	StartQRConnect(ctx context.Context, by string, in entity.QRConnectStartRequest) (*entity.QRSessionView, error)
+	PollQRConnect(ctx context.Context, by, sessionID string) (*entity.QRSessionPollView, error)
+	CancelQRConnect(ctx context.Context, sessionID string) error
 
 	ListLLMModels(ctx context.Context) ([]entity.LLMModelView, error)
 	CreateLLMModel(ctx context.Context, by string, in entity.LLMModel) (*entity.LLMModelView, error)

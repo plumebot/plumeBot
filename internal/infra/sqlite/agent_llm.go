@@ -302,7 +302,7 @@ func (s *Storage) CreateAgent(ctx context.Context, profile entity.AgentProfile) 
 	if _, err := tx.ExecContext(ctx, sqlUpsertPersona, norm.Name, norm.DisplayName, norm.SystemPrompt); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, norm.Name, norm.Platform, "", updatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, norm.Name, norm.Platform, "", norm.PlatformConfig, "", updatedAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -326,9 +326,17 @@ func (s *Storage) UpdateAgent(ctx context.Context, profile entity.AgentProfile) 
 		return entity.AgentUpdateResult{}, err
 	}
 
-	platformChanged := norm.Platform != existing.Platform
+	prevCfg := strings.TrimSpace(existing.PlatformConfig)
+	if prevCfg == "" {
+		prevCfg = existing.Platform
+	}
+	nextCfg := strings.TrimSpace(norm.PlatformConfig)
+	if nextCfg == "" {
+		nextCfg = norm.Platform
+	}
+	platformChanged := nextCfg != prevCfg || norm.Platform != existing.Platform
 	var cleared int64
-	if platformChanged && (existing.IsActive || existing.ActivePlatform != "") {
+	if platformChanged && (existing.IsActive || existing.ActivePlatform != "" || existing.ActivePlatformConfig != "") {
 		res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
 		if err != nil {
 			return entity.AgentUpdateResult{}, err
@@ -355,7 +363,7 @@ func (s *Storage) UpdateAgent(ctx context.Context, profile entity.AgentProfile) 
 	if _, err := tx.ExecContext(ctx, sqlUpsertPersona, norm.Name, norm.DisplayName, norm.SystemPrompt); err != nil {
 		return entity.AgentUpdateResult{}, err
 	}
-	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, norm.Name, norm.Platform, "", updatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, norm.Name, norm.Platform, "", nextCfg, "", updatedAt); err != nil {
 		return entity.AgentUpdateResult{}, err
 	}
 
@@ -402,7 +410,7 @@ func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentA
 		return entity.AgentActivateResult{}, prevErr
 	}
 
-	runtimeActivePlatform := lookupAnyActivePlatform(ctx, tx)
+	runtimeActivePlatform, runtimeActiveCfg := lookupAnyActivePlatform(ctx, tx)
 	prevEffectivePlatform := runtimeActivePlatform
 	if prevEffectivePlatform == "" {
 		prevEffectivePlatform = prevActivePlatform
@@ -410,8 +418,19 @@ func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentA
 	if prevEffectivePlatform == "" {
 		prevEffectivePlatform = entity.PlatformOneBot
 	}
+	prevEffectiveCfg := runtimeActiveCfg
+	if prevEffectiveCfg == "" && prevActive != nil {
+		prevEffectiveCfg = strings.TrimSpace(prevActive.PlatformConfig)
+	}
+	if prevEffectiveCfg == "" {
+		prevEffectiveCfg = prevEffectivePlatform
+	}
 
-	platformChanged := target.Platform != prevEffectivePlatform
+	targetCfg := strings.TrimSpace(target.PlatformConfig)
+	if targetCfg == "" {
+		targetCfg = target.Platform
+	}
+	platformChanged := targetCfg != prevEffectiveCfg || target.Platform != prevEffectivePlatform
 	var cleared int64
 	if platformChanged {
 		res, err := tx.ExecContext(ctx, sqlDeleteAllPluginSchedules)
@@ -432,8 +451,8 @@ func (s *Storage) ActivateAgent(ctx context.Context, name string) (entity.AgentA
 		return entity.AgentActivateResult{}, err
 	}
 
-	if runtimeActivePlatform != "" {
-		if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, name, target.Platform, runtimeActivePlatform, now); err != nil {
+	if runtimeActivePlatform != "" || runtimeActiveCfg != "" {
+		if _, err := tx.ExecContext(ctx, sqlUpsertAgentPlatform, name, target.Platform, runtimeActivePlatform, targetCfg, runtimeActiveCfg, now); err != nil {
 			return entity.AgentActivateResult{}, err
 		}
 		if _, err := tx.ExecContext(ctx, sqlClearOtherActivePlatforms, name); err != nil {
@@ -580,7 +599,7 @@ func (s *Storage) SeedLLMAndAgentIfEmpty(ctx context.Context, seed entity.LLMAnd
 		if _, err := tx.ExecContext(ctx, sqlSeedPersonaIfNotExists, normAgent.Name, normAgent.DisplayName, normAgent.SystemPrompt); err != nil {
 			return entity.LLMAndAgentSeedResult{}, err
 		}
-		if _, err := tx.ExecContext(ctx, sqlSeedAgentPlatformIfNotExists, normAgent.Name, normAgent.Platform, updatedAt); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlSeedAgentPlatformIfNotExists, normAgent.Name, normAgent.Platform, normAgent.PlatformConfig, updatedAt); err != nil {
 			return entity.LLMAndAgentSeedResult{}, err
 		}
 		result.SeededAgent = true
@@ -642,6 +661,7 @@ func scanAgentProfile(s rowScanner) (entity.AgentProfile, error) {
 		&ap.Prompt.FactsPerMember, &ap.Prompt.JargonCap, &ap.Prompt.DescribeRecentRounds, &ap.Prompt.DescribePerTurnCap,
 		&ap.CreatedAt, &ap.UpdatedAt,
 		&ap.DisplayName, &ap.SystemPrompt, &ap.Platform, &ap.ActivePlatform,
+		&ap.PlatformConfig, &ap.PlatformConfigDisplayName, &ap.ActivePlatformConfig,
 	); err != nil {
 		return entity.AgentProfile{}, err
 	}
@@ -732,6 +752,10 @@ func normalizeAgentProfile(ap entity.AgentProfile) (entity.AgentProfile, error) 
 	if !entity.IsSupportedPlatform(platform) {
 		return entity.AgentProfile{}, fmt.Errorf("sqlite: 不支持的平台 %q", ap.Platform)
 	}
+	platformCfg := strings.TrimSpace(ap.PlatformConfig)
+	if platformCfg == "" {
+		platformCfg = platform
+	}
 	var temp *float64
 	if ap.Temperature != nil {
 		if math.IsNaN(*ap.Temperature) || math.IsInf(*ap.Temperature, 0) {
@@ -760,21 +784,24 @@ func normalizeAgentProfile(ap entity.AgentProfile) (entity.AgentProfile, error) 
 	}
 
 	return entity.AgentProfile{
-		Name:           name,
-		DisplayName:    displayName,
-		Description:    strings.TrimSpace(ap.Description),
-		SystemPrompt:   ap.SystemPrompt,
-		IsActive:       ap.IsActive,
-		Platform:       platform,
-		ActivePlatform: strings.TrimSpace(ap.ActivePlatform),
-		ChatModel:      strings.TrimSpace(ap.ChatModel),
-		VisionModel:    strings.TrimSpace(ap.VisionModel),
-		Temperature:    temp,
-		MaxTokens:      maxTokens,
-		ToolsEnabled:   tools,
-		Prompt:         prompt,
-		CreatedAt:      ap.CreatedAt,
-		UpdatedAt:      ap.UpdatedAt,
+		Name:                      name,
+		DisplayName:               displayName,
+		Description:               strings.TrimSpace(ap.Description),
+		SystemPrompt:              ap.SystemPrompt,
+		IsActive:                  ap.IsActive,
+		Platform:                  platform,
+		ActivePlatform:            strings.TrimSpace(ap.ActivePlatform),
+		PlatformConfig:            platformCfg,
+		PlatformConfigDisplayName: strings.TrimSpace(ap.PlatformConfigDisplayName),
+		ActivePlatformConfig:      strings.TrimSpace(ap.ActivePlatformConfig),
+		ChatModel:                 strings.TrimSpace(ap.ChatModel),
+		VisionModel:               strings.TrimSpace(ap.VisionModel),
+		Temperature:               temp,
+		MaxTokens:                 maxTokens,
+		ToolsEnabled:              tools,
+		Prompt:                    prompt,
+		CreatedAt:                 ap.CreatedAt,
+		UpdatedAt:                 ap.UpdatedAt,
 	}, nil
 }
 

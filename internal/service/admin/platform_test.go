@@ -57,10 +57,11 @@ func TestPlatformConfigsLifecycleAndEnvOverlay(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. 首次读取自动从 Seed 导入 DB（不写入 env 覆盖值），同时返回脱敏视图 + env_overridden + ready。
-	views, err := svc.ListPlatformConfigs(ctx)
+	listRes, err := svc.ListPlatformConfigs(ctx)
 	if err != nil {
 		t.Fatalf("ListPlatformConfigs 失败: %v", err)
 	}
+	views := listRes.Items
 	if len(views) != 2 || views[0].Platform != entity.PlatformOneBot || views[1].Platform != entity.PlatformQQBot {
 		t.Fatalf("平台视图列表顺序或数量不符: %+v", views)
 	}
@@ -102,17 +103,17 @@ func TestPlatformConfigsLifecycleAndEnvOverlay(t *testing.T) {
 		t.Fatalf("缺失密钥时 ready 应为 false: %+v", qbMissing)
 	}
 
-	// 3. 非法更新全部被 fail-fast 拦截（非法平台、非法 ws_url、非法 self_id、同时传密钥与 clear_*）。
+	// 3. 非法更新全部被 fail-fast 拦截（不存在的配置、非法 ws_url、非法 self_id、同时传密钥与 clear_*）。
 	for _, bad := range []entity.PlatformConfigUpdate{
-		{Platform: "wechat"},
-		{Platform: entity.PlatformOneBot, WsURL: "http://127.0.0.1:3001"},
-		{Platform: entity.PlatformOneBot, WsURL: "ws://127.0.0.1:3001", SelfID: "not-a-qq"},
-		{Platform: entity.PlatformOneBot, WsURL: "ws://127.0.0.1:3001", AccessToken: "abc", ClearAccessToken: true},
-		{Platform: entity.PlatformQQBot, AppID: "bad app", ClientSecret: "sec"},
-		{Platform: entity.PlatformQQBot, AppID: "ok", ClientSecret: "sec", ClearClientSecret: true},
+		{Name: "wechat"},
+		{Name: entity.PlatformOneBot, WsURL: "http://127.0.0.1:3001"},
+		{Name: entity.PlatformOneBot, WsURL: "ws://127.0.0.1:3001", SelfID: "not-a-qq"},
+		{Name: entity.PlatformOneBot, WsURL: "ws://127.0.0.1:3001", AccessToken: "abc", ClearAccessToken: true},
+		{Name: entity.PlatformQQBot, AppID: "bad app", ClientSecret: "sec"},
+		{Name: entity.PlatformQQBot, AppID: "ok", ClientSecret: "sec", ClearClientSecret: true},
 	} {
-		if _, err := svc.UpdatePlatformConfig(ctx, "admin", bad); !isValidation(err) {
-			t.Errorf("非法更新 %+v 应返回 ValidationError, 实际: %v", bad, err)
+		if _, err := svc.UpdatePlatformConfig(ctx, "admin", bad); err == nil {
+			t.Errorf("非法更新 %+v 应返回错误", bad)
 		}
 	}
 
@@ -304,5 +305,77 @@ func TestSetAgentPlatformMultiAgentIsolation(t *testing.T) {
 	}
 	if alphaRes.ClearedSchedules != 1 || !alphaRes.RestartRequired {
 		t.Fatalf("修改活跃 Agent 平台应清计划并标重启, 实际 %+v", alphaRes)
+	}
+}
+
+func TestUpdateInactiveAgentPlatformConfigDoesNotRequireRestart(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	svc := NewService(
+		store,
+		nil,
+		jwt.NewManager("test-secret", time.Hour),
+		WithPlatformDefaults(
+			entity.OneBotPlatformConfig{SelfID: "10001", WsURL: "ws://127.0.0.1:3001"},
+			entity.QQBotPlatformConfig{},
+			entity.PlatformOneBot,
+		),
+		WithRuntimePlatformConfig(entity.PlatformOneBot),
+		WithEnvLookup(func(string) string { return "" }),
+	)
+
+	if _, err := svc.CreatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:         "qqbot-beta",
+		DisplayName:  "Beta 专用 QQBot",
+		Platform:     entity.PlatformQQBot,
+		AppID:        "10203040",
+		ClientSecret: "sec-beta-123",
+	}); err != nil {
+		t.Fatalf("CreatePlatformConfig 失败: %v", err)
+	}
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:           "Alpha",
+		IsActive:       true,
+		Platform:       entity.PlatformOneBot,
+		PlatformConfig: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:           "Beta",
+		IsActive:       false,
+		Platform:       entity.PlatformQQBot,
+		PlatformConfig: "qqbot-beta",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resBeta, err := svc.UpdatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:    "qqbot-beta",
+		AppID:   "10203041",
+		Sandbox: true,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePlatformConfig(qqbot-beta) 失败: %v", err)
+	}
+	if resBeta.RestartRequired {
+		t.Fatal("修改仅被非活跃 Agent 绑定的配置不应触发 restart_required=true")
+	}
+
+	resOB, err := svc.UpdatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:   entity.PlatformOneBot,
+		SelfID: "10002",
+		WsURL:  "ws://127.0.0.1:3001",
+	})
+	if err != nil {
+		t.Fatalf("UpdatePlatformConfig(onebot) 失败: %v", err)
+	}
+	if !resOB.RestartRequired {
+		t.Fatal("修改当前运行中配置应触发 restart_required=true")
 	}
 }

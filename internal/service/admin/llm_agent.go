@@ -206,7 +206,7 @@ func (s *Service) UpdateLLMSettings(ctx context.Context, by string, in entity.LL
 			}
 			return nil, actErr
 		}
-		if active != nil && !s.isRestartPending(s.resolveRuntimePlatform(ctx), *active) {
+		if active != nil && !s.isRestartPending(s.resolveRuntimePlatformConfig(ctx), *active) {
 			if err := s.reloader.ReloadActiveAgent(ctx); err != nil {
 				if hadPrev {
 					_ = s.store.UpsertLLMSettings(ctx, *prev)
@@ -232,19 +232,21 @@ func (s *Service) ListAgents(ctx context.Context) (*entity.AgentList, error) {
 	if err != nil {
 		return nil, err
 	}
-	rt := s.resolveRuntimePlatform(ctx)
+	rtPlat := s.resolveRuntimePlatform(ctx)
+	rtCfg := s.resolveRuntimePlatformConfig(ctx)
 	views := make([]entity.AgentProfileView, 0, len(items))
 	activeAgent := ""
 	for _, ap := range items {
 		if ap.IsActive {
 			activeAgent = ap.Name
 		}
-		views = append(views, s.toAgentProfileView(ap, rt))
+		views = append(views, s.toAgentProfileView(ap, rtCfg))
 	}
 	return &entity.AgentList{
-		Items:           views,
-		ActiveAgent:     activeAgent,
-		RuntimePlatform: rt,
+		Items:                 views,
+		ActiveAgent:           activeAgent,
+		RuntimePlatform:       rtPlat,
+		RuntimePlatformConfig: rtCfg,
 	}, nil
 }
 
@@ -258,7 +260,7 @@ func (s *Service) GetAgent(ctx context.Context, name string) (*entity.AgentProfi
 	if err != nil {
 		return nil, err
 	}
-	view := s.toAgentProfileView(*ap, s.resolveRuntimePlatform(ctx))
+	view := s.toAgentProfileView(*ap, s.resolveRuntimePlatformConfig(ctx))
 	return &view, nil
 }
 
@@ -277,10 +279,10 @@ func (s *Service) CreateAgent(ctx context.Context, by string, in entity.AgentPro
 
 	created, err := s.store.GetAgent(ctx, norm.Name)
 	if err != nil {
-		view := s.toAgentProfileView(norm, s.resolveRuntimePlatform(ctx))
+		view := s.toAgentProfileView(norm, s.resolveRuntimePlatformConfig(ctx))
 		return &view, nil
 	}
-	view := s.toAgentProfileView(*created, s.resolveRuntimePlatform(ctx))
+	view := s.toAgentProfileView(*created, s.resolveRuntimePlatformConfig(ctx))
 	return &view, nil
 }
 
@@ -307,12 +309,16 @@ func (s *Service) UpdateAgent(ctx context.Context, by string, in entity.AgentPro
 		return nil, err
 	}
 
-	rt := s.resolveRuntimePlatform(ctx)
+	rtCfg := s.resolveRuntimePlatformConfig(ctx)
 	reloaded := false
 	restartRequired := false
 	if updRes.Agent.IsActive {
-		if rt != "" {
-			restartRequired = updRes.Agent.Platform != rt
+		targetCfg := strings.TrimSpace(updRes.Agent.PlatformConfig)
+		if targetCfg == "" {
+			targetCfg = updRes.Agent.Platform
+		}
+		if rtCfg != "" {
+			restartRequired = targetCfg != rtCfg
 		} else {
 			restartRequired = updRes.PlatformChanged
 		}
@@ -328,7 +334,7 @@ func (s *Service) UpdateAgent(ctx context.Context, by string, in entity.AgentPro
 	s.audit(ctx, by, "agent", name)
 
 	return &entity.AgentMutationResult{
-		Agent:            s.toAgentProfileView(updRes.Agent, rt),
+		Agent:            s.toAgentProfileView(updRes.Agent, rtCfg),
 		Reloaded:         reloaded,
 		ClearedSchedules: updRes.ClearedSchedules,
 		RestartRequired:  restartRequired,
@@ -354,11 +360,15 @@ func (s *Service) ActivateAgent(ctx context.Context, by, name string) (*entity.A
 		return nil, err
 	}
 
-	rt := s.resolveRuntimePlatform(ctx)
+	rtCfg := s.resolveRuntimePlatformConfig(ctx)
 	reloaded := false
 	restartRequired := false
-	if rt != "" {
-		restartRequired = actRes.Agent.Platform != rt
+	targetCfg := strings.TrimSpace(actRes.Agent.PlatformConfig)
+	if targetCfg == "" {
+		targetCfg = actRes.Agent.Platform
+	}
+	if rtCfg != "" {
+		restartRequired = targetCfg != rtCfg
 	} else {
 		restartRequired = actRes.PlatformChanged
 	}
@@ -376,7 +386,7 @@ func (s *Service) ActivateAgent(ctx context.Context, by, name string) (*entity.A
 	s.audit(ctx, by, "agent_activate", name)
 
 	return &entity.AgentMutationResult{
-		Agent:            s.toAgentProfileView(actRes.Agent, rt),
+		Agent:            s.toAgentProfileView(actRes.Agent, rtCfg),
 		Reloaded:         reloaded,
 		ClearedSchedules: actRes.ClearedSchedules,
 		RestartRequired:  restartRequired,
@@ -498,16 +508,33 @@ func (s *Service) validateAndNormalizeAgent(ctx context.Context, in entity.Agent
 		return entity.AgentProfile{}, entity.ValidationErrorf("system_prompt 超过上限 %d 字符", maxSystemPromptLen)
 	}
 
+	platformCfg := strings.TrimSpace(in.PlatformConfig)
 	platform := strings.TrimSpace(in.Platform)
-	if platform == "" {
-		if isCreate {
-			platform = entity.PlatformOneBot
-		} else {
-			return entity.AgentProfile{}, entity.ValidationErrorf("platform 不能为空")
+	if platformCfg != "" {
+		if err := s.ensurePlatformPoolSeeded(ctx); err != nil {
+			return entity.AgentProfile{}, err
 		}
-	}
-	if !entity.IsSupportedPlatform(platform) {
-		return entity.AgentProfile{}, entity.ValidationErrorf("不支持的平台 %q（仅允许 %s）", platform, strings.Join(entity.SupportedPlatforms(), " 或 "))
+		pc, err := s.store.GetPlatformConfig(ctx, platformCfg)
+		if errors.Is(err, entity.ErrNotFound) {
+			return entity.AgentProfile{}, entity.ValidationErrorf("平台配置 %q 不存在", platformCfg)
+		}
+		if err != nil {
+			return entity.AgentProfile{}, err
+		}
+		platform = pc.Platform
+		platformCfg = pc.Name
+	} else {
+		if platform == "" {
+			if isCreate {
+				platform = entity.PlatformOneBot
+			} else {
+				return entity.AgentProfile{}, entity.ValidationErrorf("platform 不能为空")
+			}
+		}
+		if !entity.IsSupportedPlatform(platform) {
+			return entity.AgentProfile{}, entity.ValidationErrorf("不支持的平台 %q（仅允许 %s）", platform, strings.Join(entity.SupportedPlatforms(), " 或 "))
+		}
+		platformCfg = platform
 	}
 
 	chatModel := strings.TrimSpace(in.ChatModel)
@@ -554,17 +581,18 @@ func (s *Service) validateAndNormalizeAgent(ctx context.Context, in entity.Agent
 	}
 
 	return entity.AgentProfile{
-		Name:         name,
-		DisplayName:  displayName,
-		Description:  desc,
-		SystemPrompt: sysPrompt,
-		Platform:     platform,
-		ChatModel:    chatModel,
-		VisionModel:  visionModel,
-		Temperature:  temp,
-		MaxTokens:    in.MaxTokens,
-		ToolsEnabled: tools,
-		Prompt:       in.Prompt,
+		Name:           name,
+		DisplayName:    displayName,
+		Description:    desc,
+		SystemPrompt:   sysPrompt,
+		Platform:       platform,
+		PlatformConfig: platformCfg,
+		ChatModel:      chatModel,
+		VisionModel:    visionModel,
+		Temperature:    temp,
+		MaxTokens:      in.MaxTokens,
+		ToolsEnabled:   tools,
+		Prompt:         in.Prompt,
 	}, nil
 }
 
@@ -666,26 +694,41 @@ func (s *Service) loadEffectiveLLMSettings(ctx context.Context) (entity.LLMSetti
 	}, nil
 }
 
-func (s *Service) toAgentProfileView(ap entity.AgentProfile, runtimePlatform string) entity.AgentProfileView {
+func (s *Service) toAgentProfileView(ap entity.AgentProfile, runtimeConfig string) entity.AgentProfileView {
 	tools := make([]string, len(ap.ToolsEnabled))
 	copy(tools, ap.ToolsEnabled)
+	platformCfg := strings.TrimSpace(ap.PlatformConfig)
+	if platformCfg == "" {
+		platformCfg = ap.Platform
+	}
+	platformCfgDisp := strings.TrimSpace(ap.PlatformConfigDisplayName)
+	if platformCfgDisp == "" {
+		platformCfgDisp = platformCfg
+	}
+	activeCfg := strings.TrimSpace(ap.ActivePlatformConfig)
+	if activeCfg == "" {
+		activeCfg = ap.ActivePlatform
+	}
 	return entity.AgentProfileView{
-		Name:           ap.Name,
-		DisplayName:    ap.DisplayName,
-		Description:    ap.Description,
-		SystemPrompt:   ap.SystemPrompt,
-		IsActive:       ap.IsActive,
-		Platform:       ap.Platform,
-		ActivePlatform: ap.ActivePlatform,
-		RestartPending: s.isRestartPending(runtimePlatform, ap),
-		ChatModel:      ap.ChatModel,
-		VisionModel:    ap.VisionModel,
-		Temperature:    copyFloatPtr(ap.Temperature),
-		MaxTokens:      ap.MaxTokens,
-		ToolsEnabled:   tools,
-		Prompt:         ap.Prompt,
-		CreatedAt:      ap.CreatedAt,
-		UpdatedAt:      ap.UpdatedAt,
+		Name:                      ap.Name,
+		DisplayName:               ap.DisplayName,
+		Description:               ap.Description,
+		SystemPrompt:              ap.SystemPrompt,
+		IsActive:                  ap.IsActive,
+		Platform:                  ap.Platform,
+		ActivePlatform:            ap.ActivePlatform,
+		PlatformConfig:            platformCfg,
+		PlatformConfigDisplayName: platformCfgDisp,
+		ActivePlatformConfig:      activeCfg,
+		RestartPending:            s.isRestartPending(runtimeConfig, ap),
+		ChatModel:                 ap.ChatModel,
+		VisionModel:               ap.VisionModel,
+		Temperature:               copyFloatPtr(ap.Temperature),
+		MaxTokens:                 ap.MaxTokens,
+		ToolsEnabled:              tools,
+		Prompt:                    ap.Prompt,
+		CreatedAt:                 ap.CreatedAt,
+		UpdatedAt:                 ap.UpdatedAt,
 	}
 }
 
@@ -705,15 +748,42 @@ func (s *Service) resolveRuntimePlatform(ctx context.Context) string {
 	return ""
 }
 
-func (s *Service) isRestartPending(runtimePlatform string, ap entity.AgentProfile) bool {
+func (s *Service) resolveRuntimePlatformConfig(ctx context.Context) string {
+	if s.runtimePlatformConfig != "" {
+		return s.runtimePlatformConfig
+	}
+	bindings, err := s.store.ListAgentPlatforms(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, b := range bindings {
+		if ac := strings.TrimSpace(b.ActivePlatformConfig); ac != "" {
+			return ac
+		}
+		if ap := strings.TrimSpace(b.ActivePlatform); ap != "" {
+			return ap
+		}
+	}
+	return s.runtimePlatform
+}
+
+func (s *Service) isRestartPending(runtimeConfig string, ap entity.AgentProfile) bool {
 	if !ap.IsActive {
 		return false
 	}
-	if runtimePlatform != "" {
-		return ap.Platform != runtimePlatform
+	targetCfg := strings.TrimSpace(ap.PlatformConfig)
+	if targetCfg == "" {
+		targetCfg = ap.Platform
 	}
-	if ap.ActivePlatform != "" {
-		return ap.Platform != ap.ActivePlatform
+	if runtimeConfig != "" {
+		return targetCfg != runtimeConfig
+	}
+	activeCfg := strings.TrimSpace(ap.ActivePlatformConfig)
+	if activeCfg == "" {
+		activeCfg = ap.ActivePlatform
+	}
+	if activeCfg != "" {
+		return targetCfg != activeCfg
 	}
 	return false
 }
@@ -726,7 +796,7 @@ func (s *Service) isModelUsedByRunningAgent(ctx context.Context, modelName strin
 	if err != nil {
 		return false, err
 	}
-	if s.isRestartPending(s.resolveRuntimePlatform(ctx), *active) {
+	if s.isRestartPending(s.resolveRuntimePlatformConfig(ctx), *active) {
 		return false, nil
 	}
 	if active.ChatModel == modelName || active.VisionModel == modelName {

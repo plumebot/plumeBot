@@ -1002,3 +1002,46 @@ html[data-fx="soft"] .hero-rune-ring, html[data-fx="off"] .hero-rune-ring { disp
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 多平台配置池与扫码弹窗 */
+.plat-filter-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.plat-chip {
+  padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  border: 1px solid var(--line-2); background: var(--card-2); color: var(--ink-2); transition: all .2s var(--ease);
+}
+.plat-chip:hover { border-color: rgba(227,181,82,.55); color: var(--ink); }
+.plat-chip.on { background: var(--pri); color: #fff; border-color: transparent; }
+
+.plat-group { margin-top: 12px; }
+.plat-group-title { font-size: 12px; font-weight: 700; color: var(--gold-3); letter-spacing: .8px; margin-bottom: 8px; }
+html[data-theme="dark"] .plat-group-title { color: var(--gold); }
+
+.qr-modal-scrim {
+  position: fixed; inset: 0; z-index: 130; display: flex; align-items: center; justify-content: center; padding: 16px;
+  background: rgba(20, 24, 52, .45); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+}
+.qr-modal {
+  width: min(440px, 96vw); background: var(--card-2); border-radius: var(--r-lg); padding: 22px 24px;
+  border: 1px solid rgba(227,181,82,.45); box-shadow: var(--sh-2);
+}
+.qr-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.qr-modal-head h3 { margin: 0; font-size: 15.5px; }
+.qr-modal-body { display: flex; flex-direction: column; align-items: center; padding: 18px 8px 6px; text-align: center; }
+.qr-loading { padding: 48px 16px; color: var(--mute); font-size: 13px; }
+.qr-frame {
+  position: relative; padding: 10px; border-radius: 16px; background: #fff;
+  border: 2px solid rgba(227,181,82,.55); box-shadow: 0 14px 32px -16px rgba(38,43,74,.35);
+}
+.qr-img { display: block; width: 220px; height: 220px; image-rendering: pixelated; }
+.qr-overlay {
+  position: absolute; inset: 0; border-radius: 14px; background: rgba(255,255,255,.94); color: #262b4a;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 14px; font-weight: 650;
+}
+.qr-status-pill {
+  margin-top: 14px; padding: 6px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  background: var(--pri-soft); color: var(--pri-ink);
+}
+.qr-status-pill.is-scanned { background: var(--gold-soft); color: var(--gold-ink); }
+.qr-status-pill.is-ok { background: var(--ok-soft); color: var(--ok-ink); }
+.qr-status-pill.is-expired { background: var(--rose-soft); color: var(--rose-ink); }
+.qr-link-row { margin-top: 10px; }

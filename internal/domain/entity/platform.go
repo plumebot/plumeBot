@@ -20,20 +20,23 @@ func IsSupportedPlatform(platform string) bool {
 	}
 }
 
-// AgentPlatform 表示 Agent 与 IM 平台的绑定关系，ActivePlatform 记录上次成功启动的平台。
+// AgentPlatform 表示 Agent 与 IM 平台及具名连接配置的绑定关系。
 type AgentPlatform struct {
-	Agent          string
-	Platform       string
-	ActivePlatform string
-	UpdatedAt      int64
+	Agent                string
+	Platform             string
+	ActivePlatform       string
+	PlatformConfig       string
+	ActivePlatformConfig string
+	UpdatedAt            int64
 }
 
 type AgentPlatformSwitch struct {
-	Binding          AgentPlatform
-	PrevPlatform     string
-	HadRecord        bool
-	Changed          bool
-	ClearedSchedules int64
+	Binding            AgentPlatform
+	PrevPlatform       string
+	PrevPlatformConfig string
+	HadRecord          bool
+	Changed            bool
+	ClearedSchedules   int64
 }
 
 type OneBotPlatformConfig struct {
@@ -49,10 +52,13 @@ type QQBotPlatformConfig struct {
 }
 
 type PlatformConfig struct {
-	Platform  string
-	OneBot    OneBotPlatformConfig
-	QQBot     QQBotPlatformConfig
-	UpdatedAt int64
+	Name        string
+	DisplayName string
+	Platform    string
+	OneBot      OneBotPlatformConfig
+	QQBot       QQBotPlatformConfig
+	CreatedAt   int64
+	UpdatedAt   int64
 }
 
 type OneBotConfigView struct {
@@ -69,18 +75,32 @@ type QQBotConfigView struct {
 	Sandbox            bool
 }
 
-// PlatformConfigView 表示平台配置的脱敏展示视图，包含环境变量覆盖和就绪态。
+// PlatformConfigView 表示平台配置的脱敏展示视图，包含环境变量覆盖、运行态和引用关系。
 type PlatformConfigView struct {
+	Name          string
+	DisplayName   string
 	Platform      string
 	Ready         bool
+	IsRunning     bool
+	BoundAgents   []string
 	MissingFields []string
 	EnvOverridden map[string]bool
+	CreatedAt     int64
 	UpdatedAt     int64
 	OneBot        *OneBotConfigView
 	QQBot         *QQBotConfigView
 }
 
+type PlatformConfigList struct {
+	Items              []PlatformConfigView
+	RuntimeConfig      string
+	RuntimePlatform    string
+	SupportedPlatforms []string
+}
+
 type PlatformConfigUpdate struct {
+	Name              string
+	DisplayName       string
 	Platform          string
 	SelfID            string
 	WsURL             string
@@ -101,6 +121,7 @@ type AgentPlatformList struct {
 	Items              []AgentPlatform
 	SupportedPlatforms []string
 	PlatformReadiness  map[string]bool
+	ConfigReadiness    map[string]bool
 }
 
 type AgentPlatformSetResult struct {

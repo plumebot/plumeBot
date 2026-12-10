@@ -26,6 +26,7 @@ import (
 	"plumebot/internal/infra/ai/tools"
 	"plumebot/internal/infra/imagecache"
 	"plumebot/internal/infra/logfile"
+	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/infra/sqlite"
 	"plumebot/internal/infra/updater"
 	"plumebot/internal/service/admin"
@@ -239,7 +240,7 @@ func run() (bool, string) {
 		cfg.Onebot.WsURL = config.DefaultWsURL
 	}
 
-	connector, _, pluginScheduler, err := resolveAndWireConnector(
+	connector, _, pluginScheduler, runtimeConfigName, err := resolveAndWireConnector(
 		ctx,
 		connectorRegistry,
 		agentName,
@@ -259,6 +260,10 @@ func run() (bool, string) {
 	if err != nil {
 		logger.Fatal("初始化平台连接器失败", logger.Err(err))
 	}
+	_, _ = loadPlatformConfigByName(ctx, storageInfra, cfg, runtimeConfigName)
+	if cfg.Onebot.WsURL == "" {
+		cfg.Onebot.WsURL = config.DefaultWsURL
+	}
 	defer func() {
 		if err := connector.Close(); err != nil {
 			logger.Warn("关闭平台连接器失败", logger.Err(err))
@@ -275,6 +280,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在连接 OneBot (NapCat)",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.S("ws_url", cfg.Onebot.WsURL),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
@@ -286,6 +292,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在连接 QQ 官方机器人平台",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.B("qqbot_sandbox", cfg.QQBot.Sandbox),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
@@ -297,6 +304,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在运行平台连接器",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
 			logger.S("llm_base_url", entryBaseURL(chat)),
@@ -339,7 +347,7 @@ func run() (bool, string) {
 
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
+		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
 	} else {
 		web = startPingWeb(cfg.Admin.Port)
 	}
@@ -414,7 +422,7 @@ const (
 func startAdminWeb(
 	cfg config.Config,
 	rawSeedCfg config.Config,
-	runtimePlatform, dataDir, exePath string,
+	runtimePlatform, runtimeConfigName, dataDir, exePath string,
 	store domain.Storage,
 	memSvc *memory.MemoryService,
 	groupCfgInv domain.GroupConfigInvalidator,
@@ -423,7 +431,7 @@ func startAdminWeb(
 	availableTools []entity.AvailableTool,
 ) *http.Server {
 	handler := buildAdminWebHandler(
-		cfg, rawSeedCfg, runtimePlatform, dataDir, exePath,
+		cfg, rawSeedCfg, runtimePlatform, runtimeConfigName, dataDir, exePath,
 		store, memSvc, groupCfgInv, updateSvc, reloader, availableTools,
 	)
 	return newAdminWebServer(handler, adminEffectivePort(cfg.Admin.Port))
@@ -433,7 +441,7 @@ func startAdminWeb(
 func buildAdminWebHandler(
 	cfg config.Config,
 	rawSeedCfg config.Config,
-	runtimePlatform, dataDir, exePath string,
+	runtimePlatform, runtimeConfigName, dataDir, exePath string,
 	store domain.Storage,
 	memSvc *memory.MemoryService,
 	groupCfgInv domain.GroupConfigInvalidator,
@@ -468,6 +476,8 @@ func buildAdminWebHandler(
 		memSvc,
 		mgr,
 		admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform),
+		admin.WithRuntimePlatformConfig(runtimeConfigName),
+		admin.WithQRProviders(qqbot.NewQRConnectProvider()),
 		admin.WithGroupConfigInvalidator(groupCfgInv),
 		admin.WithRuntimeReloader(reloader),
 		admin.WithAvailableTools(availableTools),

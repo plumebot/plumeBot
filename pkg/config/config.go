@@ -17,11 +17,64 @@ import (
 var defaultConfigYAML []byte
 
 const (
-	EnvSelfID            = "PLUMEBOT_SELFID"
-	EnvQQBotAppID        = "PLUMEBOT_QQBOT_APPID"
-	EnvQQBotSecret       = "PLUMEBOT_QQBOT_SECRET"
-	EnvModelAPIKeyPrefix = "PLUMEBOT_APIKEY_"
+	EnvSelfID                 = "PLUMEBOT_SELFID"
+	EnvQQBotAppID             = "PLUMEBOT_QQBOT_APPID"
+	EnvQQBotSecret            = "PLUMEBOT_QQBOT_SECRET"
+	EnvModelAPIKeyPrefix      = "PLUMEBOT_APIKEY_"
+	EnvSelfIDPrefix           = "PLUMEBOT_SELFID_"
+	EnvOneBotTokenPrefix      = "PLUMEBOT_ONEBOT_TOKEN_"
+	EnvQQBotAppIDPrefix       = "PLUMEBOT_QQBOT_APPID_"
+	EnvQQBotSecretPrefix      = "PLUMEBOT_QQBOT_SECRET_"
 )
+
+// SanitizedEnvSuffix 将配置名称归一化为仅含 [A-Z0-9_] 的大写环境变量后缀。
+func SanitizedEnvSuffix(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(upper))
+	for _, r := range upper {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	return sb.String()
+}
+
+// LookupPlatformConfigEnv 按配置名精确/归一化查找环境变量，仅在匹配默认配置名时回退到旧全局环境变量。
+func LookupPlatformConfigEnv(prefix, configName, legacyEnv, legacyDefaultName string, lookup func(string) string) (val string, envVar string) {
+	trimmed := strings.TrimSpace(configName)
+	if trimmed == "" {
+		return "", ""
+	}
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	upper := strings.ToUpper(trimmed)
+	exact := prefix + upper
+	if v := strings.TrimSpace(lookup(exact)); v != "" {
+		return v, exact
+	}
+	sanitizedSuffix := SanitizedEnvSuffix(trimmed)
+	if sanitizedSuffix != "" {
+		sanitized := prefix + sanitizedSuffix
+		if sanitized != exact {
+			if v := strings.TrimSpace(lookup(sanitized)); v != "" {
+				return v, sanitized
+			}
+		}
+	}
+	if legacyEnv != "" && trimmed == legacyDefaultName {
+		if v := strings.TrimSpace(lookup(legacyEnv)); v != "" {
+			return v, legacyEnv
+		}
+	}
+	return "", ""
+}
 
 // ModelAPIKeyEnvVar 返回指定模型条目的 api_key 环境变量名。
 func ModelAPIKeyEnvVar(name string) string {
