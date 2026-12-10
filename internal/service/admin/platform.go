@@ -297,8 +297,6 @@ func (s *Service) ensurePlatformPoolSeeded(ctx context.Context) error {
 	ob.SelfID = strings.TrimSpace(ob.SelfID)
 	ob.WsURL = strings.TrimSpace(ob.WsURL)
 	ob.AccessToken = strings.TrimSpace(ob.AccessToken)
-	ob.WebUIURL = strings.TrimSpace(ob.WebUIURL)
-	ob.WebUIToken = strings.TrimSpace(ob.WebUIToken)
 	if ob.WsURL == "" {
 		ob.WsURL = config.DefaultWsURL
 	}
@@ -362,30 +360,10 @@ func applyPlatformUpdateFields(next *entity.PlatformConfig, existing *entity.Pla
 			nextToken = token
 		}
 
-		webuiURL := strings.TrimSpace(in.WebUIURL)
-		if webuiURL != "" && !isValidHTTPURL(webuiURL) {
-			return entity.ValidationErrorf("onebot.webui_url 非法（需为 http:// 或 https:// 地址且不含空白）")
-		}
-		webuiToken := strings.TrimSpace(in.WebUIToken)
-		if in.ClearWebUIToken && webuiToken != "" {
-			return entity.ValidationErrorf("不能同时填写 webui_token 与 clear_webui_token=true")
-		}
-		var nextWebUIToken string
-		if existing != nil {
-			nextWebUIToken = existing.OneBot.WebUIToken
-		}
-		if in.ClearWebUIToken {
-			nextWebUIToken = ""
-		} else if webuiToken != "" {
-			nextWebUIToken = webuiToken
-		}
-
 		next.OneBot = entity.OneBotPlatformConfig{
 			SelfID:      selfID,
 			WsURL:       wsURL,
 			AccessToken: nextToken,
-			WebUIURL:    webuiURL,
-			WebUIToken:  nextWebUIToken,
 		}
 	case entity.PlatformQQBot:
 		appID := strings.TrimSpace(in.AppID)
@@ -465,10 +443,6 @@ func (s *Service) buildPlatformConfigView(cfg entity.PlatformConfig, runtimeConf
 			ob.AccessToken = envToken
 			envOverridden["access_token"] = true
 		}
-		if envWUToken, _ := config.LookupPlatformConfigEnv(config.EnvOneBotWebUITokenPrefix, name, "", "", s.lookupEnv); envWUToken != "" {
-			ob.WebUIToken = envWUToken
-			envOverridden["webui_token"] = true
-		}
 		wsURL := strings.TrimSpace(ob.WsURL)
 		if wsURL == "" {
 			wsURL = config.DefaultWsURL
@@ -477,7 +451,6 @@ func (s *Service) buildPlatformConfigView(cfg entity.PlatformConfig, runtimeConf
 			missing = append(missing, "ws_url")
 		}
 		token := strings.TrimSpace(ob.AccessToken)
-		wuToken := strings.TrimSpace(ob.WebUIToken)
 		view.MissingFields = missing
 		view.Ready = len(missing) == 0
 		view.OneBot = &entity.OneBotConfigView{
@@ -485,9 +458,6 @@ func (s *Service) buildPlatformConfigView(cfg entity.PlatformConfig, runtimeConf
 			WsURL:             wsURL,
 			AccessTokenSet:    token != "",
 			AccessTokenMasked: maskSecret(token),
-			WebUIURL:          strings.TrimSpace(ob.WebUIURL),
-			WebUITokenSet:     wuToken != "",
-			WebUITokenMasked:  maskSecret(wuToken),
 		}
 	case entity.PlatformQQBot:
 		qb := cfg.QQBot
@@ -520,9 +490,35 @@ func (s *Service) buildPlatformConfigView(cfg entity.PlatformConfig, runtimeConf
 }
 
 func (s *Service) isPlatformConfigRestartRequired(ctx context.Context, configName string) (bool, error) {
-	if rtCfg := s.resolveRuntimePlatformConfig(ctx); rtCfg != "" && rtCfg == configName {
+	rtCfg := s.resolveRuntimePlatformConfig(ctx)
+	if rtCfg != "" && rtCfg == configName {
 		return true, nil
 	}
+
+	activeAgent, activeErr := s.store.GetActiveAgent(ctx)
+	if activeErr != nil && !errors.Is(activeErr, entity.ErrNotFound) {
+		return false, activeErr
+	}
+	if activeAgent != nil {
+		targetCfg := strings.TrimSpace(activeAgent.PlatformConfig)
+		if targetCfg == "" {
+			targetCfg = activeAgent.Platform
+		}
+		activeCfg := strings.TrimSpace(activeAgent.ActivePlatformConfig)
+		if activeCfg == "" {
+			activeCfg = activeAgent.ActivePlatform
+		}
+		return targetCfg == configName || activeCfg == configName, nil
+	}
+
+	agents, listErr := s.store.ListAgents(ctx)
+	if listErr != nil {
+		return false, listErr
+	}
+	if len(agents) > 0 {
+		return false, nil
+	}
+
 	bindings, err := s.store.ListAgentPlatforms(ctx)
 	if err != nil {
 		return false, err
@@ -540,7 +536,7 @@ func (s *Service) isPlatformConfigRestartRequired(ctx context.Context, configNam
 			return true, nil
 		}
 	}
-	if s.resolveRuntimePlatformConfig(ctx) == "" && len(bindings) == 0 {
+	if rtCfg == "" && len(bindings) == 0 {
 		return configName == entity.PlatformOneBot, nil
 	}
 	return false, nil

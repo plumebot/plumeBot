@@ -33,7 +33,7 @@ func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPa
 	fs.SetOutput(stderr)
 	showVersion := fs.Bool("version", false, "显示版本信息并退出")
 	checkConfig := fs.String("check-config", "", "只读校验指定配置文件并退出")
-	bindPlatform := fs.String("bind-platform", "", "切换当前 Agent 绑定的 IM 平台（onebot | qqbot）并退出")
+	bindPlatform := fs.String("bind-platform", "", "切换当前 Agent 绑定的 IM 平台或具名连接配置（如 onebot | qqbot | 自定义配置名）并退出")
 	lookupQQBotID := fs.String("lookup-qqbot-id", "", "只读反查 QQBot 800 号段短号或原始 openid 的映射记录并退出")
 
 	if err := fs.Parse(args); err != nil {

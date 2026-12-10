@@ -43,11 +43,18 @@ func TestQQBotQRConnectLifecycle(t *testing.T) {
 			if step == 1 {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"retcode": 0,
-					"data":    map[string]any{"status": bindStatusPending},
+					"data":    map[string]any{"status": bindStatusNone},
 				})
 				return
 			}
 			if step == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"retcode": 0,
+					"data":    map[string]any{"status": bindStatusPending},
+				})
+				return
+			}
+			if step == 3 {
 				block, _ := aes.NewCipher(capturedKey)
 				gcm, _ := cipher.NewGCM(block)
 				iv := make([]byte, 12)
@@ -91,16 +98,22 @@ func TestQQBotQRConnectLifecycle(t *testing.T) {
 		t.Fatalf("QRURL 缺少 task_id: %q", startRes.QRURL)
 	}
 
-	// 1. 等待中。
+	// 1. 等待扫码。
 	p1, err := provider.Poll(context.Background(), startRes.Handle)
 	if err != nil || p1.Status != entity.QRStatusPending {
 		t.Fatalf("第 1 次轮询应为 pending, 实际: %+v err=%v", p1, err)
 	}
 
-	// 2. 绑定成功：本地解密获取 AppID 与 ClientSecret，并自动清零句柄内密钥。
+	// 2. 已扫码待确认。
+	pScanned, err := provider.Poll(context.Background(), startRes.Handle)
+	if err != nil || pScanned.Status != entity.QRStatusScanned {
+		t.Fatalf("第 2 次轮询应为 scanned, 实际: %+v err=%v", pScanned, err)
+	}
+
+	// 3. 绑定成功：本地解密获取 AppID 与 ClientSecret，并自动清零句柄内密钥。
 	p2, err := provider.Poll(context.Background(), startRes.Handle)
 	if err != nil || p2.Status != entity.QRStatusSucceeded {
-		t.Fatalf("第 2 次轮询应成功, 实际: %+v err=%v", p2, err)
+		t.Fatalf("第 3 次轮询应成功, 实际: %+v err=%v", p2, err)
 	}
 	if p2.AppID != "102030405" || p2.ClientSecret != expectedSecret {
 		t.Fatalf("解密凭证不符: appID=%q secret=%q", p2.AppID, p2.ClientSecret)
@@ -111,8 +124,8 @@ func TestQQBotQRConnectLifecycle(t *testing.T) {
 		t.Fatal("密钥清零后继续轮询应返回错误")
 	}
 
-	// 3. 测试过期分支与 Cleanup。
-	pollStep.Store(2)
+	// 4. 测试过期分支与 Cleanup。
+	pollStep.Store(3)
 	start2, err := provider.Start(context.Background(), entity.QRConnectTarget{})
 	if err != nil {
 		t.Fatal(err)

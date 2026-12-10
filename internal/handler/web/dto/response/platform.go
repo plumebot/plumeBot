@@ -5,9 +5,6 @@ type OneBotConfigView struct {
 	WsURL             string `json:"ws_url"`
 	AccessTokenSet    bool   `json:"access_token_set"`
 	AccessTokenMasked string `json:"access_token_masked"`
-	WebUIURL          string `json:"webui_url"`
-	WebUITokenSet     bool   `json:"webui_token_set"`
-	WebUITokenMasked  string `json:"webui_token_masked"`
 }
 
 type QQBotConfigView struct {

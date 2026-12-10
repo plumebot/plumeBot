@@ -59,40 +59,18 @@ func TestQRConnectServiceCreateUpdateCancelAndBounds(t *testing.T) {
 		},
 	}
 
-	obProv := &fakeQRProvider{
-		platform: entity.PlatformOneBot,
-		startFn: func(_ context.Context, target entity.QRConnectTarget) (entity.QRStartResult, error) {
-			if target.WebUIURL == "" {
-				return entity.QRStartResult{}, entity.ValidationErrorf("缺少 WebUIURL")
-			}
-			return entity.QRStartResult{
-				QRImage:   "data:image/png;base64,BBBB",
-				ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
-				Handle:    "ob-h",
-			}, nil
-		},
-		pollFn: func(_ context.Context, _ any) (entity.QRPollResult, error) {
-			return entity.QRPollResult{
-				Status:      entity.QRStatusSucceeded,
-				Message:     "已登录",
-				AccountHint: "测试号 (2847192034)",
-				SelfID:      "2847192034",
-			}, nil
-		},
-	}
-
 	svc := NewService(
 		store,
 		nil,
 		jwt.NewManager("test-secret", time.Hour),
 		WithPlatformDefaults(
-			entity.OneBotPlatformConfig{WsURL: "ws://127.0.0.1:3001", WebUIURL: "http://127.0.0.1:6099"},
+			entity.OneBotPlatformConfig{WsURL: "ws://127.0.0.1:3001"},
 			entity.QQBotPlatformConfig{},
-			entity.PlatformOneBot,
+			entity.PlatformQQBot,
 		),
-		WithRuntimePlatformConfig(entity.PlatformOneBot),
+		WithRuntimePlatformConfig("qqbot-qr"),
 		WithEnvLookup(func(string) string { return "" }),
-		WithQRProviders(qqProv, obProv),
+		WithQRProviders(qqProv),
 	)
 	ctx := context.Background()
 
@@ -117,8 +95,8 @@ func TestQRConnectServiceCreateUpdateCancelAndBounds(t *testing.T) {
 	if strings.Contains(pollRes.Config.QQBot.ClientSecretMasked, "plain-secret") {
 		t.Fatalf("掩码不得包含明文: %q", pollRes.Config.QQBot.ClientSecretMasked)
 	}
-	if pollRes.RestartRequired {
-		t.Fatal("新建非运行中配置不应要求重启")
+	if !pollRes.RestartRequired {
+		t.Fatal("运行中同名配置应标记 restart_required=true")
 	}
 	if _, err := svc.PollQRConnect(ctx, "admin", sess.SessionID); !errors.Is(err, entity.ErrNotFound) {
 		t.Fatalf("完成后的会话应已销毁, 实际: %v", err)
@@ -127,34 +105,40 @@ func TestQRConnectServiceCreateUpdateCancelAndBounds(t *testing.T) {
 		t.Fatalf("应调用 Cleanup 释放密钥, 实际: %d", qqProv.cleanups.Load())
 	}
 
-	// 2. OneBot 扫码登录并自动回填 self_id，因是运行中配置所以 restart_required=true。
-	obSess, err := svc.StartQRConnect(ctx, "admin", entity.QRConnectStartRequest{
+	// 2. 对 onebot 配置发起扫码应被明确拒绝。
+	if _, err := svc.StartQRConnect(ctx, "admin", entity.QRConnectStartRequest{
 		Mode:       "update",
 		ConfigName: entity.PlatformOneBot,
-	})
-	if err != nil {
-		t.Fatalf("StartQRConnect(onebot) 失败: %v", err)
-	}
-	obPoll, err := svc.PollQRConnect(ctx, "admin", obSess.SessionID)
-	if err != nil || obPoll.Status != entity.QRStatusSucceeded {
-		t.Fatalf("PollQRConnect(onebot) 失败: %+v err=%v", obPoll, err)
-	}
-	if !obPoll.RestartRequired || obPoll.Config.OneBot.SelfID != "2847192034" {
-		t.Fatalf("OneBot 扫码回填与重启标记不符: %+v", obPoll)
+	}); !isValidation(err) {
+		t.Fatalf("onebot 暂不支持扫码应返回 ValidationError, 实际: %v", err)
 	}
 
-	// 3. 取消会话会清理资源；会话池上限拦截超过 16 个并发会话。
+	// 3. 对已有 qqbot 配置发起 update 扫码；取消会话会清理资源；会话池上限拦截超过 16 个并发会话。
+	updSess, err := svc.StartQRConnect(ctx, "admin", entity.QRConnectStartRequest{
+		Mode:       "update",
+		ConfigName: "qqbot-qr",
+	})
+	if err != nil {
+		t.Fatalf("StartQRConnect(update) 失败: %v", err)
+	}
+	if err := svc.CancelQRConnect(ctx, updSess.SessionID); err != nil {
+		t.Fatalf("CancelQRConnect 失败: %v", err)
+	}
+	if qqProv.cleanups.Load() != 2 {
+		t.Fatalf("CancelQRConnect 应调用 Cleanup, 实际: %d", qqProv.cleanups.Load())
+	}
+
 	for i := 0; i < maxActiveQRSessions; i++ {
 		if _, err := svc.StartQRConnect(ctx, "admin", entity.QRConnectStartRequest{
 			Mode:       "update",
-			ConfigName: entity.PlatformOneBot,
+			ConfigName: "qqbot-qr",
 		}); err != nil {
 			t.Fatalf("第 %d 个并发会话应成功: %v", i+1, err)
 		}
 	}
 	if _, err := svc.StartQRConnect(ctx, "admin", entity.QRConnectStartRequest{
 		Mode:       "update",
-		ConfigName: entity.PlatformOneBot,
+		ConfigName: "qqbot-qr",
 	}); !isValidation(err) {
 		t.Fatalf("超出并发会话上限应返回 ValidationError, 实际: %v", err)
 	}

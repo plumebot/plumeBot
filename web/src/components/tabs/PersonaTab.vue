@@ -581,9 +581,9 @@ async function saveAgent() {
       })
       await loadAll(true, name)
       if (res?.restart_required) {
-        markRestartRequired('修改活跃智能体绑定平台')
+        markRestartRequired('修改活跃智能体绑定配置')
         const clearedHint = res.cleared_schedules > 0 ? `，已清理 ${res.cleared_schedules} 条未执行定时计划` : ''
-        flash(`配置已保存${clearedHint}；因变更了运行平台，请点击顶部「立即优雅重启」生效`, true)
+        flash(`配置已保存${clearedHint}；因变更了运行连接配置，请点击顶部「立即优雅重启」生效`, true)
       } else if (res?.reloaded) {
         flash('配置与人设已保存并热重载生效（免重启）', true)
       } else {
@@ -618,7 +618,7 @@ async function activateAgent(it) {
     const prefer = editingMode.value === 'create' ? '' : it.name
     await loadAll(true, prefer)
     if (res?.restart_required) {
-      markRestartRequired('跨平台切换当前智能体')
+      markRestartRequired('跨配置切换当前智能体')
       const clearedHint = res.cleared_schedules > 0 ? `，已清理 ${res.cleared_schedules} 条未执行定时计划` : ''
       flash(`已设为目标生效智能体${clearedHint}；请点击顶部「立即优雅重启」切换平台连接器`, true)
     } else if (res?.reloaded) {

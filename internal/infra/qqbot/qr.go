@@ -227,10 +227,15 @@ func (p *QRConnectProvider) Poll(ctx context.Context, handle any) (entity.QRPoll
 	}
 
 	switch resp.Data.Status {
-	case bindStatusNone, bindStatusPending:
+	case bindStatusNone:
 		return entity.QRPollResult{
 			Status:  entity.QRStatusPending,
-			Message: "等待手机 QQ 扫码并确认授权…",
+			Message: "等待手机 QQ 扫描二维码…",
+		}, nil
+	case bindStatusPending:
+		return entity.QRPollResult{
+			Status:  entity.QRStatusScanned,
+			Message: "已扫码，请在手机 QQ 上确认授权…",
 		}, nil
 	case bindStatusExpired:
 		h.mu.Lock()

@@ -307,3 +307,75 @@ func TestSetAgentPlatformMultiAgentIsolation(t *testing.T) {
 		t.Fatalf("修改活跃 Agent 平台应清计划并标重启, 实际 %+v", alphaRes)
 	}
 }
+
+func TestUpdateInactiveAgentPlatformConfigDoesNotRequireRestart(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	svc := NewService(
+		store,
+		nil,
+		jwt.NewManager("test-secret", time.Hour),
+		WithPlatformDefaults(
+			entity.OneBotPlatformConfig{SelfID: "10001", WsURL: "ws://127.0.0.1:3001"},
+			entity.QQBotPlatformConfig{},
+			entity.PlatformOneBot,
+		),
+		WithRuntimePlatformConfig(entity.PlatformOneBot),
+		WithEnvLookup(func(string) string { return "" }),
+	)
+
+	if _, err := svc.CreatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:         "qqbot-beta",
+		DisplayName:  "Beta 专用 QQBot",
+		Platform:     entity.PlatformQQBot,
+		AppID:        "10203040",
+		ClientSecret: "sec-beta-123",
+	}); err != nil {
+		t.Fatalf("CreatePlatformConfig 失败: %v", err)
+	}
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:           "Alpha",
+		IsActive:       true,
+		Platform:       entity.PlatformOneBot,
+		PlatformConfig: entity.PlatformOneBot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAgent(ctx, entity.AgentProfile{
+		Name:           "Beta",
+		IsActive:       false,
+		Platform:       entity.PlatformQQBot,
+		PlatformConfig: "qqbot-beta",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resBeta, err := svc.UpdatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:    "qqbot-beta",
+		AppID:   "10203041",
+		Sandbox: true,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePlatformConfig(qqbot-beta) 失败: %v", err)
+	}
+	if resBeta.RestartRequired {
+		t.Fatal("修改仅被非活跃 Agent 绑定的配置不应触发 restart_required=true")
+	}
+
+	resOB, err := svc.UpdatePlatformConfig(ctx, "admin", entity.PlatformConfigUpdate{
+		Name:   entity.PlatformOneBot,
+		SelfID: "10002",
+		WsURL:  "ws://127.0.0.1:3001",
+	})
+	if err != nil {
+		t.Fatalf("UpdatePlatformConfig(onebot) 失败: %v", err)
+	}
+	if !resOB.RestartRequired {
+		t.Fatal("修改当前运行中配置应触发 restart_required=true")
+	}
+}

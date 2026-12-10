@@ -358,6 +358,13 @@ func switchAgentPlatform(ctx context.Context, store domain.Storage, agentName, t
 
 	if _, err := store.GetPlatformConfig(ctx, target); errors.Is(err, entity.ErrNotFound) {
 		if !isSupportedPlatform(target) {
+			if list, listErr := store.ListPlatformConfigs(ctx); listErr == nil && len(list) > 0 {
+				names := make([]string, 0, len(list))
+				for _, item := range list {
+					names = append(names, item.Name)
+				}
+				return platformBindResult{}, fmt.Errorf("未找到平台配置 %q，且非受支持平台（%s；当前已存在配置: %s）", target, strings.Join(supportedPlatforms, " 或 "), strings.Join(names, ", "))
+			}
 			return platformBindResult{}, fmt.Errorf("未找到平台配置 %q，且非受支持平台（%s）", target, strings.Join(supportedPlatforms, " 或 "))
 		}
 	} else if err != nil {

@@ -43,8 +43,6 @@ type OneBotPlatformConfig struct {
 	SelfID      string
 	WsURL       string
 	AccessToken string
-	WebUIURL    string
-	WebUIToken  string
 }
 
 type QQBotPlatformConfig struct {
@@ -68,9 +66,6 @@ type OneBotConfigView struct {
 	WsURL             string
 	AccessTokenSet    bool
 	AccessTokenMasked string
-	WebUIURL          string
-	WebUITokenSet     bool
-	WebUITokenMasked  string
 }
 
 type QQBotConfigView struct {
@@ -111,9 +106,6 @@ type PlatformConfigUpdate struct {
 	WsURL             string
 	AccessToken       string
 	ClearAccessToken  bool
-	WebUIURL          string
-	WebUIToken        string
-	ClearWebUIToken   bool
 	AppID             string
 	ClientSecret      string
 	ClearClientSecret bool

@@ -1,6 +1,8 @@
 package web
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -117,8 +119,8 @@ func (h *PlatformHandler) deleteConfig(c *gin.Context) {
 
 func (h *PlatformHandler) startConfigQR(c *gin.Context) {
 	var req request.QRConnectStart
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 			fail(c, http.StatusBadRequest, response.CodeBadRequest, "请求体格式错误")
 			return
 		}
@@ -127,8 +129,6 @@ func (h *PlatformHandler) startConfigQR(c *gin.Context) {
 		Mode:       "update",
 		ConfigName: c.Param("name"),
 		Sandbox:    req.Sandbox,
-		WebUIURL:   req.WebUIURL,
-		WebUIToken: req.WebUIToken,
 	})
 	if err != nil {
 		handleError(c, err)
@@ -153,8 +153,6 @@ func (h *PlatformHandler) startCreateQR(c *gin.Context) {
 		DisplayName: req.DisplayName,
 		Platform:    req.Platform,
 		Sandbox:     req.Sandbox,
-		WebUIURL:    req.WebUIURL,
-		WebUIToken:  req.WebUIToken,
 	})
 	if err != nil {
 		handleError(c, err)
@@ -255,9 +253,6 @@ func toPlatformUpdateEntity(name string, req request.PlatformConfig) entity.Plat
 		WsURL:             req.WsURL,
 		AccessToken:       req.AccessToken,
 		ClearAccessToken:  req.ClearAccessToken,
-		WebUIURL:          req.WebUIURL,
-		WebUIToken:        req.WebUIToken,
-		ClearWebUIToken:   req.ClearWebUIToken,
 		AppID:             req.AppID,
 		ClientSecret:      req.ClientSecret,
 		ClearClientSecret: req.ClearClientSecret,
@@ -296,9 +291,6 @@ func toPlatformConfigViewDTO(v entity.PlatformConfigView) response.PlatformConfi
 			WsURL:             v.OneBot.WsURL,
 			AccessTokenSet:    v.OneBot.AccessTokenSet,
 			AccessTokenMasked: v.OneBot.AccessTokenMasked,
-			WebUIURL:          v.OneBot.WebUIURL,
-			WebUITokenSet:     v.OneBot.WebUITokenSet,
-			WebUITokenMasked:  v.OneBot.WebUITokenMasked,
 		}
 	}
 	if v.QQBot != nil {

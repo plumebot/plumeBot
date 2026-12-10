@@ -71,13 +71,9 @@ let activeSessionId = ''
 
 const configName = computed(() => props.session?.config_name || '—')
 const modalTitle = computed(() => {
-  const p = props.session?.platform
-  if (p === 'qqbot') {
-    return props.session?.mode === 'create'
-      ? 'QQ 官方机器人 · 扫码新建配置'
-      : 'QQ 官方机器人 · 扫码绑定凭证'
-  }
-  return 'OneBot (NapCat) · 扫码登录 QQ'
+  return props.session?.mode === 'create'
+    ? 'QQ 官方机器人 · 扫码新建配置'
+    : 'QQ 官方机器人 · 扫码绑定凭证'
 })
 
 const isTerminalOverlay = computed(() => status.value === 'expired' || status.value === 'error')
@@ -88,7 +84,6 @@ const statusText = computed(() => {
     case 'scanned':
       return '已扫码，请在手机 QQ 上点击确认…'
     case 'succeeded':
-    case 'already_logged_in':
       return '连接成功，凭证已安全入库'
     case 'expired':
       return '二维码已过期，请重新生成'
@@ -104,7 +99,6 @@ const statusClass = computed(() => {
     case 'scanned':
       return 'is-scanned'
     case 'succeeded':
-    case 'already_logged_in':
       return 'is-ok'
     case 'expired':
     case 'error':
@@ -115,7 +109,7 @@ const statusClass = computed(() => {
 })
 
 const countdownText = computed(() => {
-  if (status.value === 'succeeded' || status.value === 'already_logged_in') {
+  if (status.value === 'succeeded') {
     return '即将关闭弹窗并更新配置池…'
   }
   if (status.value === 'expired' || remainingSec.value <= 0) return ''
@@ -146,7 +140,7 @@ function closeModal() {
   const sid = activeSessionId
   stopTimers()
   activeSessionId = ''
-  if (sid && status.value !== 'succeeded' && status.value !== 'already_logged_in') {
+  if (sid && status.value !== 'succeeded') {
     cancelRemoteSession(sid)
   }
   emit('close')
@@ -161,7 +155,7 @@ async function pollOnce() {
     status.value = res?.status || 'pending'
     message.value = res?.message || ''
     accountHint.value = res?.account_hint || ''
-    if (status.value === 'succeeded' || status.value === 'already_logged_in') {
+    if (status.value === 'succeeded') {
       stopTimers()
       activeSessionId = ''
       emit('succeeded', res)
@@ -194,7 +188,7 @@ function startSessionLoop(sess) {
   tickTimer = setInterval(() => {
     if (remainingSec.value > 0) {
       remainingSec.value -= 1
-      if (remainingSec.value <= 0 && status.value === 'pending') {
+      if (remainingSec.value <= 0 && (status.value === 'pending' || status.value === 'scanned')) {
         status.value = 'expired'
         message.value = '二维码已过期，请重新生成'
         stopTimers()
@@ -208,8 +202,29 @@ async function copyQRURL() {
   const raw = props.session?.qr_url || ''
   if (!raw) return
   try {
-    await navigator.clipboard.writeText(raw)
-    flash('已复制授权链接到剪贴板', true)
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(raw)
+      flash('已复制授权链接到剪贴板', true)
+      return
+    }
+  } catch {
+    // 回退到传统复制方案
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = raw
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    if (ok) {
+      flash('已复制授权链接到剪贴板', true)
+    } else {
+      flash('复制失败，请手动在浏览器打开')
+    }
   } catch {
     flash('复制失败，请手动在浏览器打开')
   }
@@ -218,12 +233,20 @@ async function copyQRURL() {
 watch(
   () => [props.open, props.session],
   ([isOpen, sess]) => {
-    if (!isOpen) {
+    const nextSid = sess?.session_id || ''
+    if (activeSessionId && (!isOpen || !nextSid || nextSid !== activeSessionId)) {
+      const oldSid = activeSessionId
       stopTimers()
       activeSessionId = ''
+      if (status.value !== 'succeeded') {
+        cancelRemoteSession(oldSid)
+      }
+    }
+    if (!isOpen) {
+      stopTimers()
       return
     }
-    if (sess && sess.session_id) {
+    if (nextSid && nextSid !== activeSessionId) {
       startSessionLoop(sess)
     }
   },
@@ -232,7 +255,7 @@ watch(
 
 onUnmounted(() => {
   stopTimers()
-  if (activeSessionId && status.value !== 'succeeded' && status.value !== 'already_logged_in') {
+  if (activeSessionId && status.value !== 'succeeded') {
     cancelRemoteSession(activeSessionId)
   }
 })

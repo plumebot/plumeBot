@@ -222,7 +222,6 @@
                 <span v-else class="muted">
                   QQ: {{ p.onebot?.self_id || '未填' }} ·
                   {{ p.onebot?.ws_url || '默认 WS' }}
-                  <template v-if="p.onebot?.webui_url"> · WebUI 已配</template>
                 </span>
               </td>
               <td>
@@ -239,10 +238,11 @@
               </td>
               <td>
                 <button
+                  v-if="p.platform === 'qqbot'"
                   type="button"
                   :disabled="deletingPlatform === p.name"
                   @click="startQRExisting(p)"
-                >{{ p.platform === 'qqbot' ? '扫码绑定' : '扫码登录' }}</button>
+                >扫码绑定</button>
                 <button class="gray" type="button" :disabled="deletingPlatform === p.name" @click="editPlatform(p)">编辑</button>
                 <button class="danger" type="button" :disabled="deletingPlatform === p.name" @click="deletePlatform(p)">删除</button>
               </td>
@@ -282,11 +282,8 @@
         <template v-if="platForm.platform === 'onebot'">
           <div class="row">
             <div>
-              <label>
-                Bot QQ 号（self_id）
-                <span v-if="editingPlatView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span>
-              </label>
-              <input v-model="platForm.self_id" inputmode="numeric" placeholder="可选；或通过扫码登录自动回填">
+              <label>Bot QQ 号（self_id）<span v-if="editingPlatView?.env_overridden?.self_id" class="ag-badge is-env inline-badge">ENV 托管</span></label>
+              <input v-model="platForm.self_id" inputmode="numeric" placeholder="可选，用于识别机器人自身消息">
             </div>
             <div>
               <label>WebSocket 地址（ws_url）</label>
@@ -307,33 +304,6 @@
               <label v-if="platMode === 'edit'" class="chk-line">
                 <input v-model="platForm.clear_access_token" type="checkbox" @change="onToggleClearPlatAccessToken">
                 <span>清空已保存的 Access Token</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="row">
-            <div>
-              <label>NapCat WebUI 地址（用于台内扫码登录）</label>
-              <input v-model="platForm.webui_url" placeholder="如 http://127.0.0.1:6099（可选）">
-            </div>
-            <div>
-              <label>
-                NapCat WebUI Token（当前：{{ platWebUITokenLabel }}）
-                <span v-if="editingPlatView?.env_overridden?.webui_token" class="ag-badge is-env inline-badge">ENV 托管</span>
-              </label>
-              <input
-                v-model="platForm.webui_token"
-                type="password"
-                autocomplete="new-password"
-                :disabled="platForm.clear_webui_token"
-                placeholder="留空保持现有 WebUI Token"
-              >
-            </div>
-            <div v-if="platMode === 'edit'" class="chk-col">
-              <label>WebUI Token 清理</label>
-              <label class="chk-line">
-                <input v-model="platForm.clear_webui_token" type="checkbox" @change="onToggleClearWebUIToken">
-                <span>清空已保存的 WebUI Token</span>
               </label>
             </div>
           </div>
@@ -478,9 +448,6 @@ const platForm = reactive({
   ws_url: 'ws://127.0.0.1:3001',
   access_token: '',
   clear_access_token: false,
-  webui_url: '',
-  webui_token: '',
-  clear_webui_token: false,
   app_id: '',
   client_secret: '',
   clear_client_secret: false,
@@ -498,6 +465,7 @@ const qrLoading = ref(false)
 const qrSession = ref(null)
 const qrError = ref('')
 let lastQRAction = null
+let qrCloseTimer = null
 
 const filteredPlatformViews = computed(() => {
   if (platformFilter.value === 'all') return platformViews.value
@@ -512,12 +480,6 @@ const platAccessTokenLabel = computed(() => {
   const ob = editingPlatView.value?.onebot
   if (!ob) return '未配置'
   return ob.access_token_set ? (ob.access_token_masked || '已配置') : '未配置'
-})
-
-const platWebUITokenLabel = computed(() => {
-  const ob = editingPlatView.value?.onebot
-  if (!ob) return '未配置'
-  return ob.webui_token_set ? (ob.webui_token_masked || '已配置') : '未配置'
 })
 
 const platQQSecretLabel = computed(() => {
@@ -636,10 +598,6 @@ function onToggleClearPlatAccessToken() {
   if (platForm.clear_access_token) platForm.access_token = ''
 }
 
-function onToggleClearWebUIToken() {
-  if (platForm.clear_webui_token) platForm.webui_token = ''
-}
-
 function onToggleClearQQSecret() {
   if (platForm.clear_client_secret) platForm.client_secret = ''
 }
@@ -654,9 +612,6 @@ function startCreatePlatform() {
   platForm.ws_url = 'ws://127.0.0.1:3001'
   platForm.access_token = ''
   platForm.clear_access_token = false
-  platForm.webui_url = ''
-  platForm.webui_token = ''
-  platForm.clear_webui_token = false
   platForm.app_id = ''
   platForm.client_secret = ''
   platForm.clear_client_secret = false
@@ -677,9 +632,6 @@ function editPlatform(p) {
   platForm.ws_url = p.onebot?.ws_url || 'ws://127.0.0.1:3001'
   platForm.access_token = ''
   platForm.clear_access_token = false
-  platForm.webui_url = p.onebot?.webui_url || ''
-  platForm.webui_token = ''
-  platForm.clear_webui_token = false
   platForm.app_id = p.qqbot?.app_id || ''
   platForm.client_secret = ''
   platForm.clear_client_secret = false
@@ -702,9 +654,6 @@ async function savePlatform() {
     ws_url: platForm.ws_url.trim(),
     access_token: platForm.clear_access_token ? '' : platForm.access_token.trim(),
     clear_access_token: !!platForm.clear_access_token,
-    webui_url: platForm.webui_url.trim(),
-    webui_token: platForm.clear_webui_token ? '' : platForm.webui_token.trim(),
-    clear_webui_token: !!platForm.clear_webui_token,
     app_id: platForm.app_id.trim(),
     client_secret: platForm.clear_client_secret ? '' : platForm.client_secret.trim(),
     clear_client_secret: !!platForm.clear_client_secret,
@@ -783,10 +732,7 @@ async function submitQRCreate() {
 }
 
 async function startQRExisting(p) {
-  if (p.platform === 'onebot' && !p.onebot?.webui_url) {
-    editPlatform(p)
-    return flash('请先填写 NapCat WebUI 地址并保存后再发起扫码登录')
-  }
+  if (p.platform !== 'qqbot') return
   await launchQRSession(() => api('/platforms/configs/' + encodeURIComponent(p.name) + '/qr/start', {
     method: 'POST',
     body: {},
@@ -794,6 +740,10 @@ async function startQRExisting(p) {
 }
 
 async function launchQRSession(fetcher) {
+  if (qrCloseTimer) {
+    clearTimeout(qrCloseTimer)
+    qrCloseTimer = null
+  }
   lastQRAction = fetcher
   qrModalOpen.value = true
   qrLoading.value = true
@@ -816,6 +766,10 @@ function retryQR() {
 }
 
 function onQRModalClose() {
+  if (qrCloseTimer) {
+    clearTimeout(qrCloseTimer)
+    qrCloseTimer = null
+  }
   qrModalOpen.value = false
   qrSession.value = null
   qrError.value = ''
@@ -824,7 +778,9 @@ function onQRModalClose() {
 async function onQRSucceeded(res) {
   qrCreateFormOpen.value = false
   await loadAll(true)
-  setTimeout(() => {
+  if (qrCloseTimer) clearTimeout(qrCloseTimer)
+  qrCloseTimer = setTimeout(() => {
+    qrCloseTimer = null
     qrModalOpen.value = false
     qrSession.value = null
   }, 600)

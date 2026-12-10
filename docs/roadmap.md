@@ -19,7 +19,7 @@
 | 第九阶段 | 多平台连接器与 QQ 官方机器人 | 连接器可插拔抽象 + Agent 平台绑定与配置入库 + QQ 官方机器人 WebSocket 轻量接入 + 管理 API 与优雅重启 | ✅（P9-001～P9-005 已完成） |
 | 第十阶段 | 多 Agent 管理、LLM 配置入库与管理控制台 | LLM 模型池与多 Agent 入库 + 同平台热重载 + Angel White 一体化前端控制台 | ✅（P10-001～P10-003 已完成） |
 | 第十一阶段 | 后台索引、存储瘦身与通信链路性能优化 | 召回 SQL 计划重构与覆盖索引 + 旧代派生索引清理与 VACUUM 瘦身 + 后台轮询事件化休眠 + QQBot 预刷续期与网关缓存 | ✅（P11-001～P11-003 已完成） |
-| 第十二阶段 | 多平台连接配置池与二维码扫描连接 | 具名平台配置池（`013` 无损迁移）+ Agent 1:1 绑定具体配置 + 纯 Go 本地 QR 生成 + QQBot/NapCat 双平台扫码连接 + 前端配置池与通用扫码弹窗 | ✅（P12-001～P12-005 已完成） |
+| 第十二阶段 | 多平台连接配置池与二维码扫描连接 | 具名平台配置池（`013` 无损迁移）+ Agent 1:1 绑定具体配置 + 纯 Go 本地 QR 生成 + QQBot 官方扫码绑定 + 前端配置池与通用扫码弹窗 | ✅（P12-001～P12-005 已完成） |
 
 ---
 
@@ -251,7 +251,7 @@ P6-005 召回优化（B-055、B-056）：工具终态按 `turn_id` 记录检索�
 |---|---------|------|:---:|------|------|------|:--:|
 | P12-001 | 多配置池存储与无损迁移 | `013_multi_platform_configs.sql` 将 `platform_configs` 升级为 `name` 主键配置池、`agent_platform` 增加 `platform_config`/`active_platform_config`；单条 `LEFT JOIN`、引用保护禁删、按配置名隔离环境变量及启动/CLI 兼容 | P0 | `domain`、`pkg/config`、`infra/sqlite`、`cmd/bot` | 第十一阶段完成 | 旧库升级无损迁移；引用中配置禁删；按配置名环境变量不串扰 | ✅ |
 | P12-002 | 配置池管理 API 与热重载判定 | `/api/v1/platforms/configs` 完整 CRUD；Agent `platform_config` 绑定与 `runtime_platform_config` 重启/清理判定升级 | P0 | `domain`、`service/admin`、`handler/web` | P12-001 完成 | 同配置切 Agent 热重载；同平台不同配置触发重启与清理计划 | ✅ |
-| P12-003 | 统一扫码连接抽象与双平台适配 | 纯 Go `pkg/qrcode` 编码器；`domain.QRConnectProvider`、有界扫码会话池、QQBot `q.qq.com` + AES-256-GCM 解密、NapCat WebUI 扫码登录与 `self_id` 回填、扫码 API | P0 | `pkg/qrcode`、`domain`、`infra/qqbot`、`infra/onebot`、`service/admin`、`handler/web`、`cmd/bot` | P12-002 完成 | 本地 `httptest` 覆盖加解密、过期、取消、并发上限与密钥不回显 | ✅ |
+| P12-003 | 统一扫码连接抽象与 QQBot 扫码适配 | 纯 Go `pkg/qrcode` 编码器；`domain.QRConnectProvider`、有界扫码会话池、QQBot `q.qq.com` + AES-256-GCM 解密与扫码 API（NapCat 私有 WebUI 扫码接口跨版本脆弱，不予纳入） | P0 | `pkg/qrcode`、`domain`、`infra/qqbot`、`service/admin`、`handler/web`、`cmd/bot` | P12-002 完成 | 本地 `httptest` 覆盖加解密、已扫码/成功/过期/取消、并发上限与密钥不回显 | ✅ |
 | P12-004 | Angel White 前端控制台升级 | 新增 `QRConnectModal.vue`；升级 `NexusTab.vue` 配置池与 `PersonaTab.vue` 分组配置绑定；升级 `useRestart.js` 与 `main.css` | P0 | `web/` | P12-002、P12-003 完成 | `npm run build` 0 报错 | ✅ |
 | P12-005 | 全链路联调与回归验收 | 文档同步、全仓 `go build`/`go vet`/`go test -race ./...` 与前端构建验证 | P0 | 全部 | P12-004 完成 | 全仓编译、静态检查与竞态测试全绿 | ✅ |
 

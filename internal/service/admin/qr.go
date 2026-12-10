@@ -12,7 +12,6 @@ import (
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
-	"plumebot/pkg/config"
 )
 
 const (
@@ -21,19 +20,26 @@ const (
 )
 
 type qrSession struct {
-	id          string
-	mode        string // "update" | "create"
-	platform    string
-	configName  string
-	displayName string
-	sandbox     bool
-	webuiURL    string
-	webuiToken  string
-	status      entity.QRConnectStatus
-	message     string
-	expiresAt   int64
-	provider    domain.QRConnectProvider
-	handle      any
+	id             string
+	mode           string // "update" | "create"
+	platform       string
+	configName     string
+	displayName    string
+	sandbox        bool
+	status         entity.QRConnectStatus
+	message        string
+	expiresAt      int64
+	provider       domain.QRConnectProvider
+	handle         any
+	pollMu         sync.Mutex
+	pendingSuccess *entity.QRPollResult
+}
+
+func (s *qrSession) clearPending() {
+	if s.pendingSuccess != nil {
+		s.pendingSuccess.ClientSecret = ""
+		s.pendingSuccess = nil
+	}
 }
 
 type qrSessionManager struct {
@@ -62,6 +68,7 @@ func newQRSessionManager(maxCount int, ttl time.Duration) *qrSessionManager {
 func (m *qrSessionManager) pruneExpiredLocked(nowUnix int64) {
 	for id, sess := range m.sessions {
 		if sess.expiresAt > 0 && nowUnix >= sess.expiresAt {
+			sess.clearPending()
 			if sess.provider != nil && sess.handle != nil {
 				sess.provider.Cleanup(sess.handle)
 			}
@@ -90,8 +97,14 @@ func (m *qrSessionManager) get(id string) (*qrSession, bool) {
 	if !ok {
 		return nil, false
 	}
-	cp := *sess
-	return &cp, true
+	return sess, true
+}
+
+func (m *qrSessionManager) exists(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.sessions[id]
+	return ok
 }
 
 func (m *qrSessionManager) removeAndCleanup(id string) bool {
@@ -101,6 +114,7 @@ func (m *qrSessionManager) removeAndCleanup(id string) bool {
 	if !ok {
 		return false
 	}
+	sess.clearPending()
 	if sess.provider != nil && sess.handle != nil {
 		sess.provider.Cleanup(sess.handle)
 	}
@@ -159,30 +173,12 @@ func (s *Service) StartQRConnect(ctx context.Context, _ string, in entity.QRConn
 		displayName = existing.DisplayName
 		if platform == entity.PlatformQQBot {
 			target.Sandbox = existing.QQBot.Sandbox
-		} else if platform == entity.PlatformOneBot {
-			webuiURL := strings.TrimSpace(in.WebUIURL)
-			if webuiURL == "" {
-				webuiURL = strings.TrimSpace(existing.OneBot.WebUIURL)
-			}
-			if webuiURL != "" && !isValidHTTPURL(webuiURL) {
-				return nil, entity.ValidationErrorf("onebot.webui_url 非法（需为 http:// 或 https:// 地址）")
-			}
-			webuiToken := strings.TrimSpace(in.WebUIToken)
-			if webuiToken == "" {
-				if envTok, _ := config.LookupPlatformConfigEnv(config.EnvOneBotWebUITokenPrefix, configName, "", "", s.lookupEnv); envTok != "" {
-					webuiToken = envTok
-				} else {
-					webuiToken = strings.TrimSpace(existing.OneBot.WebUIToken)
-				}
-			}
-			target.WebUIURL = webuiURL
-			target.WebUIToken = webuiToken
 		}
 	}
 
 	provider, ok := s.qrProviders[platform]
 	if !ok || provider == nil {
-		return nil, entity.ValidationErrorf("平台 %q 暂未启用扫码连接能力", platform)
+		return nil, entity.ValidationErrorf("平台 %q 暂不支持扫码连接", platform)
 	}
 
 	startRes, err := provider.Start(ctx, target)
@@ -207,8 +203,6 @@ func (s *Service) StartQRConnect(ctx context.Context, _ string, in entity.QRConn
 		configName:  configName,
 		displayName: displayName,
 		sandbox:     target.Sandbox,
-		webuiURL:    target.WebUIURL,
-		webuiToken:  strings.TrimSpace(in.WebUIToken),
 		status:      entity.QRStatusPending,
 		message:     startRes.Message,
 		expiresAt:   expiresAt,
@@ -233,7 +227,7 @@ func (s *Service) StartQRConnect(ctx context.Context, _ string, in entity.QRConn
 	}, nil
 }
 
-// PollQRConnect 轮询扫码状态；授权/登录成功后原子落库并返回脱敏视图。
+// PollQRConnect 轮询扫码状态；授权成功后原子落库并返回脱敏视图。
 func (s *Service) PollQRConnect(ctx context.Context, by, sessionID string) (*entity.QRSessionPollView, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -244,9 +238,22 @@ func (s *Service) PollQRConnect(ctx context.Context, by, sessionID string) (*ent
 		return nil, entity.ErrNotFound
 	}
 
-	res, err := sess.provider.Poll(ctx, sess.handle)
-	if err != nil {
-		return nil, err
+	sess.pollMu.Lock()
+	defer sess.pollMu.Unlock()
+
+	if !s.qrMgr.exists(sessionID) {
+		return nil, entity.ErrNotFound
+	}
+
+	var res entity.QRPollResult
+	if sess.pendingSuccess != nil {
+		res = *sess.pendingSuccess
+	} else {
+		var err error
+		res, err = sess.provider.Poll(ctx, sess.handle)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	switch res.Status {
@@ -260,13 +267,18 @@ func (s *Service) PollQRConnect(ctx context.Context, by, sessionID string) (*ent
 			Message:    res.Message,
 			ExpiresAt:  sess.expiresAt,
 		}, nil
-	case entity.QRStatusSucceeded, entity.QRStatusAlreadyLoggedIn:
-		defer s.qrMgr.removeAndCleanup(sessionID)
+	case entity.QRStatusSucceeded:
+		cp := res
+		sess.pendingSuccess = &cp
 
 		saved, restartReq, saveErr := s.persistQRSuccess(ctx, by, sess, res)
 		if saveErr != nil {
+			if errors.Is(saveErr, entity.ErrConflict) || errors.Is(saveErr, entity.ErrNotFound) {
+				s.qrMgr.removeAndCleanup(sessionID)
+			}
 			return nil, saveErr
 		}
+		s.qrMgr.removeAndCleanup(sessionID)
 		return &entity.QRSessionPollView{
 			SessionID:       sess.id,
 			Platform:        sess.platform,
@@ -305,52 +317,33 @@ func (s *Service) CancelQRConnect(_ context.Context, sessionID string) error {
 
 func (s *Service) persistQRSuccess(ctx context.Context, by string, sess *qrSession, res entity.QRPollResult) (*entity.PlatformConfigView, bool, error) {
 	now := time.Now().Unix()
-	switch sess.platform {
-	case entity.PlatformQQBot:
-		if sess.mode == "create" {
-			next := entity.PlatformConfig{
-				Name:        sess.configName,
-				DisplayName: sess.displayName,
-				Platform:    entity.PlatformQQBot,
-				QQBot: entity.QQBotPlatformConfig{
-					AppID:        strings.TrimSpace(res.AppID),
-					ClientSecret: strings.TrimSpace(res.ClientSecret),
-					Sandbox:      sess.sandbox,
-				},
-				CreatedAt: now,
-				UpdatedAt: now,
-			}
-			if err := s.store.CreatePlatformConfig(ctx, next); err != nil {
-				return nil, false, err
-			}
-		} else {
-			existing, err := s.store.GetPlatformConfig(ctx, sess.configName)
-			if err != nil {
-				return nil, false, err
-			}
-			next := *existing
-			next.QQBot.AppID = strings.TrimSpace(res.AppID)
-			next.QQBot.ClientSecret = strings.TrimSpace(res.ClientSecret)
-			next.UpdatedAt = now
-			if err := s.store.UpsertPlatformConfig(ctx, next); err != nil {
-				return nil, false, err
-			}
+	if sess.platform != entity.PlatformQQBot {
+		return nil, false, entity.ValidationErrorf("平台 %q 暂不支持扫码连接", sess.platform)
+	}
+	if sess.mode == "create" {
+		next := entity.PlatformConfig{
+			Name:        sess.configName,
+			DisplayName: sess.displayName,
+			Platform:    entity.PlatformQQBot,
+			QQBot: entity.QQBotPlatformConfig{
+				AppID:        strings.TrimSpace(res.AppID),
+				ClientSecret: strings.TrimSpace(res.ClientSecret),
+				Sandbox:      sess.sandbox,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
-	case entity.PlatformOneBot:
+		if err := s.store.CreatePlatformConfig(ctx, next); err != nil {
+			return nil, false, err
+		}
+	} else {
 		existing, err := s.store.GetPlatformConfig(ctx, sess.configName)
 		if err != nil {
 			return nil, false, err
 		}
 		next := *existing
-		if selfID := strings.TrimSpace(res.SelfID); selfID != "" && isPositiveDigits(selfID) {
-			next.OneBot.SelfID = selfID
-		}
-		if sess.webuiURL != "" {
-			next.OneBot.WebUIURL = sess.webuiURL
-		}
-		if sess.webuiToken != "" {
-			next.OneBot.WebUIToken = sess.webuiToken
-		}
+		next.QQBot.AppID = strings.TrimSpace(res.AppID)
+		next.QQBot.ClientSecret = strings.TrimSpace(res.ClientSecret)
 		next.UpdatedAt = now
 		if err := s.store.UpsertPlatformConfig(ctx, next); err != nil {
 			return nil, false, err

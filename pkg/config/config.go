@@ -23,7 +23,6 @@ const (
 	EnvModelAPIKeyPrefix      = "PLUMEBOT_APIKEY_"
 	EnvSelfIDPrefix           = "PLUMEBOT_SELFID_"
 	EnvOneBotTokenPrefix      = "PLUMEBOT_ONEBOT_TOKEN_"
-	EnvOneBotWebUITokenPrefix = "PLUMEBOT_ONEBOT_WEBUI_TOKEN_"
 	EnvQQBotAppIDPrefix       = "PLUMEBOT_QQBOT_APPID_"
 	EnvQQBotSecretPrefix      = "PLUMEBOT_QQBOT_SECRET_"
 )

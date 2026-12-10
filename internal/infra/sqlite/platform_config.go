@@ -16,8 +16,6 @@ type onebotConfigJSON struct {
 	SelfID      string `json:"self_id"`
 	WsURL       string `json:"ws_url"`
 	AccessToken string `json:"access_token"`
-	WebUIURL    string `json:"webui_url,omitempty"`
-	WebUIToken  string `json:"webui_token,omitempty"`
 }
 
 type qqbotConfigJSON struct {
@@ -269,8 +267,6 @@ func marshalPlatformConfigJSON(cfg entity.PlatformConfig) (string, error) {
 			SelfID:      strings.TrimSpace(cfg.OneBot.SelfID),
 			WsURL:       strings.TrimSpace(cfg.OneBot.WsURL),
 			AccessToken: strings.TrimSpace(cfg.OneBot.AccessToken),
-			WebUIURL:    strings.TrimSpace(cfg.OneBot.WebUIURL),
-			WebUIToken:  strings.TrimSpace(cfg.OneBot.WebUIToken),
 		})
 	case entity.PlatformQQBot:
 		raw, err = json.Marshal(qqbotConfigJSON{
@@ -302,8 +298,6 @@ func unmarshalPlatformConfigJSON(platform, rawJSON string, pc *entity.PlatformCo
 			SelfID:      ob.SelfID,
 			WsURL:       ob.WsURL,
 			AccessToken: ob.AccessToken,
-			WebUIURL:    ob.WebUIURL,
-			WebUIToken:  ob.WebUIToken,
 		}
 	case entity.PlatformQQBot:
 		var qb qqbotConfigJSON

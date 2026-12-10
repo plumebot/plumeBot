@@ -4,12 +4,11 @@ package entity
 type QRConnectStatus string
 
 const (
-	QRStatusPending         QRConnectStatus = "pending"
-	QRStatusScanned         QRConnectStatus = "scanned"
-	QRStatusSucceeded       QRConnectStatus = "succeeded"
-	QRStatusExpired         QRConnectStatus = "expired"
-	QRStatusError           QRConnectStatus = "error"
-	QRStatusAlreadyLoggedIn QRConnectStatus = "already_logged_in"
+	QRStatusPending   QRConnectStatus = "pending"
+	QRStatusScanned   QRConnectStatus = "scanned"
+	QRStatusSucceeded QRConnectStatus = "succeeded"
+	QRStatusExpired   QRConnectStatus = "expired"
+	QRStatusError     QRConnectStatus = "error"
 )
 
 // QRConnectStartRequest 描述发起扫码连接的请求参数。
@@ -19,16 +18,12 @@ type QRConnectStartRequest struct {
 	DisplayName string
 	Platform    string
 	Sandbox     bool
-	WebUIURL    string
-	WebUIToken  string
 }
 
 // QRConnectTarget 为下发给平台扫码适配器的连接目标参数。
 type QRConnectTarget struct {
 	ConfigName string
 	Sandbox    bool
-	WebUIURL   string
-	WebUIToken string
 }
 
 // QRStartResult 为扫码适配器初始化后返回的结果。
@@ -47,9 +42,6 @@ type QRPollResult struct {
 	AccountHint  string
 	AppID        string
 	ClientSecret string
-	SelfID       string
-	WebUIURL     string
-	WebUIToken   string
 }
 
 // QRSessionView 为发起扫码后返回给调用方的会话视图。

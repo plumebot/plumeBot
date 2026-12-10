@@ -40,7 +40,7 @@
 
 1. **具名多平台配置池**：对齐 `llm_models` 的成熟范式，将 `platform_configs` 升级为以 `name` 为主键的具名配置池，支持保存多套 `qqbot` / `onebot` 配置（含备注名称 `display_name`），并平滑预留未来 `wechat` 等平台扩展。
 2. **Agent 1:1 绑定具体配置**：维持「多配置存储、单活跃 Agent 运行」（`idx_agents_single_active`）运行模型，每个 Agent 绑定一份具体的 `platform_config`；同配置切换 Agent **免重启热重载**，跨配置（含同平台不同账号）触发 `restart_required: true` 并清理残留定时计划后一键优雅重启。
-3. **统一扫码连接抽象**：在 `domain` 层定义与平台无关的 `QRConnectProvider` 抽象及有界会话生命周期，管理端提供统一的 `start / poll / cancel` API 与前端通用扫码弹窗，同时支撑 **QQBot 扫码绑定凭证** 与 **NapCat 扫码登录 QQ**。
+3. **统一扫码连接抽象**：在 `domain` 层定义与平台无关的 `QRConnectProvider` 抽象及有界会话生命周期，管理端提供统一的 `start / poll / cancel` API 与前端通用扫码弹窗，落地 **QQBot 官方扫码绑定凭证**，OneBot 保持通过 NapCat 原生方式登录并在配置池管理 WebSocket 凭证。
 4. **严格分层与零回归**：严守 `CLAUDE.md` DDD 分层规则、`queries.go` SQL 收口、零 N+1 查询、消息热路径 0 额外查库，以及密钥永不明文回显/入日志。
 
 ---
@@ -51,7 +51,7 @@
 
 - **存储与无损迁移（`P12-001`）**：`013_multi_platform_configs.sql` 单事务重建 `platform_configs` 为具名配置池并迁移存量 `onebot`/`qqbot` 数据；扩展 `agent_platform` 增加 `platform_config` 与 `active_platform_config` 列；单条 `LEFT JOIN` 聚合查询；引用保护禁删；按配置名隔离的环境变量覆盖规则；启动装配与 CLI `--bind-platform` 兼容。
 - **配置池管理 API 与热重载判定升级（`P12-002`）**：`/api/v1/platforms/configs` 完整 CRUD；Agent API 扩展 `platform_config` 绑定与 `runtime_platform_config` 状态追踪；重启判定与定时计划清理升级为按具体配置名比对。
-- **统一扫码连接抽象与双平台适配（`P12-003`）**：`domain.QRConnectProvider`、`entity.QRConnectSession`、内存有界扫码会话池（并发上限 + TTL 清理 + 密钥清零）、QQBot 扫码绑定适配器（纯 Go AES-256-GCM 解密 + 本地二维码渲染）、NapCat WebUI 扫码登录适配器（代理出码/轮询/自动回填 `self_id`）及扫码管理 API。
+- **统一扫码连接抽象与 QQBot 扫码适配（`P12-003`）**：`domain.QRConnectProvider`、内存有界扫码会话池（并发上限 + TTL 清理 + 密钥清零 + 单会话轮询互斥）、QQBot 扫码绑定适配器（纯 Go AES-256-GCM 解密 + 本地二维码渲染）及扫码管理 API。
 - **Angel White 前端改造（`P12-004`）**：`NexusTab.vue` 升级为「IM 平台连接配置池」+ 通用扫码弹窗 `QRConnectModal.vue`；`PersonaTab.vue` 升级为绑定具体连接配置；`useRestart.js` 适配配置级重启提示。
 - **全量联调与验证（`P12-005`）**：覆盖存储迁移、引用保护、环境变量防串扰、扫码加解密与状态机、`httptest` mock 测试、全量 `go test -race ./...` 与前端 `vite build`。
 
@@ -61,6 +61,7 @@
 - **QQ 官方 Webhook（HTTPS 回调 + Ed25519 验签）**：仅保留现有免公网 IP 的 WebSocket Gateway 长连接模式。
 - **第三方外部二维码生成服务**：严禁将含 `task_id` 的 QQBot 授权链接发给外部在线二维码 API 生成图片，二维码图像必须由后端纯 Go 本地生成 PNG DataURL 或前端纯本地渲染（NapCat 直接使用其返回 Base64）。
 - **微信连接器具体实现**：本期仅通过 `QRConnectProvider` 与 JSON 配置模型预留扩展口，不实现 `internal/infra/wechat/`。
+- **NapCat（OneBot）私有 WebUI 扫码代理**：NapCat WebUI HTTP API（`/api/auth/login`、`/api/QQLogin/*`）属于非 OneBot 标准的未文档化私有接口，跨版本字段差异较大且需额外暴露 6099 管理端口；为保证稳定性，不予纳入台内扫码代理，OneBot 保持通过 NapCat 原生方式登录并在配置池管理 WebSocket 连接凭证。
 
 ---
 

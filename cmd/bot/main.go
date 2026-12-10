@@ -26,7 +26,6 @@ import (
 	"plumebot/internal/infra/ai/tools"
 	"plumebot/internal/infra/imagecache"
 	"plumebot/internal/infra/logfile"
-	"plumebot/internal/infra/onebot"
 	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/infra/sqlite"
 	"plumebot/internal/infra/updater"
@@ -261,6 +260,10 @@ func run() (bool, string) {
 	if err != nil {
 		logger.Fatal("初始化平台连接器失败", logger.Err(err))
 	}
+	_, _ = loadPlatformConfigByName(ctx, storageInfra, cfg, runtimeConfigName)
+	if cfg.Onebot.WsURL == "" {
+		cfg.Onebot.WsURL = config.DefaultWsURL
+	}
 	defer func() {
 		if err := connector.Close(); err != nil {
 			logger.Warn("关闭平台连接器失败", logger.Err(err))
@@ -277,6 +280,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在连接 OneBot (NapCat)",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.S("ws_url", cfg.Onebot.WsURL),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
@@ -288,6 +292,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在连接 QQ 官方机器人平台",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.B("qqbot_sandbox", cfg.QQBot.Sandbox),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
@@ -299,6 +304,7 @@ func run() (bool, string) {
 		logger.Info("PlumeBot 启动，正在运行平台连接器",
 			logger.S("name", cfg.Bot.Name),
 			logger.S("platform", connector.Platform()),
+			logger.S("platform_config", runtimeConfigName),
 			logger.S("llm_provider", entryProvider(chat)),
 			logger.S("llm_model", chat.Model),
 			logger.S("llm_base_url", entryBaseURL(chat)),
@@ -471,7 +477,7 @@ func buildAdminWebHandler(
 		mgr,
 		admin.WithPlatformDefaults(seedOneBot, seedQQBot, runtimePlatform),
 		admin.WithRuntimePlatformConfig(runtimeConfigName),
-		admin.WithQRProviders(qqbot.NewQRConnectProvider(), onebot.NewQRConnectProvider()),
+		admin.WithQRProviders(qqbot.NewQRConnectProvider()),
 		admin.WithGroupConfigInvalidator(groupCfgInv),
 		admin.WithRuntimeReloader(reloader),
 		admin.WithAvailableTools(availableTools),
