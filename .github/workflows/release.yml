@@ -141,7 +141,31 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           NOTES_FILE="stage/release_notes.md"
-          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" -q .body > "${NOTES_FILE}" || [[ ! -s "${NOTES_FILE}" ]]; then
+
+          retry_cmd() {
+            local max_attempts="$1"
+            local delay="$2"
+            shift 2
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if (( attempt >= max_attempts )); then
+                return 1
+              fi
+              echo "::warning::Command failed (attempt ${attempt}/${max_attempts}), retrying in ${delay}s: $*" >&2
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          generate_notes() {
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" -q .body > "${NOTES_FILE}" && [[ -s "${NOTES_FILE}" ]]
+          }
+
+          if ! retry_cmd 3 3 generate_notes; then
             git tag -l --format='%(contents)' "${TAG}" > "${NOTES_FILE}" || true
             if [[ ! -s "${NOTES_FILE}" ]]; then
               printf "Release %s\n" "${TAG}" > "${NOTES_FILE}"
@@ -195,14 +219,33 @@ jobs:
               f.write("\n")
           PYEOF
 
-          PRERELEASE_FLAG=""
+          PRERELEASE_ARGS=()
           if [[ "${TAG}" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+            PRERELEASE_ARGS=(--prerelease)
           fi
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/* --clobber
-            gh release edit "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
-          else
-            gh release create "${TAG}" dist/* --title "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
+          ensure_release() {
+            local view_output=""
+            local rc=0
+            view_output="$(gh release view "${TAG}" 2>&1)" || rc=$?
+            if (( rc == 0 )); then
+              gh release edit "${TAG}" --title "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
+            elif [[ "${view_output}" == *"release not found"* || "${view_output}" == *"HTTP 404"* ]]; then
+              gh release create "${TAG}" --title "${TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
+            else
+              echo "::warning::Failed to inspect release ${TAG}: ${view_output}" >&2
+              return 1
+            fi
+          }
+
+          retry_cmd 5 5 ensure_release
+
+          shopt -s nullglob
+          ASSETS=(dist/*)
+          if (( ${#ASSETS[@]} == 0 )); then
+            echo "::error::No release assets found in dist/." >&2
+            exit 1
           fi
+          for asset in "${ASSETS[@]}"; do
+            retry_cmd 5 5 gh release upload "${TAG}" "${asset}" --clobber
+          done
