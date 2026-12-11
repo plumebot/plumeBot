@@ -32,3 +32,9 @@ type MemberRemark struct {
 	UserID  string `json:"user_id"`
 	Remark  string `json:"remark"`
 }
+
+type DirectorySync struct {
+	TargetType string `json:"target_type"`
+	GroupID    string `json:"group_id"`
+	UserID     string `json:"user_id"`
+}

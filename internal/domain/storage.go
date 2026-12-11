@@ -41,8 +41,11 @@ type Storage interface {
 	DeleteGroupConfig(ctx context.Context, groupID string) error
 
 	UpsertChatGroupMeta(ctx context.Context, groupID, name string, lastActiveAt int64) error
+	GetChatGroupMeta(ctx context.Context, groupID string) (*entity.ChatGroupMeta, error)
+	SyncChatGroupName(ctx context.Context, groupID, name string) (*entity.ChatGroupMeta, error)
 	UpdateChatGroupRemark(ctx context.Context, groupID, remark string) (*entity.ChatGroupMeta, error)
 	UpsertChatMemberMeta(ctx context.Context, groupID, userID, displayName string, lastActiveAt int64) error
+	SyncChatMemberName(ctx context.Context, groupID, userID, displayName string) (*entity.ChatMemberMeta, error)
 	UpdateChatMemberRemark(ctx context.Context, groupID, userID, remark string) (*entity.ChatMemberMeta, error)
 	ListGroupSummaries(ctx context.Context) (*entity.GroupSummaryList, error)
 	ListFactMembers(ctx context.Context, groupID string) ([]entity.FactMemberSummary, error)

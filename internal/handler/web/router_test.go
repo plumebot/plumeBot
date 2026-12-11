@@ -1124,4 +1124,90 @@ func TestDirectoryEndpoints(t *testing.T) {
 	if sess["key"] != "g1" || sess["remark"] != "主开发群" {
 		t.Fatalf("/sessions 应携带 remark, 实际 %v", sess)
 	}
+	if _, ok := data["private_sessions"].([]any); !ok {
+		t.Fatalf("/groups/summary 应包含 private_sessions 数组, 实际 %v", data)
+	}
+}
+
+type testDirSyncer struct {
+	groupFn   func(context.Context, string) (string, error)
+	privateFn func(context.Context, string) (string, error)
+	memberFn  func(context.Context, string, string) (string, error)
+}
+
+func (s *testDirSyncer) SyncGroupName(ctx context.Context, gid string) (string, error) {
+	if s.groupFn != nil {
+		return s.groupFn(ctx, gid)
+	}
+	return "平台群-" + gid, nil
+}
+
+func (s *testDirSyncer) SyncPrivateName(ctx context.Context, uid string) (string, error) {
+	if s.privateFn != nil {
+		return s.privateFn(ctx, uid)
+	}
+	return "平台私聊-" + uid, nil
+}
+
+func (s *testDirSyncer) SyncMemberName(ctx context.Context, gid, uid string) (string, error) {
+	if s.memberFn != nil {
+		return s.memberFn(ctx, gid, uid)
+	}
+	return "平台成员-" + gid + "-" + uid, nil
+}
+
+func TestDirectorySyncRoute(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	mgr := jwt.NewManager("test-secret", time.Hour)
+	syncer := &testDirSyncer{}
+	svc := admin.NewService(store, nil, mgr, admin.WithDirectorySyncer(syncer))
+	r := NewRouter(svc, logsvc.New(nil), nil, mgr, writeTestWebDir(t))
+	token := registerAndLogin(t, r)
+
+	// 1. 正常同步（200）。
+	status, env := doJSON(t, r, http.MethodPost, "/api/v1/directory/sync", token, map[string]any{
+		"target_type": "group",
+		"group_id":    "g1",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /directory/sync 应返回 200, 实际 %d %v", status, env)
+	}
+	data := env["data"].(map[string]any)
+	if data["name"] != "平台群-g1" || data["remark"] != "" {
+		t.Fatalf("同步响应不符: %v", data)
+	}
+
+	// 2. 冷却期内重复同步同一目标 → 429。
+	status, env = doJSON(t, r, http.MethodPost, "/api/v1/directory/sync", token, map[string]any{
+		"target_type": "group",
+		"group_id":    "g1",
+	})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("冷却期内重复同步应返回 429, 实际 %d %v", status, env)
+	}
+
+	// 3. 参数校验失败 → 400。
+	status, _ = doJSON(t, r, http.MethodPost, "/api/v1/directory/sync", token, map[string]any{
+		"target_type": "unknown",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("非法 target_type 应返回 400, 实际 %d", status)
+	}
+
+	// 4. 平台接口失败 → 502 且透传中文原因。
+	syncer.privateFn = func(context.Context, string) (string, error) {
+		return "", entity.DirectorySyncErrorf("应用未开通白名单权限，请点击「更改」手动设置名称")
+	}
+	status, env = doJSON(t, r, http.MethodPost, "/api/v1/directory/sync", token, map[string]any{
+		"target_type": "private",
+		"user_id":     "u1",
+	})
+	if status != http.StatusBadGateway || !strings.Contains(env["message"].(string), "白名单权限") {
+		t.Fatalf("平台失败应返回 502 与中文原因, 实际 %d %v", status, env)
+	}
 }

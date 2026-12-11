@@ -7,7 +7,7 @@
           <div class="dir-head">
             <div class="dir-search">
               <svg class="ico"><use href="#i-search"/></svg>
-              <input v-model="groupQuery" placeholder="搜群号 / 群名 / 备注…">
+              <input v-model="groupQuery" placeholder="搜群号 / 群名…">
             </div>
             <div class="dir-filters">
               <span
@@ -39,7 +39,7 @@
                 <input
                   v-model="memberQuery"
                   style="padding:5px 8px;font-size:12px;margin-bottom:4px"
-                  placeholder="过滤私聊用户 QQ / 昵称 / 备注…"
+                  placeholder="过滤私聊用户 QQ / 昵称…"
                 >
                 <div v-if="!filteredMembers.length" class="muted" style="padding:4px 2px">暂无匹配私聊成员</div>
                 <button
@@ -79,7 +79,7 @@
                 <input
                   v-model="memberQuery"
                   style="padding:5px 8px;font-size:12px;margin-bottom:4px"
-                  placeholder="过滤群成员 QQ / 昵称 / 备注…"
+                  placeholder="过滤群成员 QQ / 昵称…"
                 >
                 <div v-if="!filteredMembers.length" class="muted" style="padding:4px 2px">
                   该群暂无成员事实记录，可在右侧定位新 QQ
@@ -113,7 +113,7 @@
                   <span>{{ currentMember ? memberPrimaryLabel(currentMember) : uid }}</span>
                   <code>{{ uid }}</code>
                   <span v-if="currentMember?.display_name && currentMember?.remark" class="ag-badge is-muted">
-                    昵称：{{ currentMember.display_name }}
+                    原昵称：{{ currentMember.display_name }}
                   </span>
                 </template>
                 <template v-else>
@@ -127,12 +127,17 @@
               <p v-else>从左侧展开群/私聊并点击成员，或直接在下方输入新 QQ 号定位补记。</p>
             </div>
             <div class="work-ops">
-              <RemarkEditor
+              <NameSyncEditor
                 v-if="uid"
-                :model-value="currentMember?.remark || ''"
+                :manual-name="currentMember?.remark || ''"
+                :platform-name="currentMember?.display_name || ''"
+                :target-label="gid === '' ? '私聊用户' : '群成员'"
+                :target-id="gid === '' ? uid : `${gid} / ${uid}`"
                 :saving="savingRemark"
-                placeholder="为该成员设置备注名"
+                :syncing="syncingName"
+                placeholder="为该成员更改名称"
                 @save="onSaveMemberRemark"
+                @sync="onSyncMemberName"
               />
               <button class="gray mini-btn" type="button" @click="refreshAll">刷新</button>
             </div>
@@ -176,7 +181,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
-import RemarkEditor from '../RemarkEditor.vue'
+import NameSyncEditor from '../NameSyncEditor.vue'
 import { api, flash } from '../../composables/useApi.js'
 import {
   fetchFactMembers,
@@ -186,6 +191,7 @@ import {
   matchText,
   memberPrimaryLabel,
   saveMemberRemark,
+  syncDirectoryName,
 } from '../../composables/useDirectory.js'
 
 const GROUP_SCOPES = [
@@ -207,6 +213,7 @@ const uid = ref('')
 const newFact = ref('')
 const items = ref([])
 const savingRemark = ref(false)
+const syncingName = ref(false)
 
 const currentGroup = computed(() => groups.value.find(g => g.group_id === gid.value) || null)
 const currentMember = computed(() => members.value.find(m => m.user_id === uid.value) || null)
@@ -337,13 +344,35 @@ async function onSaveMemberRemark(nextRemark, done) {
   savingRemark.value = true
   try {
     await saveMemberRemark(gid.value, uid.value, nextRemark)
-    flash(nextRemark ? '成员备注已保存' : '成员备注已清空', true)
+    flash(nextRemark ? '名称已更改' : '已恢复默认名称', true)
     await loadMembers(false)
     done?.()
   } catch (e) {
     flash(e.message)
   } finally {
     savingRemark.value = false
+  }
+}
+
+async function onSyncMemberName(done) {
+  if (!uid.value.trim()) return
+  syncingName.value = true
+  try {
+    const groupId = gid.value.trim()
+    const userId = uid.value.trim()
+    const res = await syncDirectoryName(
+      groupId === ''
+        ? { targetType: 'private', userId }
+        : { targetType: 'member', groupId, userId },
+    )
+    await loadMembers(false)
+    flash('已同步最新名称：' + (res?.name || ''), true)
+    done?.()
+  } catch (e) {
+    flash(e.message)
+    done?.()
+  } finally {
+    syncingName.value = false
   }
 }
 

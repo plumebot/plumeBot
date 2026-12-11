@@ -321,6 +321,7 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 
 	// 1. 注册管理员拿 token。

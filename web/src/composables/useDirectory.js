@@ -12,6 +12,7 @@ export async function fetchGroupSummaries(opts = {}) {
     private_fact_member_count: Number(d?.private_fact_member_count || 0),
     private_fact_count: Number(d?.private_fact_count || 0),
     private_state_sessions: d?.private_state_sessions || [],
+    private_sessions: d?.private_sessions || [],
   }
 }
 
@@ -37,6 +38,17 @@ export async function saveMemberRemark(groupId, userId, remark) {
       group_id: String(groupId ?? '').trim(),
       user_id: String(userId ?? '').trim(),
       remark: String(remark ?? '').trim(),
+    },
+  })
+}
+
+export async function syncDirectoryName({ targetType, groupId = '', userId = '' }) {
+  return api('/directory/sync', {
+    method: 'POST',
+    body: {
+      target_type: String(targetType ?? '').trim(),
+      group_id: String(groupId ?? '').trim(),
+      user_id: String(userId ?? '').trim(),
     },
   })
 }

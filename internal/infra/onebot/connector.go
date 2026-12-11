@@ -89,6 +89,36 @@ func (c *Connector) SessionContext(ctx context.Context, session entity.Session) 
 	return client.SessionContext(ctx, session)
 }
 
+func (c *Connector) SyncGroupName(ctx context.Context, groupID string) (string, error) {
+	c.mu.RLock()
+	client := c.client
+	c.mu.RUnlock()
+	if client == nil {
+		return "", entity.DirectorySyncErrorf("OneBot 连接器未就绪")
+	}
+	return client.SyncGroupName(ctx, groupID)
+}
+
+func (c *Connector) SyncPrivateName(ctx context.Context, userID string) (string, error) {
+	c.mu.RLock()
+	client := c.client
+	c.mu.RUnlock()
+	if client == nil {
+		return "", entity.DirectorySyncErrorf("OneBot 连接器未就绪")
+	}
+	return client.SyncPrivateName(ctx, userID)
+}
+
+func (c *Connector) SyncMemberName(ctx context.Context, groupID, userID string) (string, error) {
+	c.mu.RLock()
+	client := c.client
+	c.mu.RUnlock()
+	if client == nil {
+		return "", entity.DirectorySyncErrorf("OneBot 连接器未就绪")
+	}
+	return client.SyncMemberName(ctx, groupID, userID)
+}
+
 // Run 启动底层客户端，直到 ctx 取消、Close 调用或运行结束。
 func (c *Connector) Run(ctx context.Context) error {
 	c.mu.Lock()

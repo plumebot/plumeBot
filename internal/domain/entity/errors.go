@@ -20,6 +20,7 @@ var (
 	ErrChecksumMismatch    = errors.New("checksum mismatch")
 	ErrUpstreamUnavailable = errors.New("upstream unavailable")
 	ErrScheduleLimit       = errors.New("schedule limit exceeded")
+	ErrDirectorySyncFailed = errors.New("directory sync failed")
 )
 
 // SensitiveWordError 携带命中的敏感词，可经 errors.Is 匹配 ErrSensitiveWord。
@@ -57,4 +58,30 @@ func (e *ConflictError) Unwrap() error { return ErrConflict }
 
 func ConflictErrorf(format string, args ...any) error {
 	return &ConflictError{msg: fmt.Sprintf(format, args...)}
+}
+
+// RateLimitError 携带限流提示文案，可经 errors.Is 匹配 ErrRateLimited。
+type RateLimitError struct {
+	msg string
+}
+
+func (e *RateLimitError) Error() string { return e.msg }
+
+func (e *RateLimitError) Unwrap() error { return ErrRateLimited }
+
+func RateLimitErrorf(format string, args ...any) error {
+	return &RateLimitError{msg: fmt.Sprintf(format, args...)}
+}
+
+// DirectorySyncError 携带平台名称同步失败的详细原因，可经 errors.Is 匹配 ErrDirectorySyncFailed。
+type DirectorySyncError struct {
+	msg string
+}
+
+func (e *DirectorySyncError) Error() string { return e.msg }
+
+func (e *DirectorySyncError) Unwrap() error { return ErrDirectorySyncFailed }
+
+func DirectorySyncErrorf(format string, args ...any) error {
+	return &DirectorySyncError{msg: fmt.Sprintf(format, args...)}
 }

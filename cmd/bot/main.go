@@ -347,7 +347,8 @@ func run() (bool, string) {
 
 	var web *http.Server
 	if cfg.Admin.Enabled {
-		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, toolsRegistry.Descriptors(ctx))
+		dirSyncer, _ := connector.(domain.DirectorySyncer)
+		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, dirSyncer, toolsRegistry.Descriptors(ctx))
 	} else {
 		web = startPingWeb(cfg.Admin.Port)
 	}
@@ -428,11 +429,12 @@ func startAdminWeb(
 	groupCfgInv domain.GroupConfigInvalidator,
 	updateSvc domain.UpdateService,
 	reloader domain.AgentRuntimeReloader,
+	dirSyncer domain.DirectorySyncer,
 	availableTools []entity.AvailableTool,
 ) *http.Server {
 	handler := buildAdminWebHandler(
 		cfg, rawSeedCfg, runtimePlatform, runtimeConfigName, dataDir, exePath,
-		store, memSvc, groupCfgInv, updateSvc, reloader, availableTools,
+		store, memSvc, groupCfgInv, updateSvc, reloader, dirSyncer, availableTools,
 	)
 	return newAdminWebServer(handler, adminEffectivePort(cfg.Admin.Port))
 }
@@ -447,6 +449,7 @@ func buildAdminWebHandler(
 	groupCfgInv domain.GroupConfigInvalidator,
 	updateSvc domain.UpdateService,
 	reloader domain.AgentRuntimeReloader,
+	dirSyncer domain.DirectorySyncer,
 	availableTools []entity.AvailableTool,
 ) http.Handler {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
@@ -480,6 +483,7 @@ func buildAdminWebHandler(
 		admin.WithQRProviders(qqbot.NewQRConnectProvider()),
 		admin.WithGroupConfigInvalidator(groupCfgInv),
 		admin.WithRuntimeReloader(reloader),
+		admin.WithDirectorySyncer(dirSyncer),
 		admin.WithAvailableTools(availableTools),
 	)
 	logDir := logger.Dir()

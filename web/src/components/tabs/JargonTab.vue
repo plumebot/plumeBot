@@ -7,7 +7,7 @@
           <div class="dir-head">
             <div class="dir-search">
               <svg class="ico"><use href="#i-search"/></svg>
-              <input v-model="groupQuery" placeholder="搜群号 / 群名 / 备注 / 画像…">
+              <input v-model="groupQuery" placeholder="搜群号 / 群名 / 画像…">
             </div>
             <div class="dir-filters">
               <span
@@ -62,17 +62,22 @@
                   <span>{{ currentGroup ? groupPrimaryLabel(currentGroup) : gid }}</span>
                   <code>{{ gid }}</code>
                   <span v-if="currentGroup?.name && currentGroup?.remark" class="ag-badge is-muted">
-                    群名：{{ currentGroup.name }}
+                    原群名：{{ currentGroup.name }}
                   </span>
                 </h3>
                 <p>{{ currentGroup?.profile_preview || '暂无群画像摘要' }} · 共 {{ items.length }} 条黑话（待审核 {{ pendingCount }} 条）</p>
               </div>
               <div class="work-ops">
-                <RemarkEditor
-                  :model-value="currentGroup?.remark || ''"
+                <NameSyncEditor
+                  :manual-name="currentGroup?.remark || ''"
+                  :platform-name="currentGroup?.name || ''"
+                  target-label="群聊"
+                  :target-id="gid"
                   :saving="savingRemark"
-                  placeholder="为该群设置备注名"
+                  :syncing="syncingName"
+                  placeholder="为该群更改名称"
                   @save="onSaveRemark"
+                  @sync="onSyncName"
                 />
                 <button class="gray mini-btn" type="button" @click="refreshAll">刷新</button>
               </div>
@@ -134,7 +139,7 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import RemarkEditor from '../RemarkEditor.vue'
+import NameSyncEditor from '../NameSyncEditor.vue'
 import { api, flash } from '../../composables/useApi.js'
 import {
   fetchGroupSummaries,
@@ -142,6 +147,7 @@ import {
   groupPrimaryLabel,
   matchText,
   saveGroupRemark,
+  syncDirectoryName,
 } from '../../composables/useDirectory.js'
 
 const GROUP_SCOPES = [
@@ -161,6 +167,7 @@ const statusFilter = ref('all')
 const jargonQuery = ref('')
 const newJargon = ref('')
 const savingRemark = ref(false)
+const syncingName = ref(false)
 
 const currentGroup = computed(() => groups.value.find(g => g.group_id === gid.value) || null)
 const pendingCount = computed(() => items.value.filter(it => it.status === 'pending').length)
@@ -270,13 +277,29 @@ async function onSaveRemark(nextRemark, done) {
   savingRemark.value = true
   try {
     await saveGroupRemark(gid.value, nextRemark)
-    flash(nextRemark ? '群备注已保存' : '群备注已清空', true)
+    flash(nextRemark ? '群名称已更改' : '已恢复默认群名称', true)
     await loadGroups(true)
     done?.()
   } catch (e) {
     flash(e.message)
   } finally {
     savingRemark.value = false
+  }
+}
+
+async function onSyncName(done) {
+  if (!gid.value) return
+  syncingName.value = true
+  try {
+    const res = await syncDirectoryName({ targetType: 'group', groupId: gid.value })
+    await loadGroups(true)
+    flash('已同步最新群名称：' + (res?.name || ''), true)
+    done?.()
+  } catch (e) {
+    flash(e.message)
+    done?.()
+  } finally {
+    syncingName.value = false
   }
 }
 

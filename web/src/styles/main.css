@@ -939,6 +939,7 @@ html[data-theme="dark"] .dir-item.active { background: linear-gradient(90deg, rg
 .work-add-bar button { margin: 0; }
 
 .remark-inline { display: inline-flex; align-items: center; }
+.name-ops-inline { display: inline-flex; align-items: center; gap: 6px; }
 .remark-edit-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .remark-edit-bar input { width: 190px; padding: 5px 10px; font-size: 12px; }
 .remark-edit-bar button { margin: 0; }
@@ -1045,3 +1046,22 @@ html[data-theme="dark"] .plat-group-title { color: var(--gold); }
 .qr-status-pill.is-ok { background: var(--ok-soft); color: var(--ok-ink); }
 .qr-status-pill.is-expired { background: var(--rose-soft); color: var(--rose-ink); }
 .qr-link-row { margin-top: 10px; }
+
+.confirm-modal {
+  width: min(420px, 94vw); background: var(--card-2); border-radius: var(--r-lg); padding: 20px 22px;
+  border: 1px solid rgba(227,181,82,.45); box-shadow: var(--sh-2);
+}
+.confirm-modal-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding-bottom: 12px; border-bottom: 1px solid var(--line);
+}
+.confirm-modal-head h3 { margin: 0 0 4px; font-size: 15.5px; }
+.confirm-modal-head p { margin: 0; font-size: 12px; }
+.confirm-modal-body { padding: 14px 2px; font-size: 13px; line-height: 1.6; color: var(--ink); }
+.confirm-modal-body p { margin: 0 0 8px; }
+.confirm-modal-body p:last-child { margin-bottom: 0; }
+.confirm-modal-warn {
+  margin-top: 8px; padding: 9px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.5;
+  background: var(--gold-soft); color: var(--gold-ink); border: 1px solid rgba(227,181,82,.35);
+}
+.confirm-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }

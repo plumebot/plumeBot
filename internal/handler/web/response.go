@@ -53,6 +53,18 @@ func handleError(c *gin.Context, err error) {
 	case errors.Is(err, entity.ErrUpstreamUnavailable):
 		logger.From(c.Request.Context()).Warn("连接更新源失败", logger.Err(err))
 		fail(c, http.StatusBadGateway, response.CodeInternal, "无法连接更新源，请检查网络或配置镜像加速（update.mirrors / proxy_url）")
+	case errors.Is(err, entity.ErrRateLimited):
+		msg := strings.TrimSpace(err.Error())
+		if msg == "" || msg == entity.ErrRateLimited.Error() {
+			msg = "请求过于频繁，请稍后再试"
+		}
+		fail(c, http.StatusTooManyRequests, response.CodeBadRequest, msg)
+	case errors.Is(err, entity.ErrDirectorySyncFailed):
+		msg := strings.TrimSpace(err.Error())
+		if msg == "" || msg == entity.ErrDirectorySyncFailed.Error() {
+			msg = "同步平台名称失败，请稍后重试或点击「更改」手动设置"
+		}
+		fail(c, http.StatusBadGateway, response.CodeInternal, msg)
 	default:
 		logger.Error("admin api 内部错误", logger.Err(err))
 		fail(c, http.StatusInternalServerError, response.CodeInternal, "内部错误")

@@ -568,6 +568,7 @@ func TestStabilityHighConcurrencyDeterministic(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 
 	regBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "password123"})

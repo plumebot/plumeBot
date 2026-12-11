@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"plumebot/internal/domain/entity"
@@ -201,5 +202,86 @@ func TestChatDirectoryMetaAndSummaries(t *testing.T) {
 	if len(members) != 1 || members[0].UserID != "u1" || members[0].FactCount != 2 ||
 		members[0].FactPreview != "喜欢喝美式" || members[0].DisplayName != "群名片A" || members[0].Remark != "老王" {
 		t.Fatalf("g1 成员摘要不符: %+v", members)
+	}
+}
+
+func TestSyncChatNamesAndPrivateSessionsSummary(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if _, err := s.GetChatGroupMeta(ctx, "missing"); !errors.Is(err, entity.ErrNotFound) {
+		t.Fatalf("不存在的群应返回 ErrNotFound, 实际: %v", err)
+	}
+
+	// 手动设置群自定义名与活跃时间后，SyncChatGroupName 应覆盖 name 并清空 remark，同时保留 last_active_at。
+	if err := s.UpsertChatGroupMeta(ctx, "g1", "旧群名", 500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateChatGroupRemark(ctx, "g1", "手动群名"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SyncChatGroupName(ctx, "g1", ""); err == nil {
+		t.Fatal("空群名同步应报错")
+	}
+	gm, err := s.SyncChatGroupName(ctx, "g1", "新群名")
+	if err != nil {
+		t.Fatalf("SyncChatGroupName 失败: %v", err)
+	}
+	if gm.Name != "新群名" || gm.Remark != "" || gm.LastActiveAt != 500 {
+		t.Fatalf("SyncChatGroupName 未正确更新或清空 remark: %+v", gm)
+	}
+
+	// 成员与私聊同步应覆盖 display_name 并清空 remark，保留 last_active_at。
+	if err := s.UpsertChatMemberMeta(ctx, "", "u-priv", "旧昵称", 600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateChatMemberRemark(ctx, "", "u-priv", "手动私聊名"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SyncChatMemberName(ctx, "", "u-priv", ""); err == nil {
+		t.Fatal("空成员名同步应报错")
+	}
+	mm, err := s.SyncChatMemberName(ctx, "", "u-priv", "新昵称")
+	if err != nil {
+		t.Fatalf("SyncChatMemberName 失败: %v", err)
+	}
+	if mm.DisplayName != "新昵称" || mm.Remark != "" || mm.LastActiveAt != 600 {
+		t.Fatalf("SyncChatMemberName 未正确更新或清空 remark: %+v", mm)
+	}
+
+	// 聚合私聊目录：chat_members / bot_state / member_facts / conversation_summary。
+	if err := s.UpsertBotState(ctx, entity.BotState{GroupID: "private:u-priv", State: `{"energy":50}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddMemberFact(ctx, "", "u-fact", "喜欢咖啡"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSummary(ctx, entity.Summary{ChatID: "private:u-sum", Seq: 1, Text: "摘要", CreatedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+
+	sumList, err := s.ListGroupSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListGroupSummaries 失败: %v", err)
+	}
+	if len(sumList.PrivateSessions) != 3 {
+		t.Fatalf("应聚合 3 个私聊会话, 实际: %+v", sumList.PrivateSessions)
+	}
+	byUID := make(map[string]entity.PrivateSessionSummary, len(sumList.PrivateSessions))
+	for _, it := range sumList.PrivateSessions {
+		byUID[it.UserID] = it
+	}
+	if got := byUID["u-priv"]; got.DisplayName != "新昵称" || !got.HasBotState || got.LastActiveAt != 600 {
+		t.Fatalf("u-priv 私聊摘要不符: %+v", got)
+	}
+	if got := byUID["u-fact"]; got.SessionKey != "private:u-fact" || got.HasBotState {
+		t.Fatalf("u-fact 私聊摘要不符: %+v", got)
+	}
+	if got := byUID["u-sum"]; got.SessionKey != "private:u-sum" || got.HasBotState {
+		t.Fatalf("u-sum 私聊摘要不符: %+v", got)
 	}
 }

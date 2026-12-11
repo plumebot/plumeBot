@@ -7,7 +7,7 @@
           <div class="dir-head">
             <div class="dir-search">
               <svg class="ico"><use href="#i-search"/></svg>
-              <input v-model="query" placeholder="搜会话键 / 群名 / 昵称 / 备注…">
+              <input v-model="query" placeholder="搜会话键 / 群名 / 昵称…">
             </div>
             <div class="dir-filters">
               <span
@@ -35,7 +35,7 @@
               <div class="dir-item-top">
                 <span class="dir-name">{{ it.label }}</span>
                 <span class="ag-badge" :class="it.active ? 'is-ok' : 'is-muted'">
-                  {{ it.active ? `${it.count} 条` : '历史群' }}
+                  {{ it.active ? (it.is_private ? `私聊 · ${it.count} 条` : `${it.count} 条`) : (it.is_private ? '历史私聊' : '历史群') }}
                 </span>
               </div>
               <div class="dir-sub">{{ it.sub }}</div>
@@ -50,7 +50,7 @@
 
         <div class="work-pane">
           <div v-if="!sessionKey" class="work-empty">
-            请从左侧选择活跃会话或历史群聊，查看上下文窗口与压缩摘要纪要。
+            请从左侧选择活跃会话或历史群聊/私聊，查看上下文窗口与压缩摘要纪要。
           </div>
           <template v-else>
             <div class="work-head">
@@ -58,19 +58,26 @@
                 <h3>
                   <span>{{ currentEntry?.label || sessionKey }}</span>
                   <code>{{ sessionKey }}</code>
+                  <span v-if="currentEntry?.is_private" class="ag-badge is-plat">私聊</span>
                   <span v-if="currentEntry?.active" class="ag-badge is-ok">活跃窗口 {{ currentEntry.count }} 条</span>
                 </h3>
                 <p>
+                  <template v-if="currentEntry?.display_name && currentEntry?.remark">原名称：{{ currentEntry.display_name }} · </template>
                   内存窗口每会话 ≤100 条；首屏显示最新一页，可点「加载更早」往前翻；重启后窗口为空时仍可查看下方摘要热链。
                 </p>
               </div>
               <div class="work-ops">
-                <RemarkEditor
+                <NameSyncEditor
                   v-if="remarkTarget"
-                  :model-value="currentEntry?.remark || ''"
+                  :manual-name="currentEntry?.remark || ''"
+                  :platform-name="currentEntry?.display_name || ''"
+                  :target-label="remarkTarget.isPrivate ? '私聊用户' : '群聊'"
+                  :target-id="remarkTarget.isPrivate ? remarkTarget.userId : remarkTarget.groupId"
                   :saving="savingRemark"
-                  :placeholder="remarkTarget.isPrivate ? '为该私聊用户设置备注' : '为该群设置备注'"
+                  :syncing="syncingName"
+                  :placeholder="remarkTarget.isPrivate ? '为该私聊用户更改名称' : '为该群更改名称'"
                   @save="onSaveRemark"
+                  @sync="onSyncName"
                 />
                 <button class="gray mini-btn" type="button" @click="refreshAll">刷新</button>
               </div>
@@ -124,7 +131,7 @@
 
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
-import RemarkEditor from '../RemarkEditor.vue'
+import NameSyncEditor from '../NameSyncEditor.vue'
 import { api, flash, fmtHistTS } from '../../composables/useApi.js'
 import {
   fetchGroupSummaries,
@@ -134,21 +141,26 @@ import {
   saveGroupRemark,
   saveMemberRemark,
   sessionPrimaryLabel,
+  syncDirectoryName,
 } from '../../composables/useDirectory.js'
 
 const HIST_PAGE = 20
 const SCOPES = [
   { id: 'all', label: '全部会话' },
   { id: 'active', label: '仅活跃窗口' },
+  { id: 'group', label: '群聊' },
+  { id: 'private', label: '私聊' },
 ]
 
 const sessions = ref([])
 const groups = ref([])
+const privSessions = ref([])
 const query = ref('')
 const scope = ref('all')
 const manualKey = ref('')
 const sessionKey = ref('')
 const savingRemark = ref(false)
+const syncingName = ref(false)
 
 const summaries = ref([])
 const items = ref([])
@@ -166,23 +178,44 @@ const mergedItems = computed(() => {
   const seen = new Set()
   for (const s of sessions.value) {
     seen.add(s.key)
+    const isPrivate = String(s.key || '').startsWith('private:')
     const label = sessionPrimaryLabel(s)
     const hasAlias = !!(s.remark || s.display_name)
     list.push({
       key: s.key,
+      is_private: isPrivate,
       active: true,
       count: s.count || 0,
+      display_name: s.display_name || '',
       remark: s.remark || '',
       label,
       sub: (hasAlias ? s.key + ' · ' : '') + (s.last_render || '活跃会话'),
+    })
+  }
+  for (const p of privSessions.value) {
+    if (seen.has(p.session_key)) continue
+    seen.add(p.session_key)
+    const label = (p.remark || p.display_name || p.session_key).trim()
+    const hasAlias = !!(p.remark || p.display_name)
+    list.push({
+      key: p.session_key,
+      is_private: true,
+      active: false,
+      count: 0,
+      display_name: p.display_name || '',
+      remark: p.remark || '',
+      label,
+      sub: (hasAlias ? p.user_id + ' · ' : '') + '历史私聊（可查归档纪要）',
     })
   }
   for (const g of groups.value) {
     if (seen.has(g.group_id)) continue
     list.push({
       key: g.group_id,
+      is_private: false,
       active: false,
       count: 0,
+      display_name: g.name || '',
       remark: g.remark || '',
       label: groupPrimaryLabel(g),
       sub: (groupHasAlias(g) ? g.group_id + ' · ' : '') + (g.profile_preview || '已知群聊（可查归档纪要）'),
@@ -194,7 +227,9 @@ const mergedItems = computed(() => {
 const filteredItems = computed(() => {
   return mergedItems.value.filter((it) => {
     if (scope.value === 'active' && !it.active) return false
-    return matchText([it.key, it.label, it.sub, it.remark].join(' '), query.value)
+    if (scope.value === 'group' && it.is_private) return false
+    if (scope.value === 'private' && !it.is_private) return false
+    return matchText([it.key, it.label, it.sub, it.display_name, it.remark].join(' '), query.value)
   })
 })
 
@@ -237,6 +272,7 @@ async function loadSessions(quiet = false) {
     ])
     sessions.value = sessRes.items || []
     groups.value = dirRes.items || []
+    privSessions.value = dirRes.private_sessions || []
     if (!sessionKey.value && mergedItems.value.length) {
       await selectSession(mergedItems.value[0].key, true)
     }
@@ -317,13 +353,34 @@ async function onSaveRemark(nextRemark, done) {
     } else {
       await saveGroupRemark(target.groupId, nextRemark)
     }
-    flash(nextRemark ? '备注已保存' : '备注已清空', true)
+    flash(nextRemark ? '名称已更改' : '已恢复默认名称', true)
     await loadSessions(true)
     done?.()
   } catch (e) {
     flash(e.message)
   } finally {
     savingRemark.value = false
+  }
+}
+
+async function onSyncName(done) {
+  const target = remarkTarget.value
+  if (!target) return
+  syncingName.value = true
+  try {
+    const res = await syncDirectoryName(
+      target.isPrivate
+        ? { targetType: 'private', userId: target.userId }
+        : { targetType: 'group', groupId: target.groupId },
+    )
+    await loadSessions(true)
+    flash('已同步最新名称：' + (res?.name || ''), true)
+    done?.()
+  } catch (e) {
+    flash(e.message)
+    done?.()
+  } finally {
+    syncingName.value = false
   }
 }
 

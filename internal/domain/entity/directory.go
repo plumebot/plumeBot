@@ -55,6 +55,40 @@ type GroupSummaryList struct {
 	PrivateFactMemberCount int
 	PrivateFactCount       int
 	PrivateStateSessions   []PrivateSessionState
+	PrivateSessions        []PrivateSessionSummary
+}
+
+const (
+	DirectoryTargetGroup   = "group"
+	DirectoryTargetPrivate = "private"
+	DirectoryTargetMember  = "member"
+)
+
+// DirectorySyncRequest 表示管理员手动触发的名称同步请求。
+type DirectorySyncRequest struct {
+	TargetType string // group | private | member
+	GroupID    string
+	UserID     string
+}
+
+// DirectorySyncResult 表示手动同步平台名称后的最新目录元数据。
+type DirectorySyncResult struct {
+	TargetType string
+	GroupID    string
+	UserID     string
+	Name       string
+	Remark     string
+	UpdatedAt  int64
+}
+
+// PrivateSessionSummary 表示已知私聊会话的目录摘要（聚合目录表、运行态、成员事实、归档摘要与活跃窗口）。
+type PrivateSessionSummary struct {
+	SessionKey   string
+	UserID       string
+	DisplayName  string
+	Remark       string
+	HasBotState  bool
+	LastActiveAt int64
 }
 
 // FactMemberSummary 表示某群或私聊下有事实记录的成员摘要。

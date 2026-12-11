@@ -5,6 +5,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"plumebot/internal/domain"
 	"plumebot/internal/domain/entity"
@@ -83,6 +84,18 @@ func WithAvailableTools(tools []entity.AvailableTool) Option {
 	}
 }
 
+func WithDirectorySyncer(syncer domain.DirectorySyncer) Option {
+	return func(s *Service) {
+		s.dirSyncer = syncer
+	}
+}
+
+func WithDirectorySyncClock(nowFn func() time.Time) Option {
+	return func(s *Service) {
+		s.syncLimiter = newDirectorySyncLimiter(nowFn)
+	}
+}
+
 // Service 提供管理后台配置与运行态读写服务。
 type Service struct {
 	store            domain.Storage
@@ -101,6 +114,8 @@ type Service struct {
 	availableToolSet map[string]struct{}
 	qrProviders      map[string]domain.QRConnectProvider
 	qrMgr            *qrSessionManager
+	dirSyncer        domain.DirectorySyncer
+	syncLimiter      *directorySyncLimiter
 }
 
 func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manager, opts ...Option) *Service {
@@ -116,6 +131,7 @@ func NewService(store domain.Storage, mem *memory.MemoryService, mgr *jwt.Manage
 		availableToolSet: buildToolSet(defTools),
 		qrProviders:      make(map[string]domain.QRConnectProvider),
 		qrMgr:            newQRSessionManager(maxActiveQRSessions, defaultQRSessionTTL),
+		syncLimiter:      newDirectorySyncLimiter(time.Now),
 	}
 	for _, opt := range opts {
 		if opt != nil {

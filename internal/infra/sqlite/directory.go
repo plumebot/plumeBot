@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -23,6 +25,40 @@ func (s *Storage) UpsertChatGroupMeta(ctx context.Context, groupID, name string,
 	_, err := s.db.ExecContext(ctx, sqlUpsertChatGroupMeta,
 		groupID, strings.TrimSpace(name), lastActiveAt, time.Now().Unix())
 	return err
+}
+
+// GetChatGroupMeta 读取单个群聊的目录元数据，不存在时返回 entity.ErrNotFound。
+func (s *Storage) GetChatGroupMeta(ctx context.Context, groupID string) (*entity.ChatGroupMeta, error) {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return nil, entity.ErrNotFound
+	}
+	var m entity.ChatGroupMeta
+	if err := s.db.QueryRowContext(ctx, sqlGetChatGroupMeta, groupID).Scan(
+		&m.GroupID, &m.Name, &m.Remark, &m.LastActiveAt, &m.UpdatedAt,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, entity.ErrNotFound
+		}
+		return nil, err
+	}
+	return &m, nil
+}
+
+// SyncChatGroupName 写入平台同步的群聊实际名称并清空手动更改的自定义名。
+func (s *Storage) SyncChatGroupName(ctx context.Context, groupID, name string) (*entity.ChatGroupMeta, error) {
+	groupID = strings.TrimSpace(groupID)
+	name = strings.TrimSpace(name)
+	if groupID == "" {
+		return nil, entity.ValidationErrorf("group_id 不能为空")
+	}
+	if name == "" {
+		return nil, entity.ValidationErrorf("群名称不能为空")
+	}
+	if _, err := s.db.ExecContext(ctx, sqlSyncChatGroupName, groupID, name, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	return s.GetChatGroupMeta(ctx, groupID)
 }
 
 // UpdateChatGroupRemark 设置或清空群聊的管理员自定义备注，并返回最新群元数据。
@@ -57,6 +93,29 @@ func (s *Storage) UpsertChatMemberMeta(ctx context.Context, groupID, userID, dis
 	_, err := s.db.ExecContext(ctx, sqlUpsertChatMemberMeta,
 		groupID, userID, strings.TrimSpace(displayName), lastActiveAt, time.Now().Unix())
 	return err
+}
+
+// SyncChatMemberName 写入平台同步的成员/私聊实际昵称并清空手动更改的自定义名。
+func (s *Storage) SyncChatMemberName(ctx context.Context, groupID, userID, displayName string) (*entity.ChatMemberMeta, error) {
+	groupID = strings.TrimSpace(groupID)
+	userID = strings.TrimSpace(userID)
+	displayName = strings.TrimSpace(displayName)
+	if userID == "" {
+		return nil, entity.ValidationErrorf("user_id 不能为空")
+	}
+	if displayName == "" {
+		return nil, entity.ValidationErrorf("成员名称不能为空")
+	}
+	if _, err := s.db.ExecContext(ctx, sqlSyncChatMemberName, groupID, userID, displayName, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	var m entity.ChatMemberMeta
+	if err := s.db.QueryRowContext(ctx, sqlGetChatMemberMeta, groupID, userID).Scan(
+		&m.GroupID, &m.UserID, &m.DisplayName, &m.Remark, &m.LastActiveAt, &m.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 // UpdateChatMemberRemark 设置或清空成员的管理员自定义备注，并返回最新成员元数据。
@@ -174,13 +233,41 @@ func (s *Storage) ListGroupSummaries(ctx context.Context) (*entity.GroupSummaryL
 		return nil, err
 	}
 
+	privSessions, err := s.listPrivateSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	return &entity.GroupSummaryList{
 		Items:                  items,
 		Total:                  len(items),
 		PrivateFactMemberCount: privMembers,
 		PrivateFactCount:       privFacts,
 		PrivateStateSessions:   privStates,
+		PrivateSessions:        privSessions,
 	}, nil
+}
+
+func (s *Storage) listPrivateSessions(ctx context.Context) ([]entity.PrivateSessionSummary, error) {
+	rows, err := s.db.QueryContext(ctx, sqlListPrivateSessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]entity.PrivateSessionSummary, 0)
+	for rows.Next() {
+		var (
+			it       entity.PrivateSessionSummary
+			hasState int
+		)
+		if err := rows.Scan(&it.SessionKey, &it.UserID, &it.DisplayName, &it.Remark, &hasState, &it.LastActiveAt); err != nil {
+			return nil, err
+		}
+		it.HasBotState = hasState != 0
+		out = append(out, it)
+	}
+	return out, rows.Err()
 }
 
 func (s *Storage) listPrivateStateSessions(ctx context.Context) ([]entity.PrivateSessionState, error) {

@@ -7,7 +7,7 @@
           <div class="dir-head">
             <div class="dir-search">
               <svg class="ico"><use href="#i-search"/></svg>
-              <input v-model="query" placeholder="搜群号 / 群名 / 昵称 / 备注…">
+              <input v-model="query" placeholder="搜群号 / 群名 / 昵称…">
             </div>
             <div class="dir-filters">
               <span
@@ -63,12 +63,17 @@
                 <p>运行态在 bot 于该会话产生 auto 回复后才首次落库（只读展示）</p>
               </div>
               <div class="work-ops">
-                <RemarkEditor
+                <NameSyncEditor
                   v-if="remarkTarget"
-                  :model-value="currentEntry?.remark || ''"
+                  :manual-name="currentEntry?.remark || ''"
+                  :platform-name="currentEntry?.display_name || ''"
+                  :target-label="remarkTarget.isPrivate ? '私聊用户' : '群聊'"
+                  :target-id="remarkTarget.isPrivate ? remarkTarget.userId : remarkTarget.groupId"
                   :saving="savingRemark"
-                  :placeholder="remarkTarget.isPrivate ? '为该私聊用户设置备注' : '为该群设置备注'"
+                  :syncing="syncingName"
+                  :placeholder="remarkTarget.isPrivate ? '为该私聊用户更改名称' : '为该群更改名称'"
                   @save="onSaveRemark"
+                  @sync="onSyncName"
                 />
                 <button class="gray mini-btn" type="button" @click="refreshAll">刷新</button>
               </div>
@@ -98,7 +103,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
-import RemarkEditor from '../RemarkEditor.vue'
+import NameSyncEditor from '../NameSyncEditor.vue'
 import { api, flash, fmtTime } from '../../composables/useApi.js'
 import {
   fetchGroupSummaries,
@@ -107,6 +112,7 @@ import {
   matchText,
   saveGroupRemark,
   saveMemberRemark,
+  syncDirectoryName,
 } from '../../composables/useDirectory.js'
 
 const SCOPES = [
@@ -121,6 +127,7 @@ const scope = ref('state')
 const manualKey = ref('')
 const sessionKey = ref('')
 const savingRemark = ref(false)
+const syncingName = ref(false)
 
 const status = ref('idle')
 const queriedKey = ref('')
@@ -143,6 +150,7 @@ const mergedItems = computed(() => {
       user_id: p.user_id,
       is_private: true,
       has_state: true,
+      display_name: p.display_name || '',
       remark: p.remark || '',
       label,
       sub: `私聊 ${p.user_id}${p.display_name && p.remark ? ' · ' + p.display_name : ''}`,
@@ -154,6 +162,7 @@ const mergedItems = computed(() => {
       key: g.group_id,
       is_private: false,
       has_state: !!g.has_bot_state,
+      display_name: g.name || '',
       remark: g.remark || '',
       label: groupPrimaryLabel(g),
       sub: (groupHasAlias(g) ? g.group_id + ' · ' : '') + (g.profile_preview || '群聊会话'),
@@ -252,13 +261,34 @@ async function onSaveRemark(nextRemark, done) {
     } else {
       await saveGroupRemark(target.groupId, nextRemark)
     }
-    flash(nextRemark ? '备注已保存' : '备注已清空', true)
+    flash(nextRemark ? '名称已更改' : '已恢复默认名称', true)
     await loadDirectory(true)
     done?.()
   } catch (e) {
     flash(e.message)
   } finally {
     savingRemark.value = false
+  }
+}
+
+async function onSyncName(done) {
+  const target = remarkTarget.value
+  if (!target) return
+  syncingName.value = true
+  try {
+    const res = await syncDirectoryName(
+      target.isPrivate
+        ? { targetType: 'private', userId: target.userId }
+        : { targetType: 'group', groupId: target.groupId },
+    )
+    await loadDirectory(true)
+    flash('已同步最新名称：' + (res?.name || ''), true)
+    done?.()
+  } catch (e) {
+    flash(e.message)
+    done?.()
+  } finally {
+    syncingName.value = false
   }
 }
 

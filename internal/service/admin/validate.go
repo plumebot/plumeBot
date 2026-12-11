@@ -39,7 +39,7 @@ func validatePassword(password string) error {
 
 func validateRemark(remark string) error {
 	if utf8.RuneCountInString(strings.TrimSpace(remark)) > maxRemarkLen {
-		return entity.ValidationErrorf("备注名超过上限 %d 字符", maxRemarkLen)
+		return entity.ValidationErrorf("名称超过上限 %d 字符", maxRemarkLen)
 	}
 	return nil
 }

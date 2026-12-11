@@ -514,6 +514,13 @@ ORDER BY timestamp, id LIMIT ?`
 	 remark = excluded.remark,
 	 updated_at = excluded.updated_at`
 
+	sqlSyncChatGroupName = `INSERT INTO chat_groups (group_id, name, remark, updated_at)
+	 VALUES (?1, ?2, '', ?3)
+	 ON CONFLICT(group_id) DO UPDATE SET
+	 name = excluded.name,
+	 remark = '',
+	 updated_at = excluded.updated_at`
+
 	sqlGetChatGroupMeta = `SELECT group_id, name, remark, last_active_at, updated_at FROM chat_groups WHERE group_id = ?1`
 
 	sqlListChatGroupMetas = `SELECT group_id, name, remark, last_active_at, updated_at FROM chat_groups`
@@ -529,6 +536,13 @@ ORDER BY timestamp, id LIMIT ?`
 	 VALUES (?1, ?2, ?3, ?4)
 	 ON CONFLICT(group_id, user_id) DO UPDATE SET
 	 remark = excluded.remark,
+	 updated_at = excluded.updated_at`
+
+	sqlSyncChatMemberName = `INSERT INTO chat_members (group_id, user_id, display_name, remark, updated_at)
+	 VALUES (?1, ?2, ?3, '', ?4)
+	 ON CONFLICT(group_id, user_id) DO UPDATE SET
+	 display_name = excluded.display_name,
+	 remark = '',
 	 updated_at = excluded.updated_at`
 
 	sqlGetChatMemberMeta = `SELECT group_id, user_id, display_name, remark, last_active_at, updated_at FROM chat_members WHERE group_id = ?1 AND user_id = ?2`
@@ -599,6 +613,26 @@ ORDER BY timestamp, id LIMIT ?`
 	LEFT JOIN chat_members cm ON cm.group_id = '' AND cm.user_id = substr(bs.group_id, 9)
 	WHERE bs.group_id LIKE 'private:%' AND length(trim(substr(bs.group_id, 9))) > 0
 	ORDER BY last_active_at DESC, bs.group_id ASC`
+
+	sqlListPrivateSessions = `WITH all_private(user_id) AS (
+	 SELECT trim(user_id) FROM chat_members WHERE group_id = '' AND trim(user_id) <> ''
+	 UNION
+	 SELECT trim(substr(group_id, 9)) FROM bot_state WHERE group_id LIKE 'private:%' AND length(trim(substr(group_id, 9))) > 0
+	 UNION
+	 SELECT DISTINCT trim(user_id) FROM member_facts WHERE group_id = '' AND trim(user_id) <> ''
+	 UNION
+	 SELECT DISTINCT trim(substr(chat_id, 9)) FROM conversation_summary WHERE chat_id LIKE 'private:%' AND length(trim(substr(chat_id, 9))) > 0
+	)
+	SELECT 'private:' || p.user_id AS session_key,
+	       p.user_id,
+	       COALESCE(cm.display_name, ''),
+	       COALESCE(cm.remark, ''),
+	       CASE WHEN bs.group_id IS NOT NULL THEN 1 ELSE 0 END AS has_bot_state,
+	       COALESCE(cm.last_active_at, 0) AS last_active_at
+	FROM all_private p
+	LEFT JOIN chat_members cm ON cm.group_id = '' AND cm.user_id = p.user_id
+	LEFT JOIN bot_state bs ON bs.group_id = 'private:' || p.user_id
+	ORDER BY last_active_at DESC, p.user_id ASC`
 
 	sqlListFactMembers = `WITH fact_agg AS (
 	 SELECT user_id,

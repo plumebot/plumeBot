@@ -2,8 +2,10 @@ package admin
 
 import (
 	"context"
+	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"plumebot/internal/domain/entity"
 	"plumebot/pkg/logger"
@@ -51,37 +53,107 @@ func (s *Service) mergeActiveWindowGroups(ctx context.Context, res *entity.Group
 	if s.win == nil || res == nil {
 		return
 	}
+	var (
+		groupMetas map[string]entity.ChatGroupMeta
+		privMetas  map[string]entity.ChatMemberMeta
+	)
+	if s.store != nil {
+		if gms, err := s.store.ListChatGroupMetas(ctx); err == nil {
+			groupMetas = gms
+		}
+		if pms, err := s.store.ListChatMemberMetas(ctx, ""); err == nil {
+			privMetas = pms
+		}
+	}
+
 	idxByID := make(map[string]int, len(res.Items))
 	for i, it := range res.Items {
 		idxByID[it.GroupID] = i
 	}
+	privIdxByUID := make(map[string]int, len(res.PrivateSessions))
+	for i := range res.PrivateSessions {
+		privIdxByUID[res.PrivateSessions[i].UserID] = i
+	}
+
 	for _, key := range s.win.ListSessions() {
 		key = strings.TrimSpace(key)
-		if key == "" || strings.HasPrefix(key, "private:") {
+		if key == "" {
 			continue
 		}
 		msgs, err := s.win.GetWindow(ctx, key)
 		if err != nil {
-			logger.From(ctx).Warn("读取活跃群窗口失败", logger.S("group_id", key), logger.Err(err))
+			logger.From(ctx).Warn("读取活跃会话窗口失败", logger.S("session", key), logger.Err(err))
 			continue
 		}
 		var lastTS int64
 		if n := len(msgs); n > 0 {
 			lastTS = msgs[n-1].Timestamp
 		}
+
+		if strings.HasPrefix(key, "private:") {
+			uid := strings.TrimSpace(strings.TrimPrefix(key, "private:"))
+			if uid == "" {
+				continue
+			}
+			if idx, ok := privIdxByUID[uid]; ok {
+				ps := &res.PrivateSessions[idx]
+				if lastTS > ps.LastActiveAt {
+					ps.LastActiveAt = lastTS
+				}
+				if ps.DisplayName == "" {
+					ps.DisplayName = latestWindowSenderName(msgs, uid)
+				}
+				continue
+			}
+			ps := entity.PrivateSessionSummary{
+				SessionKey:   key,
+				UserID:       uid,
+				DisplayName:  latestWindowSenderName(msgs, uid),
+				LastActiveAt: lastTS,
+			}
+			if m, ok := privMetas[uid]; ok {
+				if strings.TrimSpace(m.DisplayName) != "" {
+					ps.DisplayName = m.DisplayName
+				}
+				ps.Remark = m.Remark
+				if m.LastActiveAt > ps.LastActiveAt {
+					ps.LastActiveAt = m.LastActiveAt
+				}
+			}
+			privIdxByUID[uid] = len(res.PrivateSessions)
+			res.PrivateSessions = append(res.PrivateSessions, ps)
+			continue
+		}
+
 		if idx, ok := idxByID[key]; ok {
 			if lastTS > res.Items[idx].LastActiveAt {
 				res.Items[idx].LastActiveAt = lastTS
 			}
 			continue
 		}
-		idxByID[key] = len(res.Items)
-		res.Items = append(res.Items, entity.GroupSummary{
+		it := entity.GroupSummary{
 			GroupID:          key,
 			GroupMgmtEnabled: 1,
 			LastActiveAt:     lastTS,
-		})
+		}
+		if gm, ok := groupMetas[key]; ok {
+			it.Name = gm.Name
+			it.Remark = gm.Remark
+			if gm.LastActiveAt > it.LastActiveAt {
+				it.LastActiveAt = gm.LastActiveAt
+			}
+		}
+		idxByID[key] = len(res.Items)
+		res.Items = append(res.Items, it)
 	}
+
+	sort.Slice(res.PrivateSessions, func(i, j int) bool {
+		if res.PrivateSessions[i].LastActiveAt != res.PrivateSessions[j].LastActiveAt {
+			return res.PrivateSessions[i].LastActiveAt > res.PrivateSessions[j].LastActiveAt
+		}
+		return res.PrivateSessions[i].UserID < res.PrivateSessions[j].UserID
+	})
+
 	for i := range res.PrivateStateSessions {
 		st := &res.PrivateStateSessions[i]
 		if st.DisplayName != "" {
@@ -256,4 +328,102 @@ func (s *Service) UpdateMemberRemark(ctx context.Context, by, groupID, userID, r
 	}
 	s.audit(ctx, by, "member_remark", gid+"/"+uid)
 	return got, nil
+}
+
+// SyncDirectoryName 向当前连接的 IM 平台拉取群聊/私聊/群成员的最新实际名称并更新目录表（同时清空手动自定义名）。
+func (s *Service) SyncDirectoryName(ctx context.Context, by string, req entity.DirectorySyncRequest) (*entity.DirectorySyncResult, error) {
+	targetType := strings.TrimSpace(req.TargetType)
+	gid := strings.TrimSpace(req.GroupID)
+	uid := strings.TrimSpace(req.UserID)
+
+	var targetKey string
+	switch targetType {
+	case entity.DirectoryTargetGroup:
+		if gid == "" {
+			return nil, entity.ValidationErrorf("group_id 不能为空")
+		}
+		uid = ""
+		targetKey = "group:" + gid
+	case entity.DirectoryTargetPrivate:
+		if uid == "" {
+			return nil, entity.ValidationErrorf("user_id 不能为空")
+		}
+		gid = ""
+		targetKey = "private:" + uid
+	case entity.DirectoryTargetMember:
+		if gid == "" || uid == "" {
+			return nil, entity.ValidationErrorf("group_id 与 user_id 均不能为空")
+		}
+		targetKey = "member:" + gid + "/" + uid
+	default:
+		return nil, entity.ValidationErrorf("不支持的同步目标类型：%s", targetType)
+	}
+
+	if s.dirSyncer == nil {
+		return nil, entity.DirectorySyncErrorf("当前运行实例未接入平台名称同步能力，请使用「更改」手动设置名称")
+	}
+
+	limiter := s.syncLimiter
+	if limiter == nil {
+		limiter = newDirectorySyncLimiter(time.Now)
+	}
+	if retryAfter, ok := limiter.Allow(targetType, targetKey); !ok {
+		waitSec := int(math.Ceil(retryAfter.Seconds()))
+		if waitSec < 1 {
+			waitSec = 1
+		}
+		return nil, entity.RateLimitErrorf("同步过于频繁，请 %d 秒后再试", waitSec)
+	}
+
+	var (
+		actualName string
+		err        error
+	)
+	switch targetType {
+	case entity.DirectoryTargetGroup:
+		actualName, err = s.dirSyncer.SyncGroupName(ctx, gid)
+	case entity.DirectoryTargetPrivate:
+		actualName, err = s.dirSyncer.SyncPrivateName(ctx, uid)
+	case entity.DirectoryTargetMember:
+		actualName, err = s.dirSyncer.SyncMemberName(ctx, gid, uid)
+	}
+	if err != nil {
+		return nil, err
+	}
+	actualName = strings.TrimSpace(actualName)
+	if actualName == "" {
+		return nil, entity.DirectorySyncErrorf("平台未返回有效名称，请点击「更改」手动设置")
+	}
+
+	switch targetType {
+	case entity.DirectoryTargetGroup:
+		meta, err := s.store.SyncChatGroupName(ctx, gid, actualName)
+		if err != nil {
+			return nil, err
+		}
+		s.audit(ctx, by, "directory_sync", targetKey)
+		return &entity.DirectorySyncResult{
+			TargetType: targetType,
+			GroupID:    meta.GroupID,
+			Name:       meta.Name,
+			Remark:     meta.Remark,
+			UpdatedAt:  meta.UpdatedAt,
+		}, nil
+	case entity.DirectoryTargetPrivate, entity.DirectoryTargetMember:
+		meta, err := s.store.SyncChatMemberName(ctx, gid, uid, actualName)
+		if err != nil {
+			return nil, err
+		}
+		s.audit(ctx, by, "directory_sync", targetKey)
+		return &entity.DirectorySyncResult{
+			TargetType: targetType,
+			GroupID:    meta.GroupID,
+			UserID:     meta.UserID,
+			Name:       meta.DisplayName,
+			Remark:     meta.Remark,
+			UpdatedAt:  meta.UpdatedAt,
+		}, nil
+	default:
+		return nil, entity.ValidationErrorf("不支持的同步目标类型：%s", targetType)
+	}
 }

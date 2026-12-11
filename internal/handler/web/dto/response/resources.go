@@ -95,12 +95,22 @@ type PrivateSessionState struct {
 	LastActiveAt int64  `json:"last_active_at"`
 }
 
+type PrivateSessionSummary struct {
+	SessionKey   string `json:"session_key"`
+	UserID       string `json:"user_id"`
+	DisplayName  string `json:"display_name"`
+	Remark       string `json:"remark"`
+	HasBotState  bool   `json:"has_bot_state"`
+	LastActiveAt int64  `json:"last_active_at"`
+}
+
 type GroupSummaryList struct {
-	Items                  []GroupSummary        `json:"items"`
-	Total                  int                   `json:"total"`
-	PrivateFactMemberCount int                   `json:"private_fact_member_count"`
-	PrivateFactCount       int                   `json:"private_fact_count"`
-	PrivateStateSessions   []PrivateSessionState `json:"private_state_sessions"`
+	Items                  []GroupSummary          `json:"items"`
+	Total                  int                     `json:"total"`
+	PrivateFactMemberCount int                     `json:"private_fact_member_count"`
+	PrivateFactCount       int                     `json:"private_fact_count"`
+	PrivateStateSessions   []PrivateSessionState   `json:"private_state_sessions"`
+	PrivateSessions        []PrivateSessionSummary `json:"private_sessions"`
 }
 
 type FactMemberSummary struct {
@@ -128,4 +138,13 @@ type ChatMemberMeta struct {
 	Remark       string `json:"remark"`
 	LastActiveAt int64  `json:"last_active_at"`
 	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type DirectorySyncResult struct {
+	TargetType string `json:"target_type"`
+	GroupID    string `json:"group_id"`
+	UserID     string `json:"user_id"`
+	Name       string `json:"name"`
+	Remark     string `json:"remark"`
+	UpdatedAt  int64  `json:"updated_at"`
 }

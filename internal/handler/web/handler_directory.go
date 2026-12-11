@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"plumebot/internal/domain"
+	"plumebot/internal/domain/entity"
 	"plumebot/internal/handler/web/dto/request"
 	"plumebot/internal/handler/web/dto/response"
 )
@@ -25,6 +26,7 @@ func (h *DirectoryHandler) RegisterRoutes(g *gin.RouterGroup) {
 	g.PUT("/groups/:group_id/remark", h.updateGroupRemark)
 	g.GET("/member-facts/members", h.listFactMembers)
 	g.PUT("/members/remark", h.updateMemberRemark)
+	g.POST("/directory/sync", h.syncDirectoryName)
 }
 
 func (h *DirectoryHandler) listGroups(c *gin.Context) {
@@ -67,12 +69,25 @@ func (h *DirectoryHandler) listGroups(c *gin.Context) {
 		})
 	}
 
+	privSessions := make([]response.PrivateSessionSummary, 0, len(res.PrivateSessions))
+	for _, ps := range res.PrivateSessions {
+		privSessions = append(privSessions, response.PrivateSessionSummary{
+			SessionKey:   ps.SessionKey,
+			UserID:       ps.UserID,
+			DisplayName:  ps.DisplayName,
+			Remark:       ps.Remark,
+			HasBotState:  ps.HasBotState,
+			LastActiveAt: ps.LastActiveAt,
+		})
+	}
+
 	ok(c, response.GroupSummaryList{
 		Items:                  items,
 		Total:                  res.Total,
 		PrivateFactMemberCount: res.PrivateFactMemberCount,
 		PrivateFactCount:       res.PrivateFactCount,
 		PrivateStateSessions:   privStates,
+		PrivateSessions:        privSessions,
 	})
 }
 
@@ -135,5 +150,30 @@ func (h *DirectoryHandler) updateMemberRemark(c *gin.Context) {
 		Remark:       got.Remark,
 		LastActiveAt: got.LastActiveAt,
 		UpdatedAt:    got.UpdatedAt,
+	})
+}
+
+func (h *DirectoryHandler) syncDirectoryName(c *gin.Context) {
+	var req request.DirectorySync
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, response.CodeBadRequest, "请求体格式错误")
+		return
+	}
+	got, err := h.svc.SyncDirectoryName(c.Request.Context(), c.GetString(ctxKeyUsername), entity.DirectorySyncRequest{
+		TargetType: req.TargetType,
+		GroupID:    req.GroupID,
+		UserID:     req.UserID,
+	})
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+	ok(c, response.DirectorySyncResult{
+		TargetType: got.TargetType,
+		GroupID:    got.GroupID,
+		UserID:     got.UserID,
+		Name:       got.Name,
+		Remark:     got.Remark,
+		UpdatedAt:  got.UpdatedAt,
 	})
 }

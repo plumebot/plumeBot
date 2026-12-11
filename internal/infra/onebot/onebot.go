@@ -20,13 +20,14 @@ import (
 
 // Client 封装 OneBot v11 正向 WebSocket 连接与事件分发。
 type Client struct {
-	cfg       config.OnebotConfig
-	cache     *imagecache.Cache
-	msg       *handler.MessageHandler
-	notice    *handler.NoticeHandler
-	store     domain.Storage
-	botID     int64
-	groupInfo *groupInfoSyncer
+	cfg            config.OnebotConfig
+	cache          *imagecache.Cache
+	msg            *handler.MessageHandler
+	notice         *handler.NoticeHandler
+	store          domain.Storage
+	botID          int64
+	groupInfo      *groupInfoSyncer
+	syncCallAction func(ctx context.Context, action string, params zero.Params) (zero.APIResponse, error)
 }
 
 func New(cfg config.OnebotConfig, logLevel string, msg *handler.MessageHandler, notice *handler.NoticeHandler, cache *imagecache.Cache, store domain.Storage, botID string) *Client {

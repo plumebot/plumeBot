@@ -21,6 +21,7 @@ type Admin interface {
 	ListFactMembers(ctx context.Context, groupID, query string) ([]entity.FactMemberSummary, error)
 	UpdateGroupRemark(ctx context.Context, by, groupID, remark string) (*entity.ChatGroupMeta, error)
 	UpdateMemberRemark(ctx context.Context, by, groupID, userID, remark string) (*entity.ChatMemberMeta, error)
+	SyncDirectoryName(ctx context.Context, by string, req entity.DirectorySyncRequest) (*entity.DirectorySyncResult, error)
 
 	ListPersonas(ctx context.Context) ([]entity.Persona, error)
 	GetPersonaByAgent(ctx context.Context, agent string) (*entity.Persona, error)
