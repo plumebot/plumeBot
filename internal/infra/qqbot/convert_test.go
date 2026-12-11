@@ -293,3 +293,211 @@ func TestNormalizeAttachmentURLSecurityAndCases(t *testing.T) {
 		t.Fatal("attachment with empty MIME and unsafe URL should be dropped")
 	}
 }
+
+func TestConvertGroupFullMessageMentionAndSelfEcho(t *testing.T) {
+	idmap, err := OpenIDMap(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenIDMap failed: %v", err)
+	}
+	defer idmap.Close()
+
+	appID := "102030405"
+	botGatewayID := "gw-bot-999"
+	botUsername := "PlumeBot"
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("GROUP_MESSAGE_CREATE_is_you_与大小写与兜底识别", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			content     string
+			mentions    []wsMention
+			wantAt      bool
+			wantPlain   string
+			wantRender  string
+			neverInMap  []string
+			expectInMap []string
+		}{
+			{
+				name:    "is_you_群成员维度openid对话",
+				content: "<@BOT_GRP_OID> 你好呀",
+				mentions: []wsMention{
+					{ID: "BOT_MENTION_ID", MemberOpenID: "BOT_GRP_OID", Username: botUsername, Bot: true, IsYou: boolPtr(true)},
+				},
+				wantAt:     true,
+				wantPlain:  "你好呀",
+				wantRender: "你好呀",
+				neverInMap: []string{"BOT_GRP_OID", "BOT_MENTION_ID"},
+			},
+			{
+				name:    "is_you_群成员维度openid插件命令",
+				content: "<@!BOT_GRP_OID> /help",
+				mentions: []wsMention{
+					{MemberOpenID: "BOT_GRP_OID", Username: "其他名字", Bot: true, IsYou: boolPtr(true)},
+				},
+				wantAt:     true,
+				wantPlain:  "/help",
+				wantRender: "/help",
+				neverInMap: []string{"BOT_GRP_OID"},
+			},
+			{
+				name:    "content与mentions大小写不一致",
+				content: "<@bot_hex_oid> 看看这个",
+				mentions: []wsMention{
+					{MemberOpenID: "BOT_HEX_OID", Bot: true, IsYou: boolPtr(true)},
+				},
+				wantAt:     true,
+				wantPlain:  "看看这个",
+				wantRender: "看看这个",
+				neverInMap: []string{"BOT_HEX_OID", "bot_hex_oid"},
+			},
+			{
+				name:    "缺失is_you但bot为true且username匹配",
+				content: "<@BOT_FALLBACK_OID> 晚安",
+				mentions: []wsMention{
+					{MemberOpenID: "BOT_FALLBACK_OID", Username: botUsername, Bot: true},
+				},
+				wantAt:     true,
+				wantPlain:  "晚安",
+				wantRender: "晚安",
+				neverInMap: []string{"BOT_FALLBACK_OID"},
+			},
+			{
+				name:    "显式is_you为false即使同名bot也不误判为自己",
+				content: "<@OTHER_BOT_SAME_NAME> 你好",
+				mentions: []wsMention{
+					{MemberOpenID: "OTHER_BOT_SAME_NAME", Username: botUsername, Bot: true, IsYou: boolPtr(false)},
+				},
+				wantAt:      false,
+				wantPlain:   " 你好",
+				expectInMap: []string{"OTHER_BOT_SAME_NAME"},
+			},
+			{
+				name:    "缺失is_you且bot为true但username不匹配",
+				content: "<@OTHER_BOT_OID> 你好",
+				mentions: []wsMention{
+					{MemberOpenID: "OTHER_BOT_OID", Username: "OtherBot", Bot: true},
+				},
+				wantAt:      false,
+				wantPlain:   " 你好",
+				expectInMap: []string{"OTHER_BOT_OID"},
+			},
+			{
+				name:    "scope为all的全体艾特",
+				content: "<@ALL_TAG_ID> 通知",
+				mentions: []wsMention{
+					{ID: "ALL_TAG_ID", Scope: "all"},
+				},
+				wantAt:     false,
+				wantPlain:  " 通知",
+				wantRender: "[@全体] 通知",
+				neverInMap: []string{"ALL_TAG_ID"},
+			},
+			{
+				name:    "正文已剥离tag仅mentions带is_you时剥离前导空白",
+				content: "  /ping",
+				mentions: []wsMention{
+					{MemberOpenID: "BOT_STRIPPED_OID", IsYou: boolPtr(true)},
+				},
+				wantAt:     true,
+				wantPlain:  "/ping",
+				wantRender: "/ping",
+				neverInMap: []string{"BOT_STRIPPED_OID"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				payload, _ := json.Marshal(map[string]any{
+					"id":           "FULL_" + tc.name,
+					"content":      tc.content,
+					"group_openid": "GRP_FULL_001",
+					"mentions":     tc.mentions,
+					"author": map[string]any{
+						"member_openid": "USR_FULL_A",
+						"username":      "群友甲",
+					},
+				})
+				conv, ok, err := convertMessageEvent(DispatchEvent{
+					Type:        EventGroupMessageCreate,
+					Data:        payload,
+					BotUserID:   botGatewayID,
+					BotUsername: botUsername,
+				}, idmap, appID)
+				if err != nil || !ok {
+					t.Fatalf("convertMessageEvent failed: ok=%v err=%v", ok, err)
+				}
+				if conv.Message.Mentioned != tc.wantAt {
+					t.Fatalf("Mentioned = %v, want %v (parts=%+v)", conv.Message.Mentioned, tc.wantAt, conv.Message.Parts)
+				}
+				if got := conv.Message.PlainText(); got != tc.wantPlain {
+					t.Fatalf("PlainText = %q, want %q", got, tc.wantPlain)
+				}
+				if tc.wantRender != "" {
+					if got := conv.Message.Render(); got != tc.wantRender {
+						t.Fatalf("Render = %q, want %q", got, tc.wantRender)
+					}
+				}
+				for _, oid := range tc.neverInMap {
+					recs, err := idmap.LookupByOpenID(oid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(recs) != 0 {
+						t.Fatalf("openid %q should not be persisted in idmap, got %+v", oid, recs)
+					}
+				}
+				for _, oid := range tc.expectInMap {
+					recs, err := idmap.LookupByOpenID(oid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(recs) != 1 || recs[0].Kind != IDKindUser {
+						t.Fatalf("openid %q should be mapped as user, got %+v", oid, recs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("GROUP_MESSAGE_CREATE_自回声过滤", func(t *testing.T) {
+		echoCases := []struct {
+			name   string
+			author map[string]any
+		}{
+			{
+				name: "author_is_you",
+				author: map[string]any{
+					"member_openid": "BOT_SELF_GRP_1",
+					"is_you":        true,
+				},
+			},
+			{
+				name: "author_bot_username_match",
+				author: map[string]any{
+					"member_openid": "BOT_SELF_GRP_2",
+					"username":      botUsername,
+					"bot":           true,
+				},
+			},
+		}
+		for _, tc := range echoCases {
+			t.Run(tc.name, func(t *testing.T) {
+				payload, _ := json.Marshal(map[string]any{
+					"id":           "ECHO_" + tc.name,
+					"content":      "自回声测试",
+					"group_openid": "GRP_FULL_001",
+					"author":       tc.author,
+				})
+				_, ok, err := convertMessageEvent(DispatchEvent{
+					Type:        EventGroupMessageCreate,
+					Data:        payload,
+					BotUserID:   botGatewayID,
+					BotUsername: botUsername,
+				}, idmap, appID)
+				if err != nil || ok {
+					t.Fatalf("self echo %s should be skipped: ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+		}
+	})
+}

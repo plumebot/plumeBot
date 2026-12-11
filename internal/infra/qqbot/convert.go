@@ -35,31 +35,37 @@ var noticeEventTypes = map[string]struct{}{
 var mentionTagRe = regexp.MustCompile(`<@!?([A-Za-z0-9_-]+)>`)
 
 type wsMessageData struct {
-	ID          string         `json:"id"`
-	Content     string         `json:"content"`
+	ID          string          `json:"id"`
+	Content     string          `json:"content"`
 	Timestamp   json.RawMessage `json:"timestamp"`
-	GroupOpenID string         `json:"group_openid"`
-	GroupID     string         `json:"group_id"`
-	Author      wsAuthor       `json:"author"`
-	Attachments []wsAttachment `json:"attachments"`
-	Mentions    []wsMention    `json:"mentions"`
+	GroupOpenID string          `json:"group_openid"`
+	GroupID     string          `json:"group_id"`
+	Author      wsAuthor        `json:"author"`
+	Attachments []wsAttachment  `json:"attachments"`
+	Mentions    []wsMention     `json:"mentions"`
 }
 
 type wsAuthor struct {
 	ID             string          `json:"id"`
 	UserOpenID     string          `json:"user_openid"`
 	MemberOpenID   string          `json:"member_openid"`
+	UnionOpenID    string          `json:"union_openid"`
 	Username       string          `json:"username"`
 	MemberNickname string          `json:"member_nickname"`
 	MemberRole     json.RawMessage `json:"member_role"`
+	Bot            bool            `json:"bot"`
+	IsYou          *bool           `json:"is_you"`
 }
 
 type wsMention struct {
 	ID           string `json:"id"`
 	UserOpenID   string `json:"user_openid"`
 	MemberOpenID string `json:"member_openid"`
+	UnionOpenID  string `json:"union_openid"`
 	Username     string `json:"username"`
 	Bot          bool   `json:"bot"`
+	IsYou        *bool  `json:"is_you"`
+	Scope        string `json:"scope"`
 }
 
 type wsAttachment struct {
@@ -82,11 +88,12 @@ type wsNoticeData struct {
 }
 
 type convertedMessage struct {
-	Message      entity.Message
-	RawMsgID     string
-	GroupOpenID  string
-	AuthorOpenID string
-	AuthorRole   string
+	Message       entity.Message
+	RawMsgID      string
+	GroupOpenID   string
+	AuthorOpenID  string
+	AuthorRole    string
+	MentionsCount int
 }
 
 // convertMessageEvent 将官方网关消息事件转为领域消息，自回声或非消息事件返回 ok=false。
@@ -119,7 +126,7 @@ func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (converte
 		return convertedMessage{}, false, fmt.Errorf("qqbot convert: 解析 %s 载荷失败: %w", ev.Type, err)
 	}
 
-	authorOpenID, isSelfEcho := resolveAuthorOpenID(msgType, d.Author, appID, ev.BotUserID)
+	authorOpenID, isSelfEcho := resolveAuthorOpenID(msgType, d.Author, appID, ev.BotUserID, ev.BotUsername)
 	if isSelfEcho {
 		return convertedMessage{}, false, nil
 	}
@@ -153,20 +160,19 @@ func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (converte
 	}
 
 	mentioned := defaultMentioned
-	mentionLookup := make(map[string]wsMention, len(d.Mentions))
+	mentionLookup := make(map[string]wsMention, len(d.Mentions)*4)
 	for _, m := range d.Mentions {
-		if id := strings.TrimSpace(m.ID); id != "" {
-			mentionLookup[id] = m
+		for _, rawID := range []string{m.ID, m.UserOpenID, m.MemberOpenID, m.UnionOpenID} {
+			if key := normalizeMentionKey(rawID); key != "" {
+				mentionLookup[key] = m
+			}
 		}
-		if uid := strings.TrimSpace(m.UserOpenID); uid != "" {
-			mentionLookup[uid] = m
-		}
-		if mid := strings.TrimSpace(m.MemberOpenID); mid != "" {
-			mentionLookup[mid] = m
-		}
-		if isMentionBot(m, appID, ev.BotUserID) {
+		if isMentionBot(m, appID, ev.BotUserID, ev.BotUsername) {
 			mentioned = true
 		}
+	}
+	if ev.Type == EventGroupMessageCreate && mentioned && !mentionTagRe.MatchString(d.Content) {
+		trimLeadingSpace = true
 	}
 
 	parts, contentMentionsBot, err := convertContentParts(
@@ -174,6 +180,7 @@ func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (converte
 		trimLeadingSpace,
 		appID,
 		ev.BotUserID,
+		ev.BotUsername,
 		mentionLookup,
 		idmap,
 	)
@@ -201,10 +208,11 @@ func convertMessageEvent(ev DispatchEvent, idmap *IDMap, appID string) (converte
 			MessageType: msgType,
 			Mentioned:   mentioned,
 		},
-		RawMsgID:     rawMsgID,
-		GroupOpenID:  groupOpenID,
-		AuthorOpenID: authorOpenID,
-		AuthorRole:   normalizeMemberRole(d.Author.MemberRole),
+		RawMsgID:      rawMsgID,
+		GroupOpenID:   groupOpenID,
+		AuthorOpenID:  authorOpenID,
+		AuthorRole:    normalizeMemberRole(d.Author.MemberRole),
+		MentionsCount: len(d.Mentions),
 	}, true, nil
 }
 
@@ -249,25 +257,58 @@ func convertNoticeEvent(ev DispatchEvent, idmap *IDMap) (entity.Event, bool, err
 	}, true, nil
 }
 
-func resolveAuthorOpenID(msgType string, author wsAuthor, appID, botUserID string) (openID string, selfEcho bool) {
+func resolveAuthorOpenID(msgType string, author wsAuthor, appID, botUserID, botUsername string) (openID string, selfEcho bool) {
 	switch msgType {
 	case "group":
-		openID = firstNonEmpty(author.MemberOpenID, author.ID, author.UserOpenID)
+		openID = firstNonEmpty(author.MemberOpenID, author.ID, author.UserOpenID, author.UnionOpenID)
 	case "private":
-		openID = firstNonEmpty(author.UserOpenID, author.ID, author.MemberOpenID)
+		openID = firstNonEmpty(author.UserOpenID, author.ID, author.MemberOpenID, author.UnionOpenID)
 	default:
-		openID = firstNonEmpty(author.ID, author.UserOpenID, author.MemberOpenID)
+		openID = firstNonEmpty(author.ID, author.UserOpenID, author.MemberOpenID, author.UnionOpenID)
 	}
-	if openID != "" && isBotIdentity(openID, appID, botUserID) {
+	if author.IsYou != nil && *author.IsYou {
+		return "", true
+	}
+	for _, cand := range []string{openID, author.ID, author.UserOpenID, author.MemberOpenID, author.UnionOpenID} {
+		if isBotIdentity(cand, appID, botUserID) {
+			return "", true
+		}
+	}
+	if author.IsYou == nil && author.Bot &&
+		strings.TrimSpace(botUsername) != "" &&
+		strings.TrimSpace(author.Username) == strings.TrimSpace(botUsername) {
 		return "", true
 	}
 	return openID, false
 }
 
-func isMentionBot(m wsMention, appID, botUserID string) bool {
-	return isBotIdentity(m.ID, appID, botUserID) ||
+func normalizeMentionKey(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func isMentionAll(m wsMention) bool {
+	return strings.EqualFold(strings.TrimSpace(m.Scope), "all")
+}
+
+func isMentionBot(m wsMention, appID, botUserID, botUsername string) bool {
+	if m.IsYou != nil && *m.IsYou {
+		return true
+	}
+	if isBotIdentity(m.ID, appID, botUserID) ||
 		isBotIdentity(m.UserOpenID, appID, botUserID) ||
-		isBotIdentity(m.MemberOpenID, appID, botUserID)
+		isBotIdentity(m.MemberOpenID, appID, botUserID) ||
+		isBotIdentity(m.UnionOpenID, appID, botUserID) {
+		return true
+	}
+	if m.IsYou != nil && !*m.IsYou {
+		return false
+	}
+	if m.Bot &&
+		strings.TrimSpace(botUsername) != "" &&
+		strings.TrimSpace(m.Username) == strings.TrimSpace(botUsername) {
+		return true
+	}
+	return false
 }
 
 func isBotIdentity(candidate, appID, botUserID string) bool {
@@ -287,7 +328,7 @@ func isBotIdentity(candidate, appID, botUserID string) bool {
 func convertContentParts(
 	content string,
 	trimLeadingSpace bool,
-	appID, botUserID string,
+	appID, botUserID, botUsername string,
 	mentionLookup map[string]wsMention,
 	idmap *IDMap,
 ) ([]entity.ContentPart, bool, error) {
@@ -315,22 +356,22 @@ func convertContentParts(
 		}
 
 		target := content[loc[2]:loc[3]]
-		m, hasMention := mentionLookup[target]
+		m, hasMention := mentionLookup[normalizeMentionKey(target)]
 		switch {
-		case isBotIdentity(target, appID, botUserID) || (hasMention && isMentionBot(m, appID, botUserID)):
+		case isBotIdentity(target, appID, botUserID) || (hasMention && isMentionBot(m, appID, botUserID, botUsername)):
 			mentionedBot = true
 			// 移除句首 @bot 及其后的水平空白。
 			if len(parts) == 0 && !strippedLeadingBotAt {
 				stripNextLeadingSpace = true
 				strippedLeadingBotAt = true
 			}
-		case strings.EqualFold(target, "everyone") || strings.EqualFold(target, "all"):
+		case strings.EqualFold(target, "everyone") || strings.EqualFold(target, "all") || (hasMention && isMentionAll(m)):
 			parts = append(parts, entity.ContentPart{Type: entity.PartTypeAt, Text: "[@全体]"})
 			stripNextLeadingSpace = false
 		default:
 			targetOpenID := target
 			if hasMention {
-				if resolved := firstNonEmpty(m.MemberOpenID, m.UserOpenID, m.ID); resolved != "" {
+				if resolved := firstNonEmpty(m.MemberOpenID, m.UserOpenID, m.ID, m.UnionOpenID); resolved != "" {
 					targetOpenID = resolved
 				}
 			}

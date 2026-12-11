@@ -265,6 +265,11 @@ func (c *Client) handleDispatch(ctx context.Context, ev DispatchEvent) {
 			}
 		}
 		sendCtx = logger.Context(sendCtx, logger.S("trace_id", msgTraceID(conv.Message)))
+		logger.From(sendCtx).Debug("QQBot 入站消息已转换",
+			logger.S("event_type", ev.Type),
+			logger.S("message_id", conv.Message.MessageID),
+			logger.B("mentioned", conv.Message.Mentioned),
+			logger.I("mentions_count", conv.MentionsCount))
 
 		if err := msgHandler.Handle(sendCtx, conv.Message); err != nil {
 			if fixed := decideFixedReply(err); fixed != "" {

@@ -54,11 +54,12 @@ const (
 
 // DispatchEvent 表示网关下发的单条业务事件。
 type DispatchEvent struct {
-	Type      string
-	Seq       int64
-	Data      json.RawMessage
-	SessionID string
-	BotUserID string
+	Type        string
+	Seq         int64
+	Data        json.RawMessage
+	SessionID   string
+	BotUserID   string
+	BotUsername string
 }
 
 // DispatchHandler 处理网关异步派发的业务事件。
@@ -66,14 +67,14 @@ type DispatchHandler func(ctx context.Context, event DispatchEvent)
 
 // GatewayOptions 配置 WebSocket Gateway 运行参数。
 type GatewayOptions struct {
-	Intents           int
-	Shard             [2]int
-	Dialer            *websocket.Dialer
-	WorkerCount       int
-	DispatchQueueSize int
-	DrainTimeout      time.Duration
-	InitialBackoff    time.Duration
-	MaxBackoff        time.Duration
+	Intents            int
+	Shard              [2]int
+	Dialer             *websocket.Dialer
+	WorkerCount        int
+	DispatchQueueSize  int
+	DrainTimeout       time.Duration
+	InitialBackoff     time.Duration
+	MaxBackoff         time.Duration
 	ReconnectDelay     time.Duration
 	HelloTimeout       time.Duration
 	GatewayURLCacheTTL time.Duration
@@ -136,6 +137,7 @@ type Gateway struct {
 	handler            DispatchHandler
 	sessionID          string
 	botUserID          string
+	botUsername        string
 	lastSeq            int64
 	hasSeq             bool
 	cachedGatewayURL   string
@@ -225,6 +227,12 @@ func (g *Gateway) BotUserID() string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.botUserID
+}
+
+func (g *Gateway) BotUsername() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.botUsername
 }
 
 func (g *Gateway) LastSeq() (int64, bool) {
@@ -554,11 +562,12 @@ func (g *Gateway) serveConn(
 					g.clearSession()
 					return connActionBackoff, false
 				}
-				g.setReadyState(ready.SessionID, ready.User.ID)
+				g.setReadyState(ready.SessionID, ready.User.ID, ready.User.Username)
 				sessionHealthy = true
 				logger.Info("QQBot Gateway 会话已建立 (READY)",
 					logger.S("session_id", ready.SessionID),
-					logger.S("bot_user_id", ready.User.ID))
+					logger.S("bot_user_id", ready.User.ID),
+					logger.S("bot_username", ready.User.Username))
 				continue
 			case "RESUMED":
 				sessionHealthy = true
@@ -567,13 +576,14 @@ func (g *Gateway) serveConn(
 				continue
 			}
 
-			sessID, botUID := g.snapshotIdentity()
+			sessID, botUID, botName := g.snapshotIdentity()
 			ev := DispatchEvent{
-				Type:      frame.T,
-				Seq:       seq,
-				Data:      append(json.RawMessage(nil), frame.D...),
-				SessionID: sessID,
-				BotUserID: botUID,
+				Type:        frame.T,
+				Seq:         seq,
+				Data:        append(json.RawMessage(nil), frame.D...),
+				SessionID:   sessID,
+				BotUserID:   botUID,
+				BotUsername: botName,
 			}
 			select {
 			case dispatchCh <- ev:
@@ -709,11 +719,14 @@ func (g *Gateway) setLastSeq(seq int64) {
 	g.mu.Unlock()
 }
 
-func (g *Gateway) setReadyState(sessionID, botUserID string) {
+func (g *Gateway) setReadyState(sessionID, botUserID, botUsername string) {
 	g.mu.Lock()
 	g.sessionID = strings.TrimSpace(sessionID)
 	if trimmedUID := strings.TrimSpace(botUserID); trimmedUID != "" {
 		g.botUserID = trimmedUID
+	}
+	if trimmedName := strings.TrimSpace(botUsername); trimmedName != "" {
+		g.botUsername = trimmedName
 	}
 	g.mu.Unlock()
 }
@@ -762,12 +775,13 @@ func (g *Gateway) clearGatewayURLCache() {
 	g.mu.Unlock()
 }
 
-func (g *Gateway) snapshotIdentity() (sessionID, botUserID string) {
+func (g *Gateway) snapshotIdentity() (sessionID, botUserID, botUsername string) {
 	g.mu.RLock()
 	sessionID = g.sessionID
 	botUserID = g.botUserID
+	botUsername = g.botUsername
 	g.mu.RUnlock()
-	return sessionID, botUserID
+	return sessionID, botUserID, botUsername
 }
 
 func (g *Gateway) snapshotSession() (sessionID string, seq int64, hasSeq bool) {

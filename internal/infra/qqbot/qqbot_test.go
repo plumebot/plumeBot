@@ -422,3 +422,261 @@ func TestNewClientOpenAPIOptionsSandboxOverride(t *testing.T) {
 		t.Fatalf("OpenAPIOptions{Sandbox:false} should override cfg.Sandbox=true, got %q", cOverride.api.BaseURL())
 	}
 }
+
+func TestQQBotClientGroupMessageCreateMentionE2E(t *testing.T) {
+	replySentCh := make(chan sendMessageRequest, 4)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	wsReady := make(chan struct{})
+	var wsConnMu sync.Mutex
+	var serverWS *websocket.Conn
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		wsConnMu.Lock()
+		serverWS = conn
+		wsConnMu.Unlock()
+
+		_ = conn.WriteJSON(map[string]any{
+			"op": opHello,
+			"d":  map[string]any{"heartbeat_interval": 200},
+		})
+		_, authRaw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var auth wsPayload
+		if json.Unmarshal(authRaw, &auth) != nil || auth.Op != opIdentify {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"op": opDispatch,
+			"s":  1,
+			"t":  "READY",
+			"d": map[string]any{
+				"version":    1,
+				"session_id": "sess-full-e2e",
+				"user":       map[string]any{"id": "GW_BOT_888", "username": "PlumeBot", "bot": true},
+			},
+		})
+		close(wsReady)
+
+		for {
+			_, msgBytes, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var in wsPayload
+			if json.Unmarshal(msgBytes, &in) == nil && in.Op == opHeartbeat {
+				_ = conn.WriteJSON(map[string]any{"op": opHeartbeatACK})
+			}
+		}
+	}))
+	t.Cleanup(wsSrv.Close)
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"tok-full-e2e","expires_in":7200}`)
+	})
+	mux.HandleFunc("/gateway", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"url":%q}`, wsURL)
+	})
+	mux.HandleFunc("/v2/groups/GRP_FULL_E2E/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		replySentCh <- req
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"resp-full-e2e"}`)
+	})
+	apiSrv := httptest.NewServer(mux)
+	t.Cleanup(apiSrv.Close)
+
+	dataDir := t.TempDir()
+	store, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	client, err := New(config.QQBotConfig{
+		AppID:        "APP_FULL_E2E",
+		ClientSecret: "SEC_FULL_E2E",
+	}, dataDir, store, ClientOptions{
+		TokenOptions: &TokenSourceOptions{
+			TokenURL:   apiSrv.URL + "/token",
+			HTTPClient: apiSrv.Client(),
+		},
+		OpenAPIOptions: &OpenAPIOptions{
+			BaseURL:    apiSrv.URL,
+			HTTPClient: apiSrv.Client(),
+		},
+		GatewayOptions: &GatewayOptions{
+			WorkerCount:    2,
+			DrainTimeout:   2 * time.Second,
+			InitialBackoff: 10 * time.Millisecond,
+			MaxBackoff:     50 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New client failed: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var agentCalls atomic.Int32
+	var promptSeen string
+	var promptMu sync.Mutex
+	fakeAg := &fakeE2EAgent{
+		replyFn: func(msgs []entity.ChatMessage) string {
+			agentCalls.Add(1)
+			var b strings.Builder
+			for _, m := range msgs {
+				for _, p := range m.Parts {
+					b.WriteString(p.Text)
+				}
+				b.WriteByte('\n')
+			}
+			promptMu.Lock()
+			promptSeen = b.String()
+			promptMu.Unlock()
+			return "我在呢"
+		},
+	}
+	agentSvc := agent.NewAgentService(fakeAg)
+	memSvc := memory.NewMemoryService(
+		memory.NewWindow(),
+		store,
+		fakeE2ESummarizer{},
+		memory.BuilderConfig{AgentName: "PlumeBot", DefaultPersona: "测试人设"},
+		nil,
+	)
+	ctrlSvc := control.NewControlService(config.ControlConfig{Mode: "mention"}, store)
+	pluginSvc := plugin.NewPluginService(nil)
+	evSvc := event.NewEventService(agentSvc, memSvc, pluginSvc, ctrlSvc, config.MiddlewareConfig{}, client.SelfID(), "PlumeBot")
+
+	client.BindHandlers(handler.NewMessageHandler(evSvc), handler.NewNoticeHandler(evSvc))
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- client.Run(runCtx)
+	}()
+
+	select {
+	case <-wsReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for WS READY")
+	}
+
+	wsConnMu.Lock()
+	ws := serverWS
+	wsConnMu.Unlock()
+
+	// 1. 全量群聊 @bot（is_you: true，群维度 member_openid 与 appID/GW_BOT_888 不同）：应触发 AI 回复且不生成 [@800...]。
+	if err := ws.WriteJSON(map[string]any{
+		"op": opDispatch,
+		"s":  2,
+		"t":  EventGroupMessageCreate,
+		"d": map[string]any{
+			"id":           "FULL_MSG_AT_BOT",
+			"content":      "<@BOT_GRP_OPENID_99> 你好呀",
+			"timestamp":    "2026-12-11T10:00:00+08:00",
+			"group_openid": "GRP_FULL_E2E",
+			"author": map[string]any{
+				"member_openid":   "USR_FULL_E2E",
+				"member_nickname": "小红",
+			},
+			"mentions": []map[string]any{
+				{
+					"member_openid": "BOT_GRP_OPENID_99",
+					"username":      "PlumeBot",
+					"bot":           true,
+					"is_you":        true,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case out := <-replySentCh:
+		if out.MsgID != "FULL_MSG_AT_BOT" || out.Content != "我在呢" {
+			t.Fatalf("unexpected outbound reply: %+v", out)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GROUP_MESSAGE_CREATE @bot reply")
+	}
+
+	promptMu.Lock()
+	gotPrompt := promptSeen
+	promptMu.Unlock()
+	if !strings.Contains(gotPrompt, "(小红)]: 你好呀") ||
+		strings.Contains(gotPrompt, "[@800") ||
+		strings.Contains(gotPrompt, "BOT_GRP_OPENID_99") {
+		t.Fatalf("prompt should strip @bot without [@800...] or raw openid, got:\n%s", gotPrompt)
+	}
+
+	if recs, err := client.idmap.LookupByOpenID("BOT_GRP_OPENID_99"); err != nil || len(recs) != 0 {
+		t.Fatalf("BOT_GRP_OPENID_99 should not be stored in idmap, recs=%+v err=%v", recs, err)
+	}
+
+	// 2. 下发普通群消息与 @其他机器人（is_you: false）：mention 模式下不应触发 AI 回复。
+	for _, ev := range []map[string]any{
+		{
+			"op": opDispatch,
+			"s":  3,
+			"t":  EventGroupMessageCreate,
+			"d": map[string]any{
+				"id":           "FULL_MSG_PLAIN",
+				"content":      "普通群聊消息",
+				"group_openid": "GRP_FULL_E2E",
+				"author":       map[string]any{"member_openid": "USR_FULL_E2E"},
+			},
+		},
+		{
+			"op": opDispatch,
+			"s":  4,
+			"t":  EventGroupMessageCreate,
+			"d": map[string]any{
+				"id":           "FULL_MSG_OTHER_BOT",
+				"content":      "<@OTHER_BOT_99> 你好",
+				"group_openid": "GRP_FULL_E2E",
+				"author":       map[string]any{"member_openid": "USR_FULL_E2E"},
+				"mentions": []map[string]any{
+					{"member_openid": "OTHER_BOT_99", "username": "OtherBot", "bot": true, "is_you": false},
+				},
+			},
+		},
+	} {
+		if err := ws.WriteJSON(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run after Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit after Close")
+	}
+
+	if agentCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 agent call, got %d", agentCalls.Load())
+	}
+}

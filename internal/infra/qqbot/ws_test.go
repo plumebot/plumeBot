@@ -200,12 +200,12 @@ func TestGatewayIdentifyReadyAsyncHeartbeatAndGracefulDrain(t *testing.T) {
 		t.Fatal("timed out waiting for async GROUP_AT_MESSAGE_CREATE dispatch")
 	}
 
-	// 验证 READY 已在读循环中同步记录 session_id 与 bot_user_id，紧随其后的消息事件立即可见。
-	if captured.SessionID != "sess-ready-001" || captured.BotUserID != "bot-gateway-uid-777" {
+	// 验证 READY 已在读循环中同步记录 session_id、bot_user_id 与 bot_username，紧随其后的消息事件立即可见。
+	if captured.SessionID != "sess-ready-001" || captured.BotUserID != "bot-gateway-uid-777" || captured.BotUsername != "PlumeBot" {
 		t.Fatalf("READY state was not synchronously visible to next dispatch: %+v", captured)
 	}
-	if gw.SessionID() != "sess-ready-001" || gw.BotUserID() != "bot-gateway-uid-777" {
-		t.Fatalf("Gateway getters mismatch: session=%q botUID=%q", gw.SessionID(), gw.BotUserID())
+	if gw.SessionID() != "sess-ready-001" || gw.BotUserID() != "bot-gateway-uid-777" || gw.BotUsername() != "PlumeBot" {
+		t.Fatalf("Gateway getters mismatch: session=%q botUID=%q botUsername=%q", gw.SessionID(), gw.BotUserID(), gw.BotUsername())
 	}
 	if gotIdentifyIntents.Load() != IntentGroupAndC2C || !identifyTokenOK.Load() {
 		t.Fatalf("Identify payload mismatch: intents=%d tokenOK=%v", gotIdentifyIntents.Load(), identifyTokenOK.Load())
