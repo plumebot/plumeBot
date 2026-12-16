@@ -11,6 +11,7 @@ PlumeBot 是基于 OneBot v11 协议的 QQ「赛博群友」，对接 NapCat，�
 | 文档 | 内容 |
 |------|------|
 | [快速开始](zh/quickstart.md) | 环境要求、启动 NapCat、配置模型、编译运行、验证与故障排查 |
+| [Docker 部署与域名指南](zh/docker-deploy.md) | 单实例容器编排、多客户隔离托管、泛域名 / 独立域名 HTTPS 接入 |
 | [配置参考](zh/configuration.md) | `config.yaml` 全字段说明（bot / onebot / control / middleware / llm / tools / agent / admin）与环境变量覆盖 |
 | [功能指南](zh/features.md) | 消息管线、三级记忆、触发控制、人格、多模态、群管理、日志与运维 |
 | [插件开发指南](zh/plugin-dev.md) | 用 plumebot-sdk 编写独立第三方插件：最小示例、协议、部署、调试 |

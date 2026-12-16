@@ -9,12 +9,21 @@
 
 ## 环境变量覆盖
 
-仅**敏感 / 机器相关**字段支持环境变量覆盖（不做通用 env 读取）：
+仅**敏感 / 机器相关 / 容器化部署**字段支持环境变量覆盖（不做通用 env 读取）：
 
-| 变量 | 覆盖字段 | 说明 |
-|------|---------|------|
+| 变量 | 覆盖字段 / 行为 | 说明 |
+|------|----------------|------|
 | `PLUMEBOT_APIKEY_<模型名大写>` | 对应模型条目的 `api_key` | 如 `name: chat` → `PLUMEBOT_APIKEY_CHAT`；非空时优先于文件值；`name` 为空的条目不参与 |
 | `PLUMEBOT_SELFID` | `bot.self_id` | 与 docker-compose 的 `ACCOUNT` 共用同一来源 |
+| `PLUMEBOT_ONEBOT_WS_URL` | `onebot.ws_url` | 容器编排中常用 `ws://napcat:3001` 指向同网络 NapCat |
+| `PLUMEBOT_QQBOT_APPID` / `PLUMEBOT_QQBOT_SECRET` | `qqbot.app_id` / `qqbot.client_secret` | QQ 官方机器人凭证覆盖 |
+| `PLUMEBOT_ADMIN_HOST` | `admin.host` | 默认 `127.0.0.1`；Docker 容器中默认设为 `0.0.0.0` 以供反代访问 |
+| `PLUMEBOT_UPDATE_ENABLED` | `update.enabled` | `true`/`false`，容器环境中默认 `false`（改由重建镜像升级） |
+| `PLUMEBOT_CONFIG_PATH` | 配置文件路径 | 默认 `config.yaml`；容器镜像中默认 `/app/config/config.yaml` |
+| `PLUMEBOT_DATA_DIR` | SQLite 与缓存目录 | 默认 `data`；容器镜像中默认 `/app/data` |
+| `PLUMEBOT_PLUGINS_DIR` | 插件发现目录 | 默认 `./plugins`；容器镜像中默认 `/app/plugins` |
+| `PLUMEBOT_LOG_DIR` | 日志落盘目录 | 默认 `~/.plumebot/logs`；容器镜像中默认 `/app/logs` |
+| `PLUMEBOT_LOG_STDOUT` | 是否同步输出 JSON 日志到标准输出 | `true`/`false`，设为 `true` 后可用 `docker logs` 实时查看 |
 
 在 shell 中：
 

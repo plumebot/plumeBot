@@ -21,7 +21,7 @@ import (
 
 // handleCLI 处理瞬时命令行标志，未传参数时返回 handled=false。
 func handleCLI(args []string, stdout, stderr io.Writer) (handled bool, exitCode int) {
-	return handleCLIWithPaths(args, stdout, stderr, "config.yaml", "data")
+	return handleCLIWithPaths(args, stdout, stderr, resolveConfigPath(), resolveDataDir())
 }
 
 func handleCLIWithPaths(args []string, stdout, stderr io.Writer, defaultConfigPath, dataDir string) (handled bool, exitCode int) {

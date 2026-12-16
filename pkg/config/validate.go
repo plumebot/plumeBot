@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -59,6 +60,9 @@ func Validate(cfg *Config) error {
 		return err
 	}
 
+	if err := validateAdminHost(cfg.Admin.Host); err != nil {
+		return err
+	}
 	if cfg.Admin.Port > MaxAdminPort {
 		return fmt.Errorf("admin.port(%d) 不能大于上限 %d", cfg.Admin.Port, MaxAdminPort)
 	}
@@ -117,6 +121,20 @@ func checkConfigWithRequiredKeys(path string, requiredKeys [][]string) error {
 
 	applyEnvOverrides(&cfg, false)
 	return Validate(&cfg)
+}
+
+func validateAdminHost(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if net.ParseIP(trimmed) != nil {
+		return nil
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n/:") {
+		return fmt.Errorf("admin.host 非法 %q（需为纯 IP 地址，如 127.0.0.1 或 0.0.0.0，不要包含端口或协议）", raw)
+	}
+	return fmt.Errorf("admin.host 非法 %q（需为合法 IP 地址，如 127.0.0.1 或 0.0.0.0）", raw)
 }
 
 func validateHHMM(field, val string) error {

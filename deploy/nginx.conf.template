@@ -1,0 +1,44 @@
+# PlumeBot 单用户 Nginx 反向代理配置模板（含已有 SSL + HTTP 跳转 HTTPS）
+# 占位符：
+#   {{TENANT_NAME}}  用户名称
+#   {{DOMAIN}}       绑定域名（如 u001.bot.example.com）
+#   {{ADMIN_PORT}}   宿主机回环监听端口（如 19321）
+#   {{SSL_CERT}}     SSL 证书公钥路径（fullchain.pem）
+#   {{SSL_KEY}}      SSL 证书私钥路径（privkey.pem）
+
+server {
+    listen 80;
+    server_name {{DOMAIN}};
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name {{DOMAIN}};
+
+    ssl_certificate     {{SSL_CERT}};
+    ssl_certificate_key {{SSL_KEY}};
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    # 如需单独记录每个用户的访问日志，可取消下面两行注释：
+    # access_log /var/log/nginx/plumebot-{{TENANT_NAME}}.access.log;
+    # error_log  /var/log/nginx/plumebot-{{TENANT_NAME}}.error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:{{ADMIN_PORT}};
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+
+        proxy_read_timeout 120s;
+        client_max_body_size 20m;
+    }
+}

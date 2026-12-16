@@ -38,7 +38,12 @@ var (
 	ginLogger *lumberjack.Logger
 )
 
-const defaultDirRel = ".plumebot/logs"
+const (
+	EnvLogDir    = "PLUMEBOT_LOG_DIR"
+	EnvLogStdout = "PLUMEBOT_LOG_STDOUT"
+
+	defaultDirRel = ".plumebot/logs"
+)
 
 // Init 初始化全局 logger，并按日志级别分别写入独立文件。
 func Init(cfg Config) {
@@ -65,6 +70,9 @@ func Init(cfg Config) {
 		addLevelCore("error", zapcore.ErrorLevel, atom),
 		// fatal 级别不受 log.level 门控限制，确保致命错误始终落盘。
 		addLevelCore("fatal", zapcore.FatalLevel, zap.NewAtomicLevelAt(zapcore.FatalLevel)),
+	}
+	if enabled, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(EnvLogStdout))); err == nil && enabled {
+		cores = append(cores, zapcore.NewCore(encoder, zapcore.Lock(os.Stdout), atom))
 	}
 
 	tee := zapcore.NewTee(cores...)
@@ -95,11 +103,15 @@ func SetLevel(level string) {
 
 func withDefaults(cfg Config) Config {
 	if cfg.Dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			home = "."
+		if envDir := strings.TrimSpace(os.Getenv(EnvLogDir)); envDir != "" {
+			cfg.Dir = envDir
+		} else {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				home = "."
+			}
+			cfg.Dir = filepath.Join(home, defaultDirRel)
 		}
-		cfg.Dir = filepath.Join(home, defaultDirRel)
 	}
 	if cfg.MaxSize <= 0 {
 		cfg.MaxSize = 10

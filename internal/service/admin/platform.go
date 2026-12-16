@@ -439,6 +439,10 @@ func (s *Service) buildPlatformConfigView(cfg entity.PlatformConfig, runtimeConf
 			ob.SelfID = envSelfID
 			envOverridden["self_id"] = true
 		}
+		if envWsURL, _ := config.LookupPlatformConfigEnv(config.EnvOneBotWsURLPrefix, name, config.EnvOneBotWsURL, entity.PlatformOneBot, s.lookupEnv); envWsURL != "" {
+			ob.WsURL = envWsURL
+			envOverridden["ws_url"] = true
+		}
 		if envToken, _ := config.LookupPlatformConfigEnv(config.EnvOneBotTokenPrefix, name, "", "", s.lookupEnv); envToken != "" {
 			ob.AccessToken = envToken
 			envOverridden["access_token"] = true

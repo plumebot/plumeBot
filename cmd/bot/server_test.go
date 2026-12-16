@@ -371,3 +371,57 @@ func TestStartAdminWebWiresGroupConfigInvalidator(t *testing.T) {
 		t.Fatalf("管理端修改配置后应即时失效缓存并切为 auto, dec=%+v err=%v", dec, err)
 	}
 }
+
+func TestResolvePathEnvAndListenAdminPortOnHost(t *testing.T) {
+	if got := resolveConfigPath(); got != "config.yaml" {
+		t.Fatalf("默认 resolveConfigPath() = %q, want config.yaml", got)
+	}
+	if got := resolveDataDir(); got != "data" {
+		t.Fatalf("默认 resolveDataDir() = %q, want data", got)
+	}
+	if got := resolvePluginsDir(); got != "./plugins" {
+		t.Fatalf("默认 resolvePluginsDir() = %q, want ./plugins", got)
+	}
+
+	t.Setenv(envConfigPath, "/app/config/config.yaml")
+	t.Setenv(envDataDir, "/app/data")
+	t.Setenv(envPluginsDir, "/app/plugins")
+	if got := resolveConfigPath(); got != "/app/config/config.yaml" {
+		t.Fatalf("覆盖后 resolveConfigPath() = %q", got)
+	}
+	if got := resolveDataDir(); got != "/app/data" {
+		t.Fatalf("覆盖后 resolveDataDir() = %q", got)
+	}
+	if got := resolvePluginsDir(); got != "/app/plugins" {
+		t.Fatalf("覆盖后 resolvePluginsDir() = %q", got)
+	}
+
+	if got := adminEffectiveHost(""); got != config.DefaultAdminHost {
+		t.Fatalf("adminEffectiveHost(\"\") = %q, want %q", got, config.DefaultAdminHost)
+	}
+	if got := adminEffectiveHost("0.0.0.0"); got != "0.0.0.0" {
+		t.Fatalf("adminEffectiveHost(\"0.0.0.0\") = %q, want 0.0.0.0", got)
+	}
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, _ := net.SplitHostPort(probe.Addr().String())
+	freePort, err := strconv.Atoi(portStr)
+	_ = probe.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if freePort <= config.MaxAdminPort {
+		l, addr := listenAdminPortOnHost("0.0.0.0", freePort, freePort+5, 1, 10*time.Millisecond)
+		if l == nil {
+			t.Fatalf("listenAdminPortOnHost(0.0.0.0, %d) 返回 nil", freePort)
+		}
+		_ = l.Close()
+		host, _, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil || host != "0.0.0.0" {
+			t.Fatalf("listenAdminPortOnHost addr = %q, err=%v", addr, splitErr)
+		}
+	}
+}

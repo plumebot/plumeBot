@@ -124,3 +124,22 @@ func TestInitCustomDirIsolatesGinAndCloseReleasesHandles(t *testing.T) {
 		t.Fatalf("Close 后 Dir()=%q，期望回退默认 %q", got, wantDefault)
 	}
 }
+
+func TestEnvLogDirOverridesDefault(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "container-logs")
+	t.Setenv(EnvLogDir, customDir)
+	t.Setenv(EnvLogStdout, "true")
+
+	Init(Config{Level: "info"})
+	defer func() {
+		_ = Close()
+	}()
+
+	if got := Dir(); got != customDir {
+		t.Fatalf("PLUMEBOT_LOG_DIR 生效后 Dir()=%q，期望 %q", got, customDir)
+	}
+	Info("容器日志输出测试")
+	if _, err := os.Stat(filepath.Join(customDir, "info.log")); err != nil {
+		t.Fatalf("期望 info.log 落盘于 %s: %v", customDir, err)
+	}
+}

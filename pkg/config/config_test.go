@@ -629,3 +629,47 @@ func TestLookupPlatformConfigEnv(t *testing.T) {
 		t.Fatalf("napcat-alt 应命中自身按名变量, 实际 val=%q env=%q", val, envName)
 	}
 }
+
+func TestLoadContainerEnvOverridesAndAdminHostValidation(t *testing.T) {
+	path := writeTempConfig(t,
+		"onebot:\n  ws_url: ws://127.0.0.1:3001\n"+
+			"admin:\n  enabled: true\n  host: 127.0.0.1\n  port: 9321\n"+
+			"update:\n  enabled: true\n")
+
+	t.Setenv(EnvAdminHost, "0.0.0.0")
+	t.Setenv(EnvOneBotWsURL, "ws://napcat:3001")
+	t.Setenv(EnvUpdateEnabled, "false")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load 失败: %v", err)
+	}
+	if cfg.Admin.Host != "0.0.0.0" {
+		t.Fatalf("Admin.Host = %q, want 0.0.0.0", cfg.Admin.Host)
+	}
+	if cfg.Onebot.WsURL != "ws://napcat:3001" {
+		t.Fatalf("Onebot.WsURL = %q, want ws://napcat:3001", cfg.Onebot.WsURL)
+	}
+	if cfg.Update.IsEnabled() {
+		t.Fatalf("Update.IsEnabled() = true, want false")
+	}
+
+	raw := cfg.RawWithoutEnv()
+	if raw.Admin.Host != "127.0.0.1" || raw.Onebot.WsURL != "ws://127.0.0.1:3001" || !raw.Update.IsEnabled() {
+		t.Fatalf("RawWithoutEnv 不应受容器环境变量污染: admin=%+v onebot=%+v update=%+v", raw.Admin, raw.Onebot, raw.Update)
+	}
+
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("合法 admin.host=0.0.0.0 不应校验失败: %v", err)
+	}
+	cfg.Admin.Host = "::"
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("合法 admin.host=:: 不应校验失败: %v", err)
+	}
+	for _, badHost := range []string{"0.0.0.0:9321", "http://0.0.0.0", "invalid host"} {
+		cfg.Admin.Host = badHost
+		if err := Validate(cfg); err == nil {
+			t.Errorf("非法 admin.host=%q 应校验失败", badHost)
+		}
+	}
+}

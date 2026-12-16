@@ -76,6 +76,7 @@ agent:
 
 admin:
   enabled: true               # 管理控制台开关
+  host: "127.0.0.1"           # 监听地址，容器部署可通过 PLUMEBOT_ADMIN_HOST=0.0.0.0 覆盖
   port: 9321                  # 监听起始端口
   jwt_secret: ""              # JWT 签名密钥，留空自动生成
   token_ttl_seconds: 86400    # 登录有效期（秒）

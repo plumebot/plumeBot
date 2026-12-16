@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -17,14 +18,18 @@ import (
 var defaultConfigYAML []byte
 
 const (
-	EnvSelfID                 = "PLUMEBOT_SELFID"
-	EnvQQBotAppID             = "PLUMEBOT_QQBOT_APPID"
-	EnvQQBotSecret            = "PLUMEBOT_QQBOT_SECRET"
-	EnvModelAPIKeyPrefix      = "PLUMEBOT_APIKEY_"
-	EnvSelfIDPrefix           = "PLUMEBOT_SELFID_"
-	EnvOneBotTokenPrefix      = "PLUMEBOT_ONEBOT_TOKEN_"
-	EnvQQBotAppIDPrefix       = "PLUMEBOT_QQBOT_APPID_"
-	EnvQQBotSecretPrefix      = "PLUMEBOT_QQBOT_SECRET_"
+	EnvSelfID            = "PLUMEBOT_SELFID"
+	EnvQQBotAppID        = "PLUMEBOT_QQBOT_APPID"
+	EnvQQBotSecret       = "PLUMEBOT_QQBOT_SECRET"
+	EnvAdminHost         = "PLUMEBOT_ADMIN_HOST"
+	EnvOneBotWsURL       = "PLUMEBOT_ONEBOT_WS_URL"
+	EnvUpdateEnabled     = "PLUMEBOT_UPDATE_ENABLED"
+	EnvModelAPIKeyPrefix = "PLUMEBOT_APIKEY_"
+	EnvSelfIDPrefix      = "PLUMEBOT_SELFID_"
+	EnvOneBotWsURLPrefix = "PLUMEBOT_ONEBOT_WS_URL_"
+	EnvOneBotTokenPrefix = "PLUMEBOT_ONEBOT_TOKEN_"
+	EnvQQBotAppIDPrefix  = "PLUMEBOT_QQBOT_APPID_"
+	EnvQQBotSecretPrefix = "PLUMEBOT_QQBOT_SECRET_"
 )
 
 // SanitizedEnvSuffix 将配置名称归一化为仅含 [A-Z0-9_] 的大写环境变量后缀。
@@ -151,6 +156,7 @@ const (
 	DefaultDescribeRecentRounds = 5
 	DefaultDescribePerTurnCap   = 10
 
+	DefaultAdminHost            = "127.0.0.1"
 	DefaultAdminPort            = 9321
 	MaxAdminPort                = 10024
 	DefaultAdminTokenTTLSeconds = 86400 // 秒
@@ -320,9 +326,10 @@ type AgentConfig struct {
 	SystemPrompt string `mapstructure:"system_prompt"`
 }
 
-// AdminConfig 定义管理控制台服务端口、鉴权与静态目录配置。
+// AdminConfig 定义管理控制台服务地址、端口、鉴权与静态目录配置。
 type AdminConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
+	Host            string `mapstructure:"host"`
 	Port            int    `mapstructure:"port"`
 	JWTSecret       string `mapstructure:"jwt_secret"`
 	TokenTTLSeconds int    `mapstructure:"token_ttl_seconds"` // 秒
@@ -442,6 +449,28 @@ func applyEnvOverrides(cfg *Config, logChanges bool) {
 		cfg.QQBot.ClientSecret = secret
 		if logChanges {
 			logger.Info("qqbot.client_secret 已被环境变量覆盖", logger.S("env", EnvQQBotSecret))
+		}
+	}
+	if adminHost := strings.TrimSpace(os.Getenv(EnvAdminHost)); adminHost != "" {
+		cfg.Admin.Host = adminHost
+		if logChanges {
+			logger.Info("admin.host 已被环境变量覆盖", logger.S("env", EnvAdminHost), logger.S("host", adminHost))
+		}
+	}
+	if wsURL := strings.TrimSpace(os.Getenv(EnvOneBotWsURL)); wsURL != "" {
+		cfg.Onebot.WsURL = wsURL
+		if logChanges {
+			logger.Info("onebot.ws_url 已被环境变量覆盖", logger.S("env", EnvOneBotWsURL), logger.S("ws_url", wsURL))
+		}
+	}
+	if rawUpdate := strings.TrimSpace(os.Getenv(EnvUpdateEnabled)); rawUpdate != "" {
+		if parsed, err := strconv.ParseBool(rawUpdate); err == nil {
+			cfg.Update.Enabled = &parsed
+			if logChanges {
+				logger.Info("update.enabled 已被环境变量覆盖", logger.S("env", EnvUpdateEnabled), logger.B("enabled", parsed))
+			}
+		} else if logChanges {
+			logger.Warn("环境变量 update.enabled 解析失败，已忽略", logger.S("env", EnvUpdateEnabled), logger.S("value", rawUpdate))
 		}
 	}
 }

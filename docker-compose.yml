@@ -1,41 +1,76 @@
-# docker-compose.yml — 启动 NapCat（OneBot v11 实现），供 PlumeBot 正向 WebSocket 连接。
-# 本文件入库（无密钥）：ACCOUNT 优先从 .env 的 PLUMEBOT_SELFID 读取（未设置退回 ACCOUNT）、
-# WEBUI_TOKEN 从 .env 读取（docker compose 自动加载 .env 做 ${VAR} 插值），密钥不入库；.env 模板见 .env.example。
-#
+# docker-compose.yml — 单实例完整编排（PlumeBot + NapCat）。
 # 使用步骤：
-#   1. 在 .env 里填 PLUMEBOT_SELFID（QQ 号，ACCOUNT 可留空兜底）与 WEBUI_TOKEN（WebUI 密码）。
-#   2. 启动：docker compose up -d
-#   3. 首次登录：docker compose logs -f napcat  看容器日志里的二维码，用手机 QQ 扫码。
-#   4. 登录成功后，PlumeBot 连接地址为 ws://127.0.0.1:3001
-#      （与 config.yaml 的 onebot.ws_url 默认值一致，无需改动）。
+#   1. cp .env.example .env  并填入 PLUMEBOT_SELFID / WEBUI_TOKEN / PLUMEBOT_APIKEY_CHAT 等参数
+#   2. 构建并启动：docker compose up -d --build
+#   3. 首次使用 OneBot（QQ）时查看 NapCat 扫码日志：docker compose logs -f napcat
+#   4. 浏览器访问管理后台：http://127.0.0.1:${PLUMEBOT_ADMIN_PORT:-9321}/（生产服务器建议配合反向代理绑定域名）
 #
-# 数据卷：使用 Docker 命名卷（napcat-config / napcat-qq），数据由 Docker 管理、
-# 不落入项目目录；登录态持久化在 napcat-qq，重启免重复扫码。查看/备份：
-#   docker volume ls（前缀为项目名）  docker volume inspect plumebot_napcat-qq
-# 镜像：本地已下载的 mlikiowa/napcat-docker:latest，按 digest 固定引用（不自动拉新）。
+# 说明：
+#   - 默认所有端口仅绑定宿主机 127.0.0.1（防公网裸奔）；如需直连局域网，可在 .env 设置 *_BIND=0.0.0.0。
+#   - 如仅使用 QQ 官方机器人（platform=qqbot），可只启动 plumebot：docker compose up -d --no-deps plumebot。
+#   - 同机多客户部署：为每位客户建独立目录放本文件与 .env，分别设置不同的 COMPOSE_PROJECT_NAME 与
+#     PLUMEBOT_ADMIN_PORT（如 19321、19322），并同步修改 NAPCAT_WS_PORT / NAPCAT_WEBUI_PORT（或移除 napcat 宿主机 ports），
+#     再由宿主机 Nginx 按客户域名反向代理到对应的 127.0.0.1:<PLUMEBOT_ADMIN_PORT>，详见 docs/zh/docker-deploy.md。
 
 services:
   napcat:
     image: mlikiowa/napcat-docker@sha256:85825671fd536e7a46ccf5472fd7efae7053150ec1042ae4c4f1e0fb62f815fd
-    container_name: napcat
     restart: unless-stopped
     environment:
-      # 必填：QQ 账号。优先取 .env 的 PLUMEBOT_SELFID（与 bot.self_id 共用同一来源，见 config/CLAUDE.md），
-      # 未设置时退回 ACCOUNT（登录态持久化在命名卷 napcat-qq，重启不再需要扫码）
+      # 必填（OneBot 模式）：QQ 账号。优先取 .env 的 PLUMEBOT_SELFID，未设置时退回 ACCOUNT
       ACCOUNT: "${PLUMEBOT_SELFID:-${ACCOUNT:-}}"
-      # OneBot v11 正向 WebSocket server（PlumeBot 连接 ws://127.0.0.1:3001）
       MODE: ws
       WS_ENABLE: "true"
-      # WebUI 管理台密码（http://127.0.0.1:6099，来自 .env 的 WEBUI_TOKEN）
       WEBUI_TOKEN: "${WEBUI_TOKEN:-}"
-      TZ: Asia/Shanghai
+      TZ: "${TZ:-Asia/Shanghai}"
     ports:
-      - "3001:3001" # OneBot v11 WS server（PlumeBot 正连）
-      - "6099:6099" # NapCat WebUI
+      - "${NAPCAT_WS_BIND:-127.0.0.1}:${NAPCAT_WS_PORT:-3001}:3001"
+      - "${NAPCAT_WEBUI_BIND:-127.0.0.1}:${NAPCAT_WEBUI_PORT:-6099}:6099"
     volumes:
-      - napcat-config:/app/napcat/config # NapCat 配置（config/onebot11_<qq>.json 等）
-      - napcat-qq:/root/.config/QQ       # QQ 登录会话
+      - napcat-config:/app/napcat/config
+      - napcat-qq:/root/.config/QQ
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  plumebot:
+    image: ${PLUMEBOT_IMAGE:-plumebot:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - napcat
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      PLUMEBOT_ADMIN_HOST: "0.0.0.0"
+      PLUMEBOT_ONEBOT_WS_URL: "${PLUMEBOT_ONEBOT_WS_URL:-ws://napcat:3001}"
+      PLUMEBOT_SELFID: "${PLUMEBOT_SELFID:-}"
+      PLUMEBOT_QQBOT_APPID: "${PLUMEBOT_QQBOT_APPID:-}"
+      PLUMEBOT_QQBOT_SECRET: "${PLUMEBOT_QQBOT_SECRET:-}"
+      PLUMEBOT_APIKEY_CHAT: "${PLUMEBOT_APIKEY_CHAT:-}"
+      PLUMEBOT_APIKEY_VISION: "${PLUMEBOT_APIKEY_VISION:-}"
+      PLUMEBOT_UPDATE_ENABLED: "${PLUMEBOT_UPDATE_ENABLED:-false}"
+      PLUMEBOT_LOG_STDOUT: "${PLUMEBOT_LOG_STDOUT:-true}"
+    ports:
+      - "${PLUMEBOT_ADMIN_BIND:-127.0.0.1}:${PLUMEBOT_ADMIN_PORT:-9321}:9321"
+    volumes:
+      - plumebot-config:/app/config
+      - plumebot-data:/app/data
+      - plumebot-logs:/app/logs
+      - plumebot-plugins:/app/plugins
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   napcat-config:
   napcat-qq:
+  plumebot-config:
+  plumebot-data:
+  plumebot-logs:
+  plumebot-plugins:

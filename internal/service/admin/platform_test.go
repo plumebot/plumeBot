@@ -379,3 +379,37 @@ func TestUpdateInactiveAgentPlatformConfigDoesNotRequireRestart(t *testing.T) {
 		t.Fatal("修改当前运行中配置应触发 restart_required=true")
 	}
 }
+
+func TestPlatformConfigEnvWsURLOverlay(t *testing.T) {
+	store, err := sqlite.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	envMap := map[string]string{
+		config.EnvOneBotWsURL: "ws://napcat:3001",
+	}
+	svc := NewService(
+		store,
+		nil,
+		jwt.NewManager("test-secret", time.Hour),
+		WithPlatformDefaults(
+			entity.OneBotPlatformConfig{SelfID: "10001", WsURL: "ws://127.0.0.1:3001"},
+			entity.QQBotPlatformConfig{},
+			entity.PlatformOneBot,
+		),
+		WithEnvLookup(func(k string) string { return envMap[k] }),
+	)
+
+	view, err := svc.GetPlatformConfig(context.Background(), entity.PlatformOneBot)
+	if err != nil {
+		t.Fatalf("GetPlatformConfig 失败: %v", err)
+	}
+	if view.OneBot == nil || view.OneBot.WsURL != "ws://napcat:3001" {
+		t.Fatalf("ws_url 未被环境变量覆盖: %+v", view.OneBot)
+	}
+	if !view.EnvOverridden["ws_url"] {
+		t.Fatalf("EnvOverridden[\"ws_url\"] 应为 true: %+v", view.EnvOverridden)
+	}
+}

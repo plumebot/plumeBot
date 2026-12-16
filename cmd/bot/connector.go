@@ -205,6 +205,9 @@ func applyPlatformConfigToRuntime(cfg *config.Config, pc entity.PlatformConfig) 
 		if envSelfID, _ := config.LookupPlatformConfigEnv(config.EnvSelfIDPrefix, name, config.EnvSelfID, entity.PlatformOneBot, os.Getenv); envSelfID != "" {
 			ob.SelfID = envSelfID
 		}
+		if envWsURL, _ := config.LookupPlatformConfigEnv(config.EnvOneBotWsURLPrefix, name, config.EnvOneBotWsURL, entity.PlatformOneBot, os.Getenv); envWsURL != "" {
+			ob.WsURL = envWsURL
+		}
 		if envToken, _ := config.LookupPlatformConfigEnv(config.EnvOneBotTokenPrefix, name, "", "", os.Getenv); envToken != "" {
 			ob.AccessToken = envToken
 		}

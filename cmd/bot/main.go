@@ -63,10 +63,39 @@ func main() {
 	}
 }
 
+const (
+	envConfigPath = "PLUMEBOT_CONFIG_PATH"
+	envDataDir    = "PLUMEBOT_DATA_DIR"
+	envPluginsDir = "PLUMEBOT_PLUGINS_DIR"
+)
+
+func resolveConfigPath() string {
+	if v := strings.TrimSpace(os.Getenv(envConfigPath)); v != "" {
+		return v
+	}
+	return "config.yaml"
+}
+
+func resolveDataDir() string {
+	if v := strings.TrimSpace(os.Getenv(envDataDir)); v != "" {
+		return v
+	}
+	return "data"
+}
+
+func resolvePluginsDir() string {
+	if v := strings.TrimSpace(os.Getenv(envPluginsDir)); v != "" {
+		return v
+	}
+	return "./plugins"
+}
+
 // run 执行主程序生命周期，返回退出后是否需要拉起新版进程。
 func run() (bool, string) {
-	dataDir := "data"
-	cfg, err := config.LoadWithUpdateCheck("config.yaml", dataDir)
+	configPath := resolveConfigPath()
+	dataDir := resolveDataDir()
+	pluginsDir := resolvePluginsDir()
+	cfg, err := config.LoadWithUpdateCheck(configPath, dataDir)
 	if err != nil {
 		logger.Fatal("加载配置失败", logger.Err(err))
 	}
@@ -195,7 +224,7 @@ func run() (bool, string) {
 	pluginSvc := plugin.NewPluginService(func(exePath string) (plugin.PluginClient, error) {
 		return sdkplugin.NewClient(exePath)
 	})
-	if err := pluginSvc.Discover("./plugins"); err != nil {
+	if err := pluginSvc.Discover(pluginsDir); err != nil {
 		logger.Warn("插件发现失败", logger.Err(err))
 	}
 	defer pluginSvc.Close()
@@ -318,7 +347,7 @@ func run() (bool, string) {
 		ProxyURL:        cfg.Update.ProxyURL,
 		Mirrors:         cfg.Update.Mirrors,
 		AllowPrerelease: cfg.Update.AllowPrerelease,
-		ConfigPath:      "config.yaml",
+		ConfigPath:      configPath,
 		DataDir:         dataDir,
 		WebDir:          cfg.Admin.WebDir,
 	})
@@ -350,7 +379,7 @@ func run() (bool, string) {
 		dirSyncer, _ := connector.(domain.DirectorySyncer)
 		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, dirSyncer, toolsRegistry.Descriptors(ctx))
 	} else {
-		web = startPingWeb(cfg.Admin.Port)
+		web = startPingWebOnHost(adminEffectiveHost(cfg.Admin.Host), cfg.Admin.Port)
 	}
 
 	// 启动连接器主循环与插件定时调度器。
@@ -436,7 +465,7 @@ func startAdminWeb(
 		cfg, rawSeedCfg, runtimePlatform, runtimeConfigName, dataDir, exePath,
 		store, memSvc, groupCfgInv, updateSvc, reloader, dirSyncer, availableTools,
 	)
-	return newAdminWebServer(handler, adminEffectivePort(cfg.Admin.Port))
+	return newAdminWebServer(handler, adminEffectiveHost(cfg.Admin.Host), adminEffectivePort(cfg.Admin.Port))
 }
 
 // buildAdminWebHandler 装配管理后端服务依赖与 HTTP 路由处理器。
@@ -498,6 +527,13 @@ func buildAdminWebHandler(
 	return web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir)
 }
 
+func adminEffectiveHost(host string) string {
+	if trimmed := strings.TrimSpace(host); trimmed != "" {
+		return trimmed
+	}
+	return config.DefaultAdminHost
+}
+
 func adminEffectivePort(port int) int {
 	if port <= 0 {
 		return config.DefaultAdminPort
@@ -505,10 +541,16 @@ func adminEffectivePort(port int) int {
 	return port
 }
 
-// startPingWeb 启动仅暴露 /ping 的存活探针服务。
+// startPingWeb 启动仅暴露 /ping 的存活探针服务（默认回环监听）。
 func startPingWeb(port int) *http.Server {
+	return startPingWebOnHost(config.DefaultAdminHost, port)
+}
+
+// startPingWebOnHost 在指定 host 上启动仅暴露 /ping 的存活探针服务。
+func startPingWebOnHost(host string, port int) *http.Server {
+	effectiveHost := adminEffectiveHost(host)
 	effectivePort := adminEffectivePort(port)
-	l, addr := listenAdminPort(effectivePort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
+	l, addr := listenAdminPortOnHost(effectiveHost, effectivePort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
 	if l == nil {
 		logger.Warn("web 探针服务未启动：端口范围被占用",
 			logger.I("start_port", effectivePort), logger.I("max_port", config.MaxAdminPort))
@@ -606,10 +648,11 @@ func resolveAdminJWTSecret(dataDir, configured string) (string, error) {
 }
 
 // newAdminWebServer 扫描可用端口并启动管理后端 HTTP 服务。
-func newAdminWebServer(handler http.Handler, startPort int) *http.Server {
-	l, addr := listenAdminPort(startPort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
+func newAdminWebServer(handler http.Handler, host string, startPort int) *http.Server {
+	l, addr := listenAdminPortOnHost(adminEffectiveHost(host), startPort, config.MaxAdminPort, adminPortStartRetries, adminPortRetryInterval)
 	if l == nil {
 		logger.Warn("admin web 未启动：端口范围被占用",
+			logger.S("host", adminEffectiveHost(host)),
 			logger.I("start_port", startPort), logger.I("max_port", config.MaxAdminPort))
 		return nil
 	}
@@ -623,12 +666,18 @@ func newAdminWebServer(handler http.Handler, startPort int) *http.Server {
 	return srv
 }
 
-// listenAdminPort 先短重试起始端口等待旧进程释放，仍占用则向后顺延扫描。
+// listenAdminPort 先短重试起始端口等待旧进程释放，仍占用则向后顺延扫描（默认回环监听）。
 func listenAdminPort(startPort, maxPort, startRetries int, retryInterval time.Duration) (net.Listener, string) {
+	return listenAdminPortOnHost(config.DefaultAdminHost, startPort, maxPort, startRetries, retryInterval)
+}
+
+// listenAdminPortOnHost 在指定 host 上监听管理端口，起始端口短暂占用则等待，仍占用则向后顺延扫描。
+func listenAdminPortOnHost(host string, startPort, maxPort, startRetries int, retryInterval time.Duration) (net.Listener, string) {
 	if startPort > maxPort {
 		return nil, ""
 	}
-	startAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(startPort))
+	effectiveHost := adminEffectiveHost(host)
+	startAddr := net.JoinHostPort(effectiveHost, strconv.Itoa(startPort))
 	for attempt := 0; attempt <= startRetries; attempt++ {
 		l, err := net.Listen("tcp", startAddr)
 		if err == nil {
@@ -642,7 +691,7 @@ func listenAdminPort(startPort, maxPort, startRetries int, retryInterval time.Du
 	}
 
 	for port := startPort + 1; port <= maxPort; port++ {
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		addr := net.JoinHostPort(effectiveHost, strconv.Itoa(port))
 		l, err := net.Listen("tcp", addr)
 		if err == nil {
 			return l, addr
