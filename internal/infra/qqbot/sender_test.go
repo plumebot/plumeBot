@@ -73,7 +73,7 @@ func TestSenderPassiveGroupMsgIDSeqAndAtOmitted(t *testing.T) {
 	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
 	u2Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U2")
 
-	sender := newEventSender(api, nil, convertedMessage{
+	sender := newEventSender(api, idmap, nil, convertedMessage{
 		Message: entity.Message{
 			MessageType: "group",
 			GroupID:     grpShort,
@@ -231,7 +231,7 @@ func TestSenderPrivateAtDegradeAndMediaUploadAndURLRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sender := newEventSender(api, imgSrv.Client(), convertedMessage{
+	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
 		Message: entity.Message{
 			MessageType: "private",
 			UserID:      uShort,
@@ -383,7 +383,7 @@ func TestSenderBareDomainSanitizeAndMentionPreserved(t *testing.T) {
 	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_BARE_1")
 	u1Short, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_U1")
 
-	sender := newEventSender(api, nil, convertedMessage{
+	sender := newEventSender(api, idmap, nil, convertedMessage{
 		Message: entity.Message{
 			MessageType: "group",
 			GroupID:     grpShort,
@@ -466,7 +466,7 @@ func TestSenderUppercaseImageURLAndNoFallbackOn403And429(t *testing.T) {
 
 	api, idmap := newTestOpenAPIClient(t, mux)
 	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "C2C_IMG_1")
-	sender := newEventSender(api, imgSrv.Client(), convertedMessage{
+	sender := newEventSender(api, idmap, imgSrv.Client(), convertedMessage{
 		Message:      entity.Message{MessageType: "private", UserID: uShort},
 		RawMsgID:     "IN_IMG_1",
 		AuthorOpenID: "C2C_IMG_1",
@@ -516,5 +516,246 @@ func TestSenderUppercaseImageURLAndNoFallbackOn403And429(t *testing.T) {
 				t.Fatalf("%s should NOT trigger local image fetch fallback", tc.name)
 			}
 		})
+	}
+}
+
+func TestSenderMarkdownNativeAndKeyboard(t *testing.T) {
+	var mu sync.Mutex
+	var sent []sendMessageRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_MD_1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		sent = append(sent, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"md-out-1"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_MD_1")
+	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_PERM_USER")
+
+	sender := newEventSender(api, idmap, nil, convertedMessage{
+		Message: entity.Message{
+			MessageType: "group",
+			GroupID:     grpShort,
+			UserID:      uShort,
+		},
+		RawMsgID:     "IN_MD_1",
+		GroupOpenID:  "GRP_MD_1",
+		AuthorOpenID: "OPEN_PERM_USER",
+	})
+
+	err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{{
+			Kind: entity.SegmentKindMarkdown,
+			Markdown: &entity.MarkdownPayload{
+				Content: "**标题**\n内容",
+				Keyboard: &entity.KeyboardPayload{
+					Rows: []entity.KeyboardRow{{
+						Buttons: []entity.KeyboardButton{
+							{
+								ID:    "btn-cmd",
+								Label: "查询",
+								Style: entity.KeyboardStyleBlue,
+								Action: entity.KeyboardAction{
+									Type:  entity.KeyboardActionCommand,
+									Data:  "/status",
+									Enter: true,
+									Reply: true,
+								},
+							},
+							{
+								ID:           "btn-user",
+								Label:        "专属",
+								VisitedLabel: "已点",
+								Style:        entity.KeyboardStyleGray,
+								Action: entity.KeyboardAction{
+									Type: entity.KeyboardActionLink,
+									Data: "https://example.com",
+									Permission: &entity.KeyboardPermission{
+										Type:           entity.KeyboardPermissionSpecifyUsers,
+										SpecifyUserIDs: []string{uShort, "RAW_OPEN_FALLBACK"},
+									},
+									UnsupportTips: "请升级 QQ",
+								},
+							},
+						},
+					}},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Send native markdown failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(sent))
+	}
+	req := sent[0]
+	if req.MsgType != msgTypeMarkdown || req.MsgID != "IN_MD_1" || req.MsgSeq != 1 {
+		t.Fatalf("unexpected header fields: %+v", req)
+	}
+	if req.Markdown == nil || req.Markdown.Content != "**标题**\n内容" || req.Markdown.CustomTemplateID != "" {
+		t.Fatalf("unexpected markdown payload: %+v", req.Markdown)
+	}
+	if req.Keyboard == nil || req.Keyboard.Content == nil || len(req.Keyboard.Content.Rows) != 1 {
+		t.Fatalf("unexpected keyboard payload: %+v", req.Keyboard)
+	}
+	btns := req.Keyboard.Content.Rows[0].Buttons
+	if len(btns) != 2 {
+		t.Fatalf("expected 2 buttons, got %d", len(btns))
+	}
+	if btns[0].RenderData.VisitedLabel != "查询" || btns[0].Action.Permission.Type != int(entity.KeyboardPermissionAll) {
+		t.Fatalf("btn[0] defaults mismatch: %+v", btns[0])
+	}
+	if !btns[0].Action.Enter || !btns[0].Action.Reply || btns[0].Action.Data != "/status" {
+		t.Fatalf("btn[0] action mismatch: %+v", btns[0].Action)
+	}
+	if btns[1].RenderData.VisitedLabel != "已点" || btns[1].Action.UnsupportTips != "请升级 QQ" {
+		t.Fatalf("btn[1] render/action mismatch: %+v", btns[1])
+	}
+	gotUsers := btns[1].Action.Permission.SpecifyUserIDs
+	if len(gotUsers) != 2 || gotUsers[0] != "OPEN_PERM_USER" || gotUsers[1] != "RAW_OPEN_FALLBACK" {
+		t.Fatalf("expected mapped openid and raw fallback, got %v", gotUsers)
+	}
+}
+
+func TestSenderMarkdownTemplateAndTemplateKeyboard(t *testing.T) {
+	var mu sync.Mutex
+	var sent []sendMessageRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_MD_TPL/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		sent = append(sent, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"md-tpl-1"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_MD_TPL")
+
+	sender := &qqSessionSender{
+		api:     api,
+		idmap:   idmap,
+		session: entity.Session{GroupID: grpShort},
+	}
+
+	err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{{
+			Kind: entity.SegmentKindMarkdown,
+			Markdown: &entity.MarkdownPayload{
+				TemplateID: "tpl_123",
+				Params:     []entity.MarkdownParam{{Key: "title", Values: []string{"战绩"}}},
+				Keyboard:   &entity.KeyboardPayload{TemplateID: "kb_456"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("proactive template markdown Send failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(sent))
+	}
+	req := sent[0]
+	if req.MsgType != msgTypeMarkdown || req.MsgID != "" || req.MsgSeq != 0 {
+		t.Fatalf("unexpected proactive markdown header: %+v", req)
+	}
+	if req.Markdown == nil || req.Markdown.CustomTemplateID != "tpl_123" || len(req.Markdown.Params) != 1 || req.Markdown.Params[0].Key != "title" {
+		t.Fatalf("unexpected template markdown: %+v", req.Markdown)
+	}
+	if req.Keyboard == nil || req.Keyboard.ID != "kb_456" || req.Keyboard.Content != nil {
+		t.Fatalf("unexpected template keyboard: %+v", req.Keyboard)
+	}
+}
+
+func TestSenderMarkdownMixedSegmentsAndURLRetry(t *testing.T) {
+	var mu sync.Mutex
+	var sent []sendMessageRequest
+	mdAttempt := 0
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/groups/GRP_MD_MIX/files", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"file_info":"IMG_INFO_1","ttl":3600}`)
+	})
+	mux.HandleFunc("/v2/groups/GRP_MD_MIX/messages", func(w http.ResponseWriter, r *http.Request) {
+		var req sendMessageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		sent = append(sent, req)
+		isMD := req.MsgType == msgTypeMarkdown
+		if isMD {
+			mdAttempt++
+		}
+		attempt := mdAttempt
+		mu.Unlock()
+		if isMD && attempt == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"code":304023,"message":"url not allowed"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"mix-ok"}`)
+	})
+
+	api, idmap := newTestOpenAPIClient(t, mux)
+	grpShort, _ := idmap.ResolveOrCreate(IDKindGroup, "GRP_MD_MIX")
+	uShort, _ := idmap.ResolveOrCreate(IDKindUser, "OPEN_MIX_U1")
+
+	sender := newEventSender(api, idmap, nil, convertedMessage{
+		Message:      entity.Message{MessageType: "group", GroupID: grpShort, UserID: uShort},
+		RawMsgID:     "IN_MIX_1",
+		GroupOpenID:  "GRP_MD_MIX",
+		AuthorOpenID: "OPEN_MIX_U1",
+	})
+
+	err := sender.Send(context.Background(), entity.Reply{
+		Segments: []entity.Segment{
+			{Kind: entity.SegmentKindText, Text: "前导文本"},
+			{Kind: entity.SegmentKindMarkdown, Markdown: &entity.MarkdownPayload{Content: "查看 https://example.com/report"}},
+			{Kind: entity.SegmentKindImage, Image: &entity.ImageRef{Source: entity.ImageSourceBase64, Value: base64.StdEncoding.EncodeToString([]byte("img"))}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("mixed markdown send failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// 1. text(seq=1) 2. markdown failed(seq=2) 3. markdown sanitized retry(seq=3) 4. image(seq=4)
+	if len(sent) != 4 {
+		t.Fatalf("expected 4 requests, got %d: %+v", len(sent), sent)
+	}
+	if sent[0].MsgType != msgTypeText || sent[0].Content != "前导文本" || sent[0].MsgSeq != 1 {
+		t.Fatalf("unexpected text item: %+v", sent[0])
+	}
+	if sent[1].MsgType != msgTypeMarkdown || sent[1].MsgSeq != 2 {
+		t.Fatalf("unexpected first markdown item: %+v", sent[1])
+	}
+	if sent[2].MsgType != msgTypeMarkdown || sent[2].MsgSeq != 3 || !strings.Contains(sent[2].Markdown.Content, "https://example．com/report") {
+		t.Fatalf("unexpected retried markdown item: %+v", sent[2])
+	}
+	if sent[3].MsgType != msgTypeMedia || sent[3].MsgSeq != 4 || sent[3].Media == nil || sent[3].Media.FileInfo != "IMG_INFO_1" {
+		t.Fatalf("unexpected image item: %+v", sent[3])
 	}
 }

@@ -253,8 +253,18 @@ func replyPlainText(r *entity.Reply) string {
 	}
 	var sb strings.Builder
 	for _, seg := range r.Segments {
-		if seg.Kind == entity.SegmentKindText {
+		switch seg.Kind {
+		case entity.SegmentKindText:
 			sb.WriteString(seg.Text)
+		case entity.SegmentKindMarkdown:
+			if seg.Markdown == nil {
+				continue
+			}
+			if strings.TrimSpace(seg.Markdown.FallbackText) != "" {
+				sb.WriteString(seg.Markdown.FallbackText)
+			} else if strings.TrimSpace(seg.Markdown.Content) != "" {
+				sb.WriteString(seg.Markdown.Content)
+			}
 		}
 	}
 	return sb.String()

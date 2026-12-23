@@ -23,8 +23,9 @@ const (
 	maxAtSegments       = 30
 	maxUploadImageBytes = 10 << 20 // 10 MiB
 
-	msgTypeText  = 0
-	msgTypeMedia = 7
+	msgTypeText     = 0
+	msgTypeMarkdown = 2
+	msgTypeMedia    = 7
 )
 
 var (
@@ -42,8 +43,9 @@ type sendTarget struct {
 }
 
 type outboundItem struct {
-	text  string
-	image *entity.ImageRef
+	text     string
+	image    *entity.ImageRef
+	markdown *entity.MarkdownPayload
 }
 
 type uploadFileRequest struct {
@@ -63,23 +65,77 @@ type mediaPayload struct {
 	FileInfo string `json:"file_info"`
 }
 
+type markdownParamRequest struct {
+	Key    string   `json:"key"`
+	Values []string `json:"values"`
+}
+
+type markdownRequest struct {
+	Content          string                 `json:"content,omitempty"`
+	CustomTemplateID string                 `json:"custom_template_id,omitempty"`
+	Params           []markdownParamRequest `json:"params,omitempty"`
+}
+
+type keyboardRequest struct {
+	ID      string                  `json:"id,omitempty"`
+	Content *keyboardContentRequest `json:"content,omitempty"`
+}
+
+type keyboardContentRequest struct {
+	Rows []keyboardRowRequest `json:"rows"`
+}
+
+type keyboardRowRequest struct {
+	Buttons []keyboardButtonRequest `json:"buttons"`
+}
+
+type keyboardButtonRequest struct {
+	ID         string                    `json:"id,omitempty"`
+	RenderData keyboardRenderDataRequest `json:"render_data"`
+	Action     keyboardActionRequest     `json:"action"`
+}
+
+type keyboardRenderDataRequest struct {
+	Label        string `json:"label"`
+	VisitedLabel string `json:"visited_label"`
+	Style        int    `json:"style"`
+}
+
+type keyboardActionRequest struct {
+	Type          int                       `json:"type"`
+	Permission    keyboardPermissionRequest `json:"permission"`
+	Data          string                    `json:"data"`
+	Reply         bool                      `json:"reply,omitempty"`
+	Enter         bool                      `json:"enter,omitempty"`
+	UnsupportTips string                    `json:"unsupport_tips,omitempty"`
+}
+
+type keyboardPermissionRequest struct {
+	Type           int      `json:"type"`
+	SpecifyUserIDs []string `json:"specify_user_ids,omitempty"`
+	SpecifyRoleIDs []string `json:"specify_role_ids,omitempty"`
+}
+
 type sendMessageRequest struct {
-	Content string        `json:"content,omitempty"`
-	MsgType int           `json:"msg_type"`
-	Media   *mediaPayload `json:"media,omitempty"`
-	MsgID   string        `json:"msg_id,omitempty"`
-	MsgSeq  int           `json:"msg_seq,omitempty"`
+	Content  string           `json:"content,omitempty"`
+	MsgType  int              `json:"msg_type"`
+	Markdown *markdownRequest `json:"markdown,omitempty"`
+	Keyboard *keyboardRequest `json:"keyboard,omitempty"`
+	Media    *mediaPayload    `json:"media,omitempty"`
+	MsgID    string           `json:"msg_id,omitempty"`
+	MsgSeq   int              `json:"msg_seq,omitempty"`
 }
 
 type qqBotSender struct {
 	api        *OpenAPIClient
+	idmap      *IDMap
 	httpClient *http.Client
 	target     sendTarget
 	msgID      string
 	msgSeq     atomic.Int32
 }
 
-func newEventSender(api *OpenAPIClient, httpClient *http.Client, conv convertedMessage) *qqBotSender {
+func newEventSender(api *OpenAPIClient, idmap *IDMap, httpClient *http.Client, conv convertedMessage) *qqBotSender {
 	isGroup := conv.Message.MessageType == "group" && conv.GroupOpenID != ""
 	targetOpenID := conv.AuthorOpenID
 	if isGroup {
@@ -87,6 +143,7 @@ func newEventSender(api *OpenAPIClient, httpClient *http.Client, conv convertedM
 	}
 	return &qqBotSender{
 		api:        api,
+		idmap:      idmap,
 		httpClient: httpClient,
 		target: sendTarget{
 			isGroup:      isGroup,
@@ -106,7 +163,7 @@ func (s *qqBotSender) Send(ctx context.Context, r entity.Reply) error {
 	if strings.TrimSpace(s.target.targetOpenID) == "" {
 		return errors.New("qqbot sender: 缺少目标会话 openid")
 	}
-	return sendQQBotReply(ctx, s.api, s.httpClient, s.target, r, s.msgID, &s.msgSeq)
+	return sendQQBotReply(ctx, s.api, s.idmap, s.httpClient, s.target, r, s.msgID, &s.msgSeq)
 }
 
 type qqSessionSender struct {
@@ -124,7 +181,7 @@ func (s *qqSessionSender) Send(ctx context.Context, r entity.Reply) error {
 	if err != nil {
 		return err
 	}
-	return sendQQBotReply(ctx, s.api, s.httpClient, target, r, "", nil)
+	return sendQQBotReply(ctx, s.api, s.idmap, s.httpClient, target, r, "", nil)
 }
 
 func resolveSessionTarget(ctx context.Context, idmap *IDMap, session entity.Session) (sendTarget, error) {
@@ -168,6 +225,7 @@ func resolveSessionTarget(ctx context.Context, idmap *IDMap, session entity.Sess
 func sendQQBotReply(
 	ctx context.Context,
 	api *OpenAPIClient,
+	idmap *IDMap,
 	httpClient *http.Client,
 	target sendTarget,
 	r entity.Reply,
@@ -192,7 +250,18 @@ func sendQQBotReply(
 			Content: item.text,
 			MsgType: msgTypeText,
 		}
-		if item.image != nil {
+		switch {
+		case item.markdown != nil:
+			mdReq, kbReq, err := buildQQBotMarkdown(idmap, item.markdown)
+			if err != nil {
+				return err
+			}
+			req = sendMessageRequest{
+				MsgType:  msgTypeMarkdown,
+				Markdown: mdReq,
+				Keyboard: kbReq,
+			}
+		case item.image != nil:
 			fileInfo, err := uploadQQBotImage(ctx, api, httpClient, filePath, item.image)
 			if err != nil {
 				return err
@@ -211,6 +280,110 @@ func sendQQBotReply(
 		logger.S("user_id", target.userShortID),
 		logger.I("items", len(items)))
 	return nil
+}
+
+func buildQQBotMarkdown(idmap *IDMap, md *entity.MarkdownPayload) (*markdownRequest, *keyboardRequest, error) {
+	if md == nil {
+		return nil, nil, errors.New("qqbot sender: markdown 段缺少 MarkdownPayload")
+	}
+	mdReq := &markdownRequest{}
+	hasContent := strings.TrimSpace(md.Content) != ""
+	templateID := strings.TrimSpace(md.TemplateID)
+	hasTemplate := templateID != ""
+	switch {
+	case hasContent && hasTemplate:
+		return nil, nil, errors.New("qqbot sender: markdown 的 Content 与 TemplateID 不能同时填写")
+	case hasContent:
+		mdReq.Content = md.Content
+	case hasTemplate:
+		mdReq.CustomTemplateID = templateID
+		if len(md.Params) > 0 {
+			params := make([]markdownParamRequest, 0, len(md.Params))
+			for _, p := range md.Params {
+				params = append(params, markdownParamRequest{
+					Key:    strings.TrimSpace(p.Key),
+					Values: p.Values,
+				})
+			}
+			mdReq.Params = params
+		}
+	default:
+		return nil, nil, errors.New("qqbot sender: markdown 的 Content 与 TemplateID 不能同时为空")
+	}
+
+	var kbReq *keyboardRequest
+	if md.Keyboard != nil {
+		var err error
+		kbReq, err = buildQQBotKeyboard(idmap, md.Keyboard)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return mdReq, kbReq, nil
+}
+
+func buildQQBotKeyboard(idmap *IDMap, kb *entity.KeyboardPayload) (*keyboardRequest, error) {
+	if kb == nil {
+		return nil, nil
+	}
+	if tplID := strings.TrimSpace(kb.TemplateID); tplID != "" {
+		return &keyboardRequest{ID: tplID}, nil
+	}
+	if len(kb.Rows) == 0 {
+		return nil, errors.New("qqbot sender: keyboard 的 TemplateID 与 Rows 不能同时为空")
+	}
+	rows := make([]keyboardRowRequest, 0, len(kb.Rows))
+	for _, row := range kb.Rows {
+		buttons := make([]keyboardButtonRequest, 0, len(row.Buttons))
+		for _, btn := range row.Buttons {
+			visited := btn.VisitedLabel
+			if strings.TrimSpace(visited) == "" {
+				visited = btn.Label
+			}
+			perm := keyboardPermissionRequest{Type: int(entity.KeyboardPermissionAll)}
+			if btn.Action.Permission != nil {
+				perm.Type = int(btn.Action.Permission.Type)
+				switch btn.Action.Permission.Type {
+				case entity.KeyboardPermissionSpecifyUsers:
+					if len(btn.Action.Permission.SpecifyUserIDs) > 0 {
+						ids := make([]string, 0, len(btn.Action.Permission.SpecifyUserIDs))
+						for _, uid := range btn.Action.Permission.SpecifyUserIDs {
+							mapped := strings.TrimSpace(uid)
+							if idmap != nil && mapped != "" {
+								if kind, openID, ok := idmap.LookupOpenID(mapped); ok && kind == IDKindUser && openID != "" {
+									mapped = openID
+								}
+							}
+							ids = append(ids, mapped)
+						}
+						perm.SpecifyUserIDs = ids
+					}
+				case entity.KeyboardPermissionSpecifyRoles:
+					if len(btn.Action.Permission.SpecifyRoleIDs) > 0 {
+						perm.SpecifyRoleIDs = append([]string(nil), btn.Action.Permission.SpecifyRoleIDs...)
+					}
+				}
+			}
+			buttons = append(buttons, keyboardButtonRequest{
+				ID: btn.ID,
+				RenderData: keyboardRenderDataRequest{
+					Label:        btn.Label,
+					VisitedLabel: visited,
+					Style:        int(btn.Style),
+				},
+				Action: keyboardActionRequest{
+					Type:          int(btn.Action.Type),
+					Permission:    perm,
+					Data:          btn.Action.Data,
+					Reply:         btn.Action.Reply,
+					Enter:         btn.Action.Enter,
+					UnsupportTips: btn.Action.UnsupportTips,
+				},
+			})
+		}
+		rows = append(rows, keyboardRowRequest{Buttons: buttons})
+	}
+	return &keyboardRequest{Content: &keyboardContentRequest{Rows: rows}}, nil
 }
 
 func buildOutboundItems(ctx context.Context, target sendTarget, r entity.Reply, isPassive bool) ([]outboundItem, error) {
@@ -249,6 +422,15 @@ func buildOutboundItems(ctx context.Context, target sendTarget, r entity.Reply, 
 				image: seg.Image,
 			})
 			buf.Reset()
+		case entity.SegmentKindMarkdown:
+			if seg.Markdown == nil {
+				return nil, errors.New("qqbot sender: markdown 段缺少 MarkdownPayload")
+			}
+			if buf.Len() > 0 {
+				items = append(items, outboundItem{text: buf.String()})
+				buf.Reset()
+			}
+			items = append(items, outboundItem{markdown: seg.Markdown})
 		case entity.SegmentKindAt:
 			rawTarget := strings.TrimSpace(seg.Target)
 			if strings.EqualFold(rawTarget, "all") {
@@ -415,20 +597,33 @@ func postMessageWithURLRetry(
 	}
 
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && req.Content != "" && isURLBlockedAPIError(apiErr) {
-		sanitized := sanitizeBlockedURLs(req.Content)
-		if sanitized != req.Content {
-			logger.From(ctx).Warn("QQBot 命中未备案外链风控限制，脱敏点号后自动重试发送",
-				logger.I("code", apiErr.Code),
-				logger.S("trace_id", apiErr.TraceID))
-			req.Content = sanitized
-			if msgID != "" && seqCounter != nil {
-				req.MsgSeq = int(seqCounter.Add(1))
+	if errors.As(err, &apiErr) && isURLBlockedAPIError(apiErr) {
+		switch {
+		case req.Content != "":
+			sanitized := sanitizeBlockedURLs(req.Content)
+			if sanitized != req.Content {
+				logger.From(ctx).Warn("QQBot 命中未备案外链风控限制，脱敏点号后自动重试发送",
+					logger.I("code", apiErr.Code),
+					logger.S("trace_id", apiErr.TraceID))
+				req.Content = sanitized
+				if msgID != "" && seqCounter != nil {
+					req.MsgSeq = int(seqCounter.Add(1))
+				}
+				return api.Post(ctx, msgPath, req, nil)
 			}
-			if retryErr := api.Post(ctx, msgPath, req, nil); retryErr == nil {
-				return nil
-			} else {
-				return retryErr
+		case req.MsgType == msgTypeMarkdown && req.Markdown != nil && req.Markdown.Content != "":
+			sanitized := sanitizeBlockedURLs(req.Markdown.Content)
+			if sanitized != req.Markdown.Content {
+				logger.From(ctx).Warn("QQBot Markdown 命中未备案外链风控限制，脱敏点号后自动重试发送",
+					logger.I("code", apiErr.Code),
+					logger.S("trace_id", apiErr.TraceID))
+				mdCopy := *req.Markdown
+				mdCopy.Content = sanitized
+				req.Markdown = &mdCopy
+				if msgID != "" && seqCounter != nil {
+					req.MsgSeq = int(seqCounter.Add(1))
+				}
+				return api.Post(ctx, msgPath, req, nil)
 			}
 		}
 	}

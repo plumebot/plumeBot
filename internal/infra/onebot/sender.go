@@ -30,7 +30,11 @@ func (s *botSender) Send(_ context.Context, r entity.Reply) error {
 	if len(r.Segments) == 0 {
 		return errors.New("回复载荷缺少内容段（Segments 为空）")
 	}
-	s.ctx.SendChain(replyToChain(r, s.ctx.Event)...)
+	chain := replyToChain(r, s.ctx.Event)
+	if len(chain) == 0 {
+		return errors.New("回复载荷缺少可发送内容段")
+	}
+	s.ctx.SendChain(chain...)
 	logger.Debug("回复已发送",
 		logger.S("group_id", strconv.FormatInt(s.ctx.Event.GroupID, 10)),
 		logger.S("user_id", strconv.FormatInt(s.ctx.Event.UserID, 10)),
@@ -71,6 +75,16 @@ func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 			chain = append(chain, message.Image(imageFile(seg.Image)))
 		case entity.SegmentKindFace:
 			chain = append(chain, message.Face(seg.Face))
+		case entity.SegmentKindMarkdown:
+			if seg.Markdown != nil && seg.Markdown.Keyboard != nil {
+				logger.Debug("OneBot 不支持 Markdown 交互按钮，已忽略")
+			}
+			text := markdownFallbackText(seg.Markdown)
+			if text == "" {
+				logger.Warn("OneBot 跳过无降级文案的 Markdown 段")
+				continue
+			}
+			chain = append(chain, message.Text(text))
 		case entity.SegmentKindAt:
 			target := strings.TrimSpace(seg.Target)
 			if strings.EqualFold(target, "all") {
@@ -104,6 +118,19 @@ func replyToChain(r entity.Reply, ev *zero.Event) message.Message {
 			logger.I("dropped", droppedAt))
 	}
 	return chain
+}
+
+func markdownFallbackText(md *entity.MarkdownPayload) string {
+	if md == nil {
+		return ""
+	}
+	if strings.TrimSpace(md.FallbackText) != "" {
+		return md.FallbackText
+	}
+	if strings.TrimSpace(md.Content) != "" {
+		return md.Content
+	}
+	return ""
 }
 
 func imageFile(ref *entity.ImageRef) string {

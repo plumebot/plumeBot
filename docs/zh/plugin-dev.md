@@ -53,7 +53,7 @@ module example
 
 go 1.26
 
-require github.com/plumebot/plumebot-sdk v0.1.0
+require github.com/plumebot/plumebot-sdk v0.3.0
 ```
 
 ## 编译与部署
@@ -117,9 +117,11 @@ type Reply struct {
 }
 
 type Segment struct {
-	Kind  SegmentKind   // SegmentKindText | SegmentKindImage | SegmentKindFace
-	Text  string
-	Image *ImageRef     // 图片引用
+	Kind     SegmentKind      // SegmentKindText | SegmentKindImage | SegmentKindFace | SegmentKindAt | SegmentKindMarkdown
+	Text     string
+	Image    *ImageRef        // 图片引用
+	Target   string           // v2: at 目标用户 ID
+	Markdown *MarkdownPayload // v3: Markdown 消息及可选底部交互按钮
 }
 
 type ImageRef struct {
@@ -151,8 +153,52 @@ type GroupAction struct {
 - **崩溃隔离**：插件进程崩溃不影响 bot，宿主可检测进程退出（自动重启属后端能力，见 roadmap B-018/B-019）；
 - **热重载**：改插件代码 → 重新编译 exe → 重启 bot（或按 B-018 实现 mtime 轮询自动重启插件进程）。
 
+## Markdown 与底部交互按钮（v3，仅插件回复支持）
+
+升级到 `plumebot-sdk v0.3.0` 后，插件可返回 `SegmentKindMarkdown`（需宿主 `Proto >= 3`；AI 普通对话仍保持纯文本）。
+
+```go
+return plugin.PluginResult{
+	Reply: &plugin.Reply{
+		Segments: []plugin.Segment{{
+			Kind: plugin.SegmentKindMarkdown,
+			Markdown: &plugin.MarkdownPayload{
+				Content:      "**战绩查询**\n点击下方按钮继续：",
+				FallbackText: "战绩查询：请发送 /status 查看",
+				Keyboard: &plugin.KeyboardPayload{
+					Rows: []plugin.KeyboardRow{{
+						Buttons: []plugin.KeyboardButton{
+							{
+								Label: "查看状态",
+								Style: plugin.KeyboardStyleBlue,
+								Action: plugin.KeyboardAction{
+									Type:  plugin.KeyboardActionCommand,
+									Data:  "/status",
+									Enter: true,
+								},
+							},
+							{
+								Label: "查看文档",
+								Style: plugin.KeyboardStyleGray,
+								Action: plugin.KeyboardAction{
+									Type: plugin.KeyboardActionLink,
+									Data: "https://example.com",
+								},
+							},
+						},
+					}},
+				},
+			},
+		}},
+	},
+}, nil
+```
+
+- **QQBot 通道**：发送 `msg_type = 2`（支持原生 `Content` 与模板 `TemplateID + Params`，以及模板/自定义 `Keyboard`）。`visited_label` 留空回退为 `label`，`permission` 留空默认为所有人可操作，`specify_user_ids` 会自动映射为 `openid`。**注意**：目前宿主暂未接入 `INTERACTION_CREATE` 回调事件，`KeyboardActionCallback` 按钮点击不会触发回调分发，请优先使用指令按钮（`KeyboardActionCommand`）或跳转链接按钮（`KeyboardActionLink`）。
+- **OneBot 通道与 `/help`**：忽略 `Keyboard`，按 `FallbackText` → `Content` 降级为纯文本（纯模板且无 `FallbackText` 时跳过并记告警）。
+
 ## 发布说明
 
-SDK `github.com/plumebot/plumebot-sdk` 当前版本 `v0.1.0`，以远程 module 形式提供（宿主 `go.mod` 直接 require）。插件只需在各自 `go.mod` 声明该依赖，无需与 bot 主程序同版本编译。
+SDK `github.com/plumebot/plumebot-sdk` 当前版本 `v0.3.0`，以远程 module 形式提供（宿主 `go.mod` 直接 require）。插件只需在各自 `go.mod` 声明该依赖，无需与 bot 主程序同版本编译。
 
 示例源码：`plugins/example/`（含 `echo` 命令、多段回复、图片段与群管理动作演示）。

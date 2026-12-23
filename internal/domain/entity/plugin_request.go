@@ -5,6 +5,7 @@ import sdkentity "github.com/plumebot/plumebot-sdk/plugin"
 const (
 	ProtoV1      = sdkentity.ProtoV1
 	ProtoV2      = sdkentity.ProtoV2
+	ProtoV3      = sdkentity.ProtoV3
 	ProtoCurrent = sdkentity.ProtoCurrent
 )
 

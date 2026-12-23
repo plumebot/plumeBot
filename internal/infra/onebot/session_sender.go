@@ -71,6 +71,9 @@ func (s *sessionSender) Send(_ context.Context, r entity.Reply) error {
 		return errors.New("OneBot 未连接，无法发送定时回复")
 	}
 	chain := replyToChain(r, ev)
+	if len(chain) == 0 {
+		return errors.New("回复载荷缺少可发送内容段")
+	}
 	var rsp zero.APIResponse
 	if groupID > 0 {
 		rsp = bctx.CallAction("send_group_msg", zero.Params{"group_id": groupID, "message": chain})

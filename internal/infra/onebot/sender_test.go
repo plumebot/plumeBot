@@ -219,3 +219,44 @@ func TestReplyToChainAtSegmentsCapAndInvalid(t *testing.T) {
 		t.Fatalf("at 段上限应截断为 %d，实际 %d", maxAtSegments, atCount)
 	}
 }
+
+// TestReplyToChainMarkdownFallback OneBot 下 markdown 段按 FallbackText → Content 降级为纯文本，纯模板无降级文本时跳过并忽略 Keyboard。
+func TestReplyToChainMarkdownFallback(t *testing.T) {
+	ev := &zero.Event{GroupID: 999, UserID: 456, MessageType: "group"}
+	chain := replyToChain(entity.Reply{
+		Segments: []entity.Segment{
+			{
+				Kind: entity.SegmentKindMarkdown,
+				Markdown: &entity.MarkdownPayload{
+					Content:      "**加粗内容**",
+					FallbackText: "降级文案",
+					Keyboard:     &entity.KeyboardPayload{TemplateID: "kb_1"},
+				},
+			},
+			{
+				Kind: entity.SegmentKindMarkdown,
+				Markdown: &entity.MarkdownPayload{
+					Content: "# 标题正文",
+				},
+			},
+			{
+				Kind: entity.SegmentKindMarkdown,
+				Markdown: &entity.MarkdownPayload{
+					TemplateID: "tpl_only",
+				},
+			},
+			{
+				Kind: entity.SegmentKindMarkdown,
+			},
+		},
+	}, ev)
+	if len(chain) != 2 {
+		t.Fatalf("应仅保留 2 条降级文本段，实际 %d: %+v", len(chain), chain)
+	}
+	if chain[0].Type != "text" || chain[0].Data["text"] != "降级文案" {
+		t.Errorf("应优先使用 FallbackText，实际 %+v", chain[0])
+	}
+	if chain[1].Type != "text" || chain[1].Data["text"] != "# 标题正文" {
+		t.Errorf("无 FallbackText 时应回退 Content，实际 %+v", chain[1])
+	}
+}

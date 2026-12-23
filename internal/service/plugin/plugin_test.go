@@ -281,3 +281,58 @@ func TestDispatchValidateForProtoAndSchedule(t *testing.T) {
 		t.Fatalf("未知插件应返回 ErrNotFound，实际 %v", err)
 	}
 }
+
+func TestDispatchProtoV3MarkdownAndHelpPlainText(t *testing.T) {
+	svc := newHelpSvc(t, "mdplug", "mdplug.exe", "MD", []string{"card"}, func(_ context.Context, req entity.PluginRequest) (entity.PluginResult, error) {
+		if req.Command == "help" {
+			return entity.PluginResult{
+				Reply: &entity.Reply{Segments: []entity.Segment{
+					{Kind: entity.SegmentKindMarkdown, Markdown: &entity.MarkdownPayload{
+						Content:      "**card 用法**",
+						FallbackText: "card 降级用法",
+					}},
+					{Kind: entity.SegmentKindMarkdown, Markdown: &entity.MarkdownPayload{
+						Content: "\n补充说明",
+					}},
+				}},
+			}, nil
+		}
+		return entity.PluginResult{
+			Reply: &entity.Reply{Segments: []entity.Segment{{
+				Kind: entity.SegmentKindMarkdown,
+				Markdown: &entity.MarkdownPayload{
+					Content: "**你好**",
+					Keyboard: &entity.KeyboardPayload{
+						Rows: []entity.KeyboardRow{{
+							Buttons: []entity.KeyboardButton{{
+								Label: "打开",
+								Style: entity.KeyboardStyleBlue,
+								Action: entity.KeyboardAction{
+									Type: entity.KeyboardActionLink,
+									Data: "https://example.com",
+								},
+							}},
+						}},
+					},
+				},
+			}}},
+		}, nil
+	})
+
+	// Proto=2 应拒绝 markdown 段
+	if _, _, err := svc.DispatchCommand(context.Background(), entity.PluginRequest{Proto: entity.ProtoV2, Command: "card"}); err == nil {
+		t.Fatal("Proto=2 应拒绝 markdown 段")
+	}
+
+	// Proto=3 应放行 markdown 段
+	name, res, err := svc.DispatchCommand(context.Background(), entity.PluginRequest{Proto: entity.ProtoV3, Command: "card"})
+	if err != nil || name != "mdplug" || res.Reply == nil || len(res.Reply.Segments) != 1 || res.Reply.Segments[0].Kind != entity.SegmentKindMarkdown {
+		t.Fatalf("Proto=3 DispatchCommand 失败: name=%q err=%v res=%+v", name, err, res)
+	}
+
+	// /help 应提取 markdown 降级文本（FallbackText 优先，否则 Content）
+	helpText := svc.Help(context.Background(), entity.PluginRequest{Proto: entity.ProtoV3, Command: "help", Args: []string{"mdplug"}})
+	if helpText != "card 降级用法\n补充说明" {
+		t.Fatalf("/help 提取 markdown 文本异常: %q", helpText)
+	}
+}
