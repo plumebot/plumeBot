@@ -56,14 +56,23 @@ func filetimeToUint64(ft windows.Filetime) uint64 {
 func (c *Collector) CollectHostInfo(_ context.Context) entity.HostInfo {
 	info := baseHostInfo()
 	if err := procGetTickCount64.Find(); err == nil {
-		ms, _, _ := procGetTickCount64.Call()
-		info.UptimeSeconds = uint64(ms) / 1000
+		r1, r2, _ := procGetTickCount64.Call()
+		var ms uint64
+		if unsafe.Sizeof(uintptr(0)) == 4 {
+			ms = uint64(r2)<<32 | uint64(r1)
+		} else {
+			ms = uint64(r1)
+		}
+		info.UptimeSeconds = ms / 1000
 		info.UptimeAvailable = true
 	}
 	return info
 }
 
 func (c *Collector) SampleCPU(_ context.Context) entity.CPUSample {
+	if procGetSystemTimes.Find() != nil {
+		return entity.CPUSample{}
+	}
 	var idle, kernel, user windows.Filetime
 	r, _, _ := procGetSystemTimes.Call(
 		uintptr(unsafe.Pointer(&idle)),
@@ -98,6 +107,9 @@ func (c *Collector) CollectLoadAvg(_ context.Context) (float64, float64, float64
 }
 
 func (c *Collector) CollectHostMemory(_ context.Context) entity.HostMemoryMetrics {
+	if procGlobalMemoryStatusEx.Find() != nil {
+		return entity.HostMemoryMetrics{}
+	}
 	var ms memoryStatusEx
 	ms.Length = uint32(unsafe.Sizeof(ms))
 	r, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms)))

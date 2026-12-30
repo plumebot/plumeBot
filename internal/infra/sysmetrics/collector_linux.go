@@ -67,10 +67,11 @@ func (c *Collector) CollectHostMemory(_ context.Context) entity.HostMemoryMetric
 	}
 	used := total - avail
 
-	// 若运行在带内存配额的 cgroup v2 容器中，优先反映容器可用视角。
+	// 若运行在带内存配额的 cgroup v2 容器中，优先反映容器可用视角（扣减可回收 inactive_file 缓存）。
 	if maxRaw, err1 := os.ReadFile("/sys/fs/cgroup/memory.max"); err1 == nil {
 		if curRaw, err2 := os.ReadFile("/sys/fs/cgroup/memory.current"); err2 == nil {
-			if cTotal, cUsed, cAvail, cok := parseCgroupMemoryLimit(string(maxRaw), string(curRaw), total); cok {
+			statRaw, _ := os.ReadFile("/sys/fs/cgroup/memory.stat")
+			if cTotal, cUsed, cAvail, cok := parseCgroupMemoryLimit(string(maxRaw), string(curRaw), string(statRaw), total); cok {
 				total, used, avail = cTotal, cUsed, cAvail
 			}
 		}
@@ -111,6 +112,8 @@ func (c *Collector) CollectDisks(_ context.Context) ([]entity.DiskPartitionMetri
 		if free > total {
 			free = total
 		}
+		// used = total - free（基于 Bavail）会包含 ext4 默认 root 保留空间，
+		// 用以保证饼图 used + free == total 自洽（可能与 df 的 Used 列略有差异）。
 		used := total - free
 		disks = append(disks, entity.DiskPartitionMetrics{
 			ID:          id,
@@ -125,15 +128,6 @@ func (c *Collector) CollectDisks(_ context.Context) ([]entity.DiskPartitionMetri
 		return true
 	}
 
-	if raw, err := os.ReadFile("/proc/mounts"); err == nil {
-		for _, m := range parseProcMounts(string(raw)) {
-			if seen[m.MountPoint] {
-				continue
-			}
-			statMount(m.MountPoint, m.MountPoint, m.FileSystem)
-		}
-	}
-
 	targetDir := c.dataDir
 	if targetDir == "" {
 		targetDir = "."
@@ -141,6 +135,25 @@ func (c *Collector) CollectDisks(_ context.Context) ([]entity.DiskPartitionMetri
 	absDir, err := filepath.Abs(targetDir)
 	if err != nil {
 		absDir = targetDir
+	}
+
+	if raw, err := os.ReadFile("/proc/mounts"); err == nil {
+		entries := parseProcMountEntries(string(raw))
+		dirMounts := make([]procMount, 0, len(entries))
+		for _, m := range entries {
+			// 过滤单文件 bind-mount（如 config.yaml、/etc/localtime），避免混入磁盘分区或抢占设备去重名额。
+			info, err := os.Stat(m.MountPoint)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			dirMounts = append(dirMounts, m)
+		}
+		for _, m := range dedupProcMountsByDevice(dirMounts, absDir) {
+			if seen[m.MountPoint] {
+				continue
+			}
+			statMount(m.MountPoint, m.MountPoint, m.FileSystem)
+		}
 	}
 
 	defaultDisk := findLongestMountMatch(disks, absDir)

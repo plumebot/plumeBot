@@ -93,7 +93,8 @@ func TestCollectHostPrimitives(t *testing.T) {
 
 func TestProcParsers(t *testing.T) {
 	t.Run("proc_stat_cpu", func(t *testing.T) {
-		raw := "cpu  100 20 30 400 50 10 5 0 0 0\ncpu0 50 10 15 200 25 5 2 0 0 0\n"
+		// 第 9/10 列 guest=80、guest_nice=20 已包含在 user/nice 中，不应重复累加。
+		raw := "cpu  100 20 30 400 50 10 5 0 80 20\ncpu0 50 10 15 200 25 5 2 0 40 10\n"
 		total, idle, ok := parseProcStatCPU(raw)
 		if !ok || total != 615 || idle != 450 {
 			t.Fatalf("got total=%d idle=%d ok=%v", total, idle, ok)
@@ -137,11 +138,17 @@ func TestProcParsers(t *testing.T) {
 	})
 
 	t.Run("cgroup_limit", func(t *testing.T) {
-		total, used, avail, ok := parseCgroupMemoryLimit("2147483648\n", "536870912\n", 8*1024*1024*1024)
-		if !ok || total != 2147483648 || used != 536870912 || avail != 1610612736 {
+		statRaw := "anon 400000000\ninactive_file 136870912\nactive_file 1000\n"
+		total, used, avail, ok := parseCgroupMemoryLimit("2147483648\n", "536870912\n", statRaw, 8*1024*1024*1024)
+		if !ok || total != 2147483648 || used != 400000000 || avail != 1747483648 {
 			t.Fatalf("cgroup=(%d,%d,%d) ok=%v", total, used, avail, ok)
 		}
-		if _, _, _, ok := parseCgroupMemoryLimit("max\n", "100\n", 8*1024*1024*1024); ok {
+		// 无 memory.stat 时回退为直接使用 memory.current。
+		total, used, avail, ok = parseCgroupMemoryLimit("2147483648\n", "536870912\n", "", 8*1024*1024*1024)
+		if !ok || total != 2147483648 || used != 536870912 || avail != 1610612736 {
+			t.Fatalf("cgroup fallback=(%d,%d,%d) ok=%v", total, used, avail, ok)
+		}
+		if _, _, _, ok := parseCgroupMemoryLimit("max\n", "100\n", "", 8*1024*1024*1024); ok {
 			t.Fatal("expected max to return false")
 		}
 	})
@@ -160,6 +167,23 @@ func TestProcParsers(t *testing.T) {
 			t.Fatalf("got %d mounts: %+v", len(mounts), mounts)
 		}
 		if mounts[0].MountPoint != "/" || mounts[1].MountPoint != "/data disk" {
+			t.Fatalf("unexpected mounts: %+v", mounts)
+		}
+	})
+
+	t.Run("proc_mounts_docker_prefer_data_dir", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"overlay / overlay rw 0 0",
+			"/dev/sda1 /app/config ext4 rw 0 0",
+			"/dev/sda1 /app/data ext4 rw 0 0",
+			"/dev/sda1 /app/logs ext4 rw 0 0",
+		}, "\n")
+		entries := parseProcMountEntries(raw)
+		mounts := dedupProcMountsByDevice(entries, "/app/data")
+		if len(mounts) != 2 {
+			t.Fatalf("got %d mounts: %+v", len(mounts), mounts)
+		}
+		if mounts[0].MountPoint != "/" || mounts[1].MountPoint != "/app/data" {
 			t.Fatalf("unexpected mounts: %+v", mounts)
 		}
 	})

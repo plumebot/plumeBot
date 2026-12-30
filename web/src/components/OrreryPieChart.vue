@@ -15,10 +15,10 @@
         <circle class="op-track" cx="96" cy="96" :r="RADIUS" />
         <template v-if="!unavailable">
           <circle
-            v-for="(arc, idx) in arcs"
+            v-for="arc in arcs"
             :key="arc.key"
             class="op-seg"
-            :class="{ 'is-active': activeIdx === idx, 'is-dim': activeIdx !== null && activeIdx !== idx }"
+            :class="{ 'is-active': activeKey === arc.key, 'is-dim': activeKey !== null && activeKey !== arc.key }"
             cx="96"
             cy="96"
             :r="RADIUS"
@@ -27,8 +27,8 @@
             :stroke-dasharray="arc.dashArray"
             :stroke-dashoffset="arc.dashOffset"
             transform="rotate(-90 96 96)"
-            @mouseenter="activeIdx = idx"
-            @mouseleave="activeIdx = null"
+            @mouseenter="activeKey = arc.key"
+            @mouseleave="activeKey = null"
           />
         </template>
         <circle class="op-inner-ring" cx="96" cy="96" r="49" />
@@ -44,15 +44,15 @@
       <div v-if="unavailable" class="mon-legend-empty">{{ unavailableText || '暂不可用' }}</div>
       <template v-else>
         <div
-          v-for="(seg, idx) in renderedSegments"
+          v-for="seg in renderedSegments"
           :key="seg.key"
           class="lg-item"
-          :class="{ 'is-active': activeIdx === idx }"
+          :class="{ 'is-active': activeKey === seg.key }"
           tabindex="0"
-          @mouseenter="activeIdx = idx"
-          @mouseleave="activeIdx = null"
-          @focus="activeIdx = idx"
-          @blur="activeIdx = null"
+          @mouseenter="activeKey = seg.key"
+          @mouseleave="activeKey = null"
+          @focus="activeKey = seg.key"
+          @blur="activeKey = null"
         >
           <span class="lg-dot" :style="{ background: seg.color }"></span>
           <span class="lg-name" :title="seg.label">{{ seg.label }}</span>
@@ -110,7 +110,7 @@ const TICKS = Array.from({ length: 12 }, (_, i) => {
   }
 })
 
-const activeIdx = ref(null)
+const activeKey = ref(null)
 
 const safeTotal = computed(() => {
   const sum = props.segments.reduce((acc, s) => acc + Math.max(0, Number(s?.value || 0)), 0)
@@ -134,9 +134,10 @@ const renderedSegments = computed(() => {
 const arcs = computed(() => {
   const total = safeTotal.value
   if (total <= 0) return []
-  const gap = renderedSegments.value.length > 1 ? 2.4 : 0
+  const nonZero = renderedSegments.value.filter(seg => seg.numericValue > 0)
+  const gap = nonZero.length > 1 ? 2.4 : 0
   let offset = 0
-  return renderedSegments.value.map((seg) => {
+  return nonZero.map((seg) => {
     const frac = seg.numericValue / total
     const len = Math.max(0, frac * CIRCUMFERENCE - (frac > 0.015 ? gap : 0))
     const dashOffset = -offset
@@ -154,13 +155,15 @@ const displayCenter = computed(() => {
   if (props.unavailable) {
     return { val: '—', sub: '', lbl: props.unavailableText || '暂不可用' }
   }
-  const idx = activeIdx.value
-  if (idx !== null && renderedSegments.value[idx]) {
-    const seg = renderedSegments.value[idx]
-    return {
-      val: seg.pctText,
-      sub: seg.displayVal || '',
-      lbl: seg.shortLabel || seg.label,
+  const key = activeKey.value
+  if (key !== null) {
+    const seg = renderedSegments.value.find(s => s.key === key)
+    if (seg) {
+      return {
+        val: seg.pctText,
+        sub: seg.displayVal || '',
+        lbl: seg.shortLabel || seg.label,
+      }
     }
   }
   return {

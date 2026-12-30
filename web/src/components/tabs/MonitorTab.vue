@@ -3,7 +3,7 @@
     <!-- 顶部单行极简控制条 -->
     <div class="mon-toolbar">
       <div class="mon-status">
-        <span class="mon-live-pill" :class="{ paused: !isPollingActive }">
+        <span class="mon-live-pill" :class="{ paused: !isPollingActive && !loadErr, err: !!loadErr }" :title="loadErr || ''">
           <span class="mon-live-dot" aria-hidden="true"></span>
           <span>{{ liveLabel }}</span>
         </span>
@@ -95,8 +95,8 @@
         <div class="mon-card-head">
           <h2>外存存储</h2>
           <div class="mon-seg-tabs" role="tablist" aria-label="外存视角">
-            <button class="mon-seg-tab" :class="{ on: storTab === 'disk' }" type="button" role="tab" @click="storTab = 'disk'">磁盘分区</button>
-            <button class="mon-seg-tab" :class="{ on: storTab === 'app' }" type="button" role="tab" @click="storTab = 'app'">程序数据</button>
+            <button class="mon-seg-tab" :class="{ on: storTab === 'disk' }" type="button" role="tab" :aria-selected="String(storTab === 'disk')" @click="storTab = 'disk'">磁盘分区</button>
+            <button class="mon-seg-tab" :class="{ on: storTab === 'app' }" type="button" role="tab" :aria-selected="String(storTab === 'app')" @click="storTab = 'app'">程序数据</button>
           </div>
         </div>
 
@@ -190,6 +190,7 @@ const hostMemAvailable = computed(() => !!hostMem.value.available && Number(host
 
 const isPollingActive = computed(() => intervalMs.value > 0 && pageVisible.value)
 const liveLabel = computed(() => {
+  if (loadErr.value) return '刷新失败'
   if (!pageVisible.value) return '后台已暂停'
   if (intervalMs.value <= 0) return '已暂停'
   return `自动 · ${intervalMs.value / 1000}s`
@@ -386,16 +387,20 @@ async function fetchMetrics(refreshStorage = false, quiet = true) {
     loadErr.value = e.message || '获取监控数据失败'
     if (!quiet) flash(loadErr.value)
   } finally {
-    if (activeController === controller) activeController = null
     if (!quiet) loading.value = false
-    scheduleNext()
+    if (activeController === controller) {
+      activeController = null
+      scheduleNext()
+    }
   }
 }
 
 function onVisibilityChange() {
   pageVisible.value = !document.hidden
   if (pageVisible.value) {
-    fetchMetrics(false, true)
+    if (intervalMs.value > 0) {
+      fetchMetrics(false, true)
+    }
   } else {
     stopTimer()
     abortInFlight()

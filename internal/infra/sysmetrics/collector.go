@@ -41,15 +41,15 @@ func baseHostInfo() entity.HostInfo {
 }
 
 // CollectAppStorage 统计 PlumeBot 本地数据库、图片缓存、日志与插件目录占用。
-func (c *Collector) CollectAppStorage(_ context.Context) ([]entity.AppStorageItem, uint64) {
-	dbBytes := sumDatabaseFiles(c.dataDir)
+func (c *Collector) CollectAppStorage(ctx context.Context) ([]entity.AppStorageItem, uint64) {
+	dbBytes := sumDatabaseFiles(ctx, c.dataDir)
 	imgCacheDir := ""
 	if c.dataDir != "" {
 		imgCacheDir = filepath.Join(c.dataDir, "image_cache")
 	}
-	imgBytes := sumDirBytes(imgCacheDir)
-	logBytes := sumDirBytes(c.logDir)
-	pluginBytes := sumDirBytes(c.pluginsDir)
+	imgBytes := sumDirBytes(ctx, imgCacheDir)
+	logBytes := sumDirBytes(ctx, c.logDir)
+	pluginBytes := sumDirBytes(ctx, c.pluginsDir)
 
 	items := []entity.AppStorageItem{
 		{Key: "database", Label: "SQLite 数据库", Path: c.dataDir, Bytes: dbBytes},
@@ -64,8 +64,8 @@ func (c *Collector) CollectAppStorage(_ context.Context) ([]entity.AppStorageIte
 	return items, total
 }
 
-func sumDatabaseFiles(dir string) uint64 {
-	if dir == "" {
+func sumDatabaseFiles(ctx context.Context, dir string) uint64 {
+	if dir == "" || (ctx != nil && ctx.Err() != nil) {
 		return 0
 	}
 	entries, err := os.ReadDir(dir)
@@ -74,6 +74,9 @@ func sumDatabaseFiles(dir string) uint64 {
 	}
 	var total uint64
 	for _, e := range entries {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		if e.IsDir() {
 			continue
 		}
@@ -93,12 +96,15 @@ func sumDatabaseFiles(dir string) uint64 {
 	return total
 }
 
-func sumDirBytes(dir string) uint64 {
-	if dir == "" {
+func sumDirBytes(ctx context.Context, dir string) uint64 {
+	if dir == "" || (ctx != nil && ctx.Err() != nil) {
 		return 0
 	}
 	var total uint64
 	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}

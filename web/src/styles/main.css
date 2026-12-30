@@ -1083,11 +1083,13 @@ html[data-theme="dark"] .mon-toolbar { border-color: rgba(255,255,255,.06); }
   border: 1px solid rgba(47,157,116,.3);
 }
 .mon-live-pill.paused { background: var(--soft); color: var(--mute); border-color: var(--line-2); }
+.mon-live-pill.err { background: var(--rose-soft); color: var(--rose-ink); border-color: rgba(224,101,122,.35); }
 .mon-live-dot {
   width: 7px; height: 7px; border-radius: 50%; background: currentColor;
   box-shadow: 0 0 8px currentColor; animation: halo-breathe 1.6s ease-in-out infinite alternate;
 }
 .mon-live-pill.paused .mon-live-dot { animation: none; opacity: .5; }
+.mon-live-pill.err .mon-live-dot { animation: none; opacity: .9; }
 .mon-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mon-ops button { margin: 0; }
 .mon-sel { width: auto; padding: 5px 28px 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; }
