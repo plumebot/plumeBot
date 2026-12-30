@@ -19,8 +19,29 @@ const (
 	staticMaxAge = "public, max-age=604800"
 )
 
+type routerConfig struct {
+	metricsSvc domain.MetricsService
+}
+
+// RouterOption 配置 NewRouter 的可选依赖。
+type RouterOption func(*routerConfig)
+
+// WithMetricsService 注入资源监控服务。
+func WithMetricsService(svc domain.MetricsService) RouterOption {
+	return func(rc *routerConfig) {
+		rc.metricsSvc = svc
+	}
+}
+
 // NewRouter 装配管理后台 HTTP 路由，静态资源按请求动态读取磁盘目录。
-func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.UpdateService, mgr *jwt.Manager, webDir string) *gin.Engine {
+func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.UpdateService, mgr *jwt.Manager, webDir string, opts ...RouterOption) *gin.Engine {
+	var rc routerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&rc)
+		}
+	}
+
 	r := gin.New()
 	r.Use(Recovery())
 	r.Use(AccessLogger())
@@ -68,6 +89,7 @@ func NewRouter(svc domain.Admin, logSvc *logsvc.Service, updateSvc domain.Update
 	newSessionHandler(svc).RegisterRoutes(authed)
 	newLogHandler(logSvc).RegisterRoutes(authed)
 	newSystemHandler(updateSvc).RegisterRoutes(authed)
+	newMetricsHandler(rc.metricsSvc).RegisterRoutes(authed)
 	newPlatformHandler(svc).RegisterRoutes(authed)
 	newLLMHandler(svc).RegisterRoutes(authed)
 	newAgentHandler(svc).RegisterRoutes(authed)

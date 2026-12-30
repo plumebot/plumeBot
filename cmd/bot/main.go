@@ -28,6 +28,7 @@ import (
 	"plumebot/internal/infra/logfile"
 	"plumebot/internal/infra/qqbot"
 	"plumebot/internal/infra/sqlite"
+	"plumebot/internal/infra/sysmetrics"
 	"plumebot/internal/infra/updater"
 	"plumebot/internal/service/admin"
 	"plumebot/internal/service/agent"
@@ -35,6 +36,7 @@ import (
 	"plumebot/internal/service/event"
 	logsvc "plumebot/internal/service/log"
 	"plumebot/internal/service/memory"
+	metricssvc "plumebot/internal/service/metrics"
 	"plumebot/internal/service/plugin"
 	updatesvc "plumebot/internal/service/update"
 	"plumebot/pkg/config"
@@ -374,12 +376,15 @@ func run() (bool, string) {
 		logger.S("version", updateSvc.VersionInfo().Version),
 		logger.S("can_update", strconv.FormatBool(updateSvc.VersionInfo().CanUpdate)))
 
-	var web *http.Server
+	var webSrv *http.Server
 	if cfg.Admin.Enabled {
+		metricsSvc := metricssvc.New(sysmetrics.NewCollector(dataDir, logger.Dir(), pluginsDir))
+		metricsSvc.Start()
+		defer metricsSvc.Close()
 		dirSyncer, _ := connector.(domain.DirectorySyncer)
-		web = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, dirSyncer, toolsRegistry.Descriptors(ctx))
+		webSrv = startAdminWeb(*cfg, rawSeedCfg, connector.Platform(), runtimeConfigName, dataDir, exePath, storageInfra, memorySvc, controlSvc, updateSvc, reloader, dirSyncer, toolsRegistry.Descriptors(ctx), web.WithMetricsService(metricsSvc))
 	} else {
-		web = startPingWebOnHost(adminEffectiveHost(cfg.Admin.Host), cfg.Admin.Port)
+		webSrv = startPingWebOnHost(adminEffectiveHost(cfg.Admin.Host), cfg.Admin.Port)
 	}
 
 	// 启动连接器主循环与插件定时调度器。
@@ -413,7 +418,7 @@ func run() (bool, string) {
 		}
 	}
 
-	drainRuntime(web, pluginScheduler, runCancel, runDone, runAlreadyExited, connector)
+	drainRuntime(webSrv, pluginScheduler, runCancel, runDone, runAlreadyExited, connector)
 	logger.Info("服务正在关闭，开始释放资源")
 
 	return shouldRestart, exePath
@@ -460,10 +465,11 @@ func startAdminWeb(
 	reloader domain.AgentRuntimeReloader,
 	dirSyncer domain.DirectorySyncer,
 	availableTools []entity.AvailableTool,
+	routerOpts ...web.RouterOption,
 ) *http.Server {
 	handler := buildAdminWebHandler(
 		cfg, rawSeedCfg, runtimePlatform, runtimeConfigName, dataDir, exePath,
-		store, memSvc, groupCfgInv, updateSvc, reloader, dirSyncer, availableTools,
+		store, memSvc, groupCfgInv, updateSvc, reloader, dirSyncer, availableTools, routerOpts...,
 	)
 	return newAdminWebServer(handler, adminEffectiveHost(cfg.Admin.Host), adminEffectivePort(cfg.Admin.Port))
 }
@@ -480,6 +486,7 @@ func buildAdminWebHandler(
 	reloader domain.AgentRuntimeReloader,
 	dirSyncer domain.DirectorySyncer,
 	availableTools []entity.AvailableTool,
+	routerOpts ...web.RouterOption,
 ) http.Handler {
 	secret, err := resolveAdminJWTSecret(dataDir, cfg.Admin.JWTSecret)
 	if err != nil {
@@ -524,7 +531,7 @@ func buildAdminWebHandler(
 	} else {
 		logger.Warn("未找到前端入口 index.html，管理页面暂不可访问", logger.S("web_dir", webDir))
 	}
-	return web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir)
+	return web.NewRouter(adminSvc, logSvc, updateSvc, mgr, webDir, routerOpts...)
 }
 
 func adminEffectiveHost(host string) string {

@@ -10,6 +10,7 @@
     <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12.5h4l2.5-6 4.5 12 2.5-6H21"/></symbol>
     <symbol id="i-log" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 10 2.5 2-2.5 2M12.5 14.5h4"/></symbol>
     <symbol id="i-nexus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.6"/><circle cx="5.5" cy="6.5" r="2"/><circle cx="18.5" cy="6.5" r="2"/><circle cx="12" cy="19.5" r="2"/><path d="m7.2 7.8 3 2.5M16.8 7.8l-3 2.5M12 14.6v2.9"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="m12 13 4.2-4.2"/><circle cx="12" cy="13.5" r="1.4"/></symbol>
     <symbol id="i-update" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.7M4 4v4.5h4.5M4 13a8 8 0 0 0 14.5 4.7M20 20v-4.5h-4.5"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/></symbol>
     <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4.5h3.5A1.5 1.5 0 0 1 19 6v12a1.5 1.5 0 0 1-1.5 1.5H14M10 8l-4 4 4 4M6 12h9"/></symbol>
@@ -131,6 +132,7 @@ import JargonTab from './components/tabs/JargonTab.vue'
 import MemberFactTab from './components/tabs/MemberFactTab.vue'
 import BotStateTab from './components/tabs/BotStateTab.vue'
 import LogsTab from './components/tabs/LogsTab.vue'
+import MonitorTab from './components/tabs/MonitorTab.vue'
 import NexusTab from './components/tabs/NexusTab.vue'
 import SystemTab from './components/tabs/SystemTab.vue'
 import PasswordTab from './components/tabs/PasswordTab.vue'
@@ -153,6 +155,7 @@ const TAB_META = {
   facts: ['成员事实', 'bot 记住的关于每位成员的小事'],
   state: ['运行态', '精力、连续回复与休息状态（只读）'],
   nexus: ['模型与平台', '全局 LLM 模型端点池、向量召回底座与 IM 平台连接凭证'],
+  monitor: ['资源监控', '主机算力、内存与外存状态'],
   logs: ['日志', '按等级与 trace 追溯每一次振翅'],
   system: ['系统更新', '检查 GitHub 新版本压缩包，一键校验替换并优雅重启'],
   pwd: ['修改密码', '守护管理台的那把钥匙'],
@@ -160,12 +163,12 @@ const TAB_META = {
 
 const TAB_LATIN = {
   history: 'MEMORIA', cfg: 'REGULA', persona: 'ANIMA', profile: 'COMMUNITAS', jargon: 'LINGUA',
-  facts: 'FACTA', state: 'VITA', nexus: 'NEXUS', logs: 'ANNALES', system: 'RENOVATIO', pwd: 'CLAVIS',
+  facts: 'FACTA', state: 'VITA', nexus: 'NEXUS', monitor: 'AETHER', logs: 'ANNALES', system: 'RENOVATIO', pwd: 'CLAVIS',
 }
 
 const TAB_ICONS = {
   history: 'i-chat', profile: 'i-group', jargon: 'i-hash', facts: 'i-note', cfg: 'i-sliders',
-  persona: 'i-spark', state: 'i-pulse', nexus: 'i-nexus', logs: 'i-log', system: 'i-update', pwd: 'i-lock',
+  persona: 'i-spark', state: 'i-pulse', nexus: 'i-nexus', monitor: 'i-gauge', logs: 'i-log', system: 'i-update', pwd: 'i-lock',
 }
 
 const TAB_COMPONENTS = {
@@ -177,6 +180,7 @@ const TAB_COMPONENTS = {
   facts: MemberFactTab,
   state: BotStateTab,
   nexus: NexusTab,
+  monitor: MonitorTab,
   logs: LogsTab,
   system: SystemTab,
   pwd: PasswordTab,
