@@ -149,6 +149,7 @@ const GROUPS = [
   ] },
   { key: 'systema', title: '系统', latin: 'SYSTEMA', items: [
     { tab: 'nexus', icon: 'i-nexus', label: '模型与平台' },
+    { tab: 'monitor', icon: 'i-gauge', label: '资源监控' },
     { tab: 'logs', icon: 'i-log', label: '日志' },
     { tab: 'system', icon: 'i-update', label: '系统更新' },
     { tab: 'pwd', icon: 'i-lock', label: '修改密码' },

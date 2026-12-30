@@ -115,10 +115,27 @@ export function fmtHistTS(unixSec) {
 
 export function fmtBytes(n) {
   const num = Number(n || 0)
-  if (!num) return '0 B'
-  if (num < 1024) return num + ' B'
-  if (num < 1048576) return (num / 1024).toFixed(1) + ' KB'
-  return (num / 1048576).toFixed(2) + ' MB'
+  if (!num || num <= 0) return '0 B'
+  const KB = 1024
+  const MB = 1024 * KB
+  const GB = 1024 * MB
+  const TB = 1024 * GB
+  if (num < KB) return Math.round(num) + ' B'
+  if (num < MB) return (num / KB).toFixed(1) + ' KB'
+  if (num < GB) return (num / MB).toFixed(2) + ' MB'
+  if (num < TB) return (num / GB).toFixed(2) + ' GB'
+  return (num / TB).toFixed(2) + ' TB'
+}
+
+export function fmtDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)))
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (d > 0) return `${d}天 ${h}时`
+  if (h > 0) return `${h}时 ${m}分`
+  if (m > 0) return `${m}分 ${String(s % 60).padStart(2, '0')}秒`
+  return `${s}秒`
 }
 
 export function useApiState() {
